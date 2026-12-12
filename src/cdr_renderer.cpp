@@ -2244,14 +2244,36 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             it->second = RectF(x0, y0, x1 - x0, y1 - y0);
         }
     }
-    std::map<int, RectF> unitFrame;   // 段号 → 目标框
+
+    std::map<int, RectF> unitFrame;   // 段号 → 容器框（页面上真实的空框）
     std::map<int, RectF> unitSrc;     // 段号 → 内容包围盒
+    std::map<int, bool> unitAsIs;     // 内容坐标本就落在页面里，按原坐标画
     std::map<int, bool> unitSkip;
-    std::map<int, bool> unitAsIs;  // 内容坐标本就正确，原样画
     if (!unitBox.empty()) {
-        // 候选框：无填充、无裁剪、不是内容本身的形状
+        // 页面在“内容坐标”里的范围：这个文件一页里并排放着两块展架底板，
+        // 所以先把所有“页面底色块”收集起来，再按每段内容的中心判断它属于
+        // 哪一块（不能用单一 pageCS，否则通栏那张会裁到另一块板上）
+        std::vector<RectF> pageCsList;
+        {
+            double viewArea = (double)view.Width * view.Height;
+            for (auto& f : painter.figs()) {
+                if (f->page != pageIndex || f->unit >= 0) continue;
+                if (f->kind != Fig::Shape) continue;
+                RectF b;
+                if (f->path.GetBounds(&b) != Ok) continue;
+                if ((double)b.Width * b.Height < viewArea * 0.25) continue;
+                pageCsList.push_back(b);
+            }
+        }
+        if (pageCsList.empty()) pageCsList.push_back(pageR);
+        double pageCSArea = 0.0;
+        for (auto& b : pageCsList) pageCSArea = std::max(pageCSArea, (double)b.Width * b.Height);
+        if (getenv("CDR_DEBUG_CLIP"))
+            fprintf(stderr, "pageCs n=%d first=(%.0f,%.0f %.0fx%.0f)\n", (int)pageCsList.size(),
+                    pageCsList[0].X, pageCsList[0].Y, pageCsList[0].Width, pageCsList[0].Height);
+        // 候选容器：页面上没有填充、没有裁剪的“空框”（Corel 里 PowerClip 的容器）
         std::vector<const Fig*> cands;
-        double minArea = (double)view.Width * view.Height * 0.015;
+        double minArea = (double)view.Width * view.Height * 0.012;
         for (auto& f : painter.figs()) {
             if (f->page != pageIndex || f->unit >= 0) continue;
             if (f->kind != Fig::Shape || f->hasClip || f->st.fill != 0) continue;
@@ -2260,143 +2282,80 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             if (f->path.GetBounds(&b) != Ok) continue;
             if (b.Width <= 0 || b.Height <= 0) continue;
             if ((double)b.Width * b.Height < minArea) continue;
+            if (pageCSArea > 0 && (double)b.Width * b.Height > pageCSArea * 0.5) continue;
             cands.push_back(f.get());
         }
         std::vector<bool> used(cands.size(), false);
-        std::map<int, bool> doneUnit;
-        std::set<const Fig*> usedPtr;
-        // 第一步：位置对齐优先。有些文件的 clpt 内容本来就落在页面坐标里，
-        // 内容包围盒和容器框几乎重合，这种情况直接按重叠率认领最稳。
-        // 内容本来就落在页面内容区里的（坐标空间一致），直接原样画，
-        // 不需要裁剪/缩放——这才是 PowerClip 正常的“已嵌入”状态。
+        // 内容的坐标本来就落在页面里，只需要判断它该被裁到哪个空框：
+        // 按“内容落在框里的比例”从大到小全局贪心配对，一个框只用一次
+        struct Pair { double r; int uid; int fi; };
+        std::vector<Pair> pairs;
         for (auto& kv : unitBox) {
-            RectF sb = kv.second;
-            if (sb.Width <= 0 || sb.Height <= 0) continue;
-            if (hasContent) {
-                RectF ic;
-                RectF::Intersect(ic, sb, contentB);
-                double ia = (double)ic.Width * ic.Height;
-                double sa0 = (double)sb.Width * sb.Height;
-                if (sa0 > 0 && ia / sa0 >= 0.5) {
-                    doneUnit[kv.first] = true;
-                    unitAsIs[kv.first] = true;
-                    // 内容坐标已经对，但仍然要裁到容器框里：找与它重叠最多、
-                    // 且不比它大太多的最小形状（Corel 的 PowerClip 容器）
-                    const Fig* holder = nullptr;
-                    double holderScore = 1e18;
-                    for (auto& g : painter.figs()) {
-                        if (g->page != pageIndex) continue;
-                        if (g->kind != Fig::Shape || g->hasClip) continue;
-                        if (g->st.opacity < 0.10f) continue;
-                        RectF b;
-                        if (g->path.GetBounds(&b) != Ok) continue;
-                        if (b.Width <= 0 || b.Height <= 0) continue;
-                        double ba = (double)b.Width * b.Height;
-                        // 页面背景这种跟整个内容区差不多大的不算容器
-                        double contentArea = hasContent ? (double)contentB.Width * contentB.Height : 0.0;
-                        if (contentArea > 0 && ba >= contentArea * 0.45) continue;
-                        if (ba > sa0 * 1.6) continue;
-                        RectF ic2;
-                        RectF::Intersect(ic2, sb, b);
-                        double ia2 = (double)ic2.Width * ic2.Height;
-                        if (ia2 / sa0 < 0.55) continue;  // 框大致要铺在内容上
-                        double score = fabs(log(ba / sa0));  // 面积越接近内容越像容器
-                        if (score < holderScore) {
-                            holderScore = score;
-                            holder = g.get();
-                        }
-                    }
-                    if (holder) {
-                        RectF hb;
-                        holder->path.GetBounds(&hb);
-                        unitFrame[kv.first] = hb;
-                    }
-                    if (getenv("CDR_DEBUG_CLIP"))
-                        fprintf(stderr, "unit %d as-is (in content area, ratio=%.2f) holder=%d\n",
-                                kv.first, ia / sa0, holder ? 1 : 0);
-                    if (getenv("CDR_DEBUG_CLIP") && holder) {
-                        RectF hb;
-                        holder->path.GetBounds(&hb);
-                        fprintf(stderr, "   holder box=(%.0f,%.0f %.0fx%.0f)\n", hb.X, hb.Y,
-                                hb.Width, hb.Height);
-                    }
-                }
-            }
-        }
-        for (auto& kv : unitBox) {
-            if (doneUnit[kv.first]) continue;
-            const RectF sb = kv.second;
-            if (sb.Width <= 0 || sb.Height <= 0) continue;
+            const RectF& sb = kv.second;
             double sa = (double)sb.Width * sb.Height;
-            int best = -1;
-            double bestRatio = 0.0;
+            if (sa <= 0) continue;
             for (size_t i = 0; i < cands.size(); ++i) {
-                if (used[i]) continue;
                 RectF b;
                 cands[i]->path.GetBounds(&b);
                 RectF ic;
                 RectF::Intersect(ic, sb, b);
                 double ia = (double)ic.Width * ic.Height;
                 if (ia <= 0) continue;
-                double ratio = ia / sa;
-                if (ratio > bestRatio) {
-                    bestRatio = ratio;
-                    best = (int)i;
-                }
-            }
-            if (best >= 0 && bestRatio >= 0.55) {
-                used[best] = true;
-                doneUnit[kv.first] = true;
-                RectF fb;
-                cands[best]->path.GetBounds(&fb);
-                unitFrame[kv.first] = fb;
-                unitSrc[kv.first] = sb;
-                usedPtr.insert(cands[best]);
-                if (getenv("CDR_DEBUG_CLIP"))
-                    fprintf(stderr, "unit %d align ratio=%.2f frame=(%.1f,%.1f %.1fx%.1f)\n", kv.first,
-                            bestRatio, fb.X, fb.Y, fb.Width, fb.Height);
-            }
-        }
-        // 第二步：剩下的按宽高比全局贪心配对
-        struct Pair { double d; int uid; int fi; };
-        std::vector<Pair> pairs;
-        for (auto& kv : unitBox) {
-            RectF sb = kv.second;
-            if (sb.Width <= 0 || sb.Height <= 0) continue;
-            double sa = sb.Width / sb.Height;
-            for (size_t i = 0; i < cands.size(); ++i) {
-                RectF b;
-                cands[i]->path.GetBounds(&b);
                 Pair pr;
-                pr.d = fabs(log((b.Width / b.Height) / sa));
+                pr.r = ia / sa;
                 pr.uid = kv.first;
                 pr.fi = (int)i;
                 pairs.push_back(pr);
             }
         }
-        std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.d < b.d; });
+        std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.r > b.r; });
+        std::map<int, bool> doneUnit;
         for (auto& pr : pairs) {
-            if (doneUnit[pr.uid] || used[pr.fi] || usedPtr.count(cands[pr.fi])) continue;
-            if (pr.d > 0.45) continue;   // 宽高比差太多就不硬塞
+            if (doneUnit[pr.uid] || used[pr.fi]) continue;
+            if (pr.r < 0.25) continue;
             doneUnit[pr.uid] = true;
             used[pr.fi] = true;
-            const int uid = pr.uid;
-            const RectF& sb = unitBox[uid];
-            const int best = pr.fi;
-            const double bestD = pr.d;
             RectF fb;
-            cands[best]->path.GetBounds(&fb);
-            unitFrame[uid] = fb;
-            unitSrc[uid] = sb;
+            cands[pr.fi]->path.GetBounds(&fb);
+            unitFrame[pr.uid] = fb;
+            unitSrc[pr.uid] = unitBox[pr.uid];
+            unitAsIs[pr.uid] = true;
             if (getenv("CDR_DEBUG_CLIP"))
-                fprintf(stderr, "unit %d src=(%.1f,%.1f %.1fx%.1f) -> frame=(%.1f,%.1f %.1fx%.1f) d=%.2f\n",
-                        uid, sb.X, sb.Y, sb.Width, sb.Height, fb.X, fb.Y, fb.Width, fb.Height, bestD);
+                fprintf(stderr, "unit %d -> frame=(%.0f,%.0f %.0fx%.0f) overlap=%.2f\n", pr.uid, fb.X,
+                        fb.Y, fb.Width, fb.Height, pr.r);
+        }
+        // 没有空框可配的（整页通栏那张，Corel 里是直接裁到版心），
+        // 退一步裁到它所在的那块展架底板，至少不糊出页面
+        for (auto& kv : unitBox) {
+            if (doneUnit[kv.first]) continue;
+            RectF sb = kv.second;
+            // 挑包含内容中心且重叠最多的那块底板
+            const RectF* bestPg = nullptr;
+            double bestA = 0;
+            for (auto& bg : pageCsList) {
+                RectF ic;
+                RectF::Intersect(ic, sb, bg);
+                double ia = (double)ic.Width * ic.Height;
+                if (ia > bestA) {
+                    bestA = ia;
+                    bestPg = &bg;
+                }
+            }
+            if (!bestPg) continue;
+            RectF pg;
+            RectF::Intersect(pg, sb, *bestPg);
+            if (pg.Width > 0 && pg.Height > 0) {
+                unitFrame[kv.first] = pg;
+                unitSrc[kv.first] = sb;
+                unitAsIs[kv.first] = true;
+                if (getenv("CDR_DEBUG_CLIP"))
+                    fprintf(stderr, "unit %d -> page clip=(%.0f,%.0f %.0fx%.0f)\n", kv.first, pg.X,
+                            pg.Y, pg.Width, pg.Height);
+            }
         }
         if (getenv("CDR_DEBUG_CLIP"))
-            fprintf(stderr, "units=%d frames=%d skipped=%d\n", (int)unitBox.size(),
-                    (int)unitFrame.size(), (int)unitSkip.size());
+            fprintf(stderr, "units=%d decided=%d\n", (int)unitBox.size(), (int)unitFrame.size());
     }
-
 
     if (GetEnvironmentVariableW(L"CDR_DEBUG", nullptr, 0) > 0) {
         fprintf(stderr, "cdr-view: page=(%.1f,%.1f %.1fx%.1f) content=(%.1f,%.1f %.1fx%.1f) view=(%.1f,%.1f %.1fx%.1f)\n",
@@ -2414,6 +2373,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 fprintf(stderr, "cdr-lowop: kind=%c op=%.3f fill=%d bbox=(%.1f,%.1f %.1fx%.1f)\n",
                         f->kind == Fig::Shape ? 's' : f->kind == Fig::Image ? 'i' : 't',
                         f->st.opacity, f->st.fill, fb.X, fb.Y, fb.Width, fb.Height);
+            }
         }
         for (auto& f : painter.figs()) {
             if (f->page != pageIndex) continue;
@@ -2425,7 +2385,6 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 fprintf(stderr, "cdr-far: kind=%c op=%.3f fill=%d bbox=(%.1f,%.1f %.1fx%.1f)\n",
                         f->kind == Fig::Shape ? 's' : f->kind == Fig::Image ? 'i' : 't',
                         f->st.opacity, f->st.fill, fb.X, fb.Y, fb.Width, fb.Height);
-        }
         }
     }
 
@@ -2503,11 +2462,41 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
         return false;
     };
+    // 绘制次序：Corel 里 PowerClip 的照片贴在展架底板上、而 logo/文字又压在
+    // 照片之上。所以一旦这张页面有落框的 PowerClip 内容，就按「底板 → 内容
+    // → 其余图元」三遍画，否则保持文件里的原始次序。
+    struct DFig { const Fig* f; int idx; };
+    std::vector<DFig> order;
     int drawIdx = 0;
-
     for (auto& f : painter.figs()) {
         if (f->page != pageIndex) continue;
-        int myIdx = drawIdx++;
+        order.push_back(DFig{f.get(), drawIdx++});
+    }
+    if (!unitFrame.empty()) {
+        std::vector<DFig> A, B, C;
+        double viewArea = (double)view.Width * (double)view.Height;
+        for (auto& d : order) {
+            if (d.f->unit >= 0) {
+                B.push_back(d);
+                continue;
+            }
+            RectF b;
+            double a = 0;
+            if (d.f->kind == Fig::Shape && d.f->path.GetBounds(&b) == Ok)
+                a = (double)b.Width * b.Height;
+            if (a >= viewArea * 0.25) A.push_back(d);
+            else C.push_back(d);
+        }
+        order.clear();
+        order.insert(order.end(), A.begin(), A.end());
+        order.insert(order.end(), B.begin(), B.end());
+        order.insert(order.end(), C.begin(), C.end());
+    }
+
+    for (auto& d : order) {
+        const Fig* f = d.f;
+        if (f->page != pageIndex) continue;
+        int myIdx = d.idx;
         if (!onlyList.empty() && !idxInList(onlyList, myIdx)) continue;
         if (idxInList(hideList, myIdx)) continue;
         // 图片没带裁剪框、但页面上有与之完全重合的容器形状（CorelDRAW 里
@@ -2584,8 +2573,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             Matrix xm(f->xfS, 0, 0, f->xfS, f->xfDx, f->xfDy);
             g.MultiplyTransform(&xm);
         }
+        const Fig& fref = *f;
         switch (f->kind) {
-            case Fig::Shape: DrawShapeFig(g, *f); break;
+            case Fig::Shape: DrawShapeFig(g, const_cast<Fig&>(fref)); break;
             case Fig::Image:
                 // PowerClip 容器内的图片按容器框 cover 居中显示（否则只有原始尺寸
                 // 的左上角露在框里，看起来像没嵌入）

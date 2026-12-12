@@ -1494,6 +1494,9 @@ void libcdr::CDRContentCollector::collectBBox(double x0, double y0, double x1, d
         m_vectCanvasSet = true;
         m_vectCanvas = bBox;
       }
+      if (getenv("CDR_DEBUG_BOX") && bBox.getWidth() * bBox.getHeight() > 200000.0)
+        fprintf(stderr, "[vectg] spnd=%u box=(%.1f,%.1f %.1fx%.1f)\n", m_spnd, bBox.getMinX(),
+                bBox.getMinY(), bBox.getWidth(), bBox.getHeight());
     }
     else if (CDR_ALMOST_ZERO(m_page.width) && CDR_ALMOST_ZERO(m_page.height))
     {
