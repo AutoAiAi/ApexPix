@@ -913,16 +913,18 @@ void libcdr::CDRContentCollector::_fillProperties(librevenge::RVNGPropertyList &
   // 透明度只作用于紧接着的那一个填充：样式 blob 是按流顺序读到的，
   // 如果一直粘着不放（以前的做法），一个 0.69 的样式会顺着后面的图元
   // 一路洗下去，整张海报都被冲淡。Corel 是按样式 id 挂的，不是按顺序。
+  const double trS = m_fillTrStart;
+  const double trE = m_fillTrEnd;
   m_fillOpacity = 1.0;
   m_fillTrStart = 1.0;
   m_fillTrEnd = 1.0;
   // 透明度渐变（起止不同）单独给出来，渲染侧再做线性 alpha 渐变
-  if (m_fillTrStart < 0.999 || m_fillTrEnd < 0.999)
+  if (trS < 0.999 || trE < 0.999)
   {
     librevenge::RVNGString s;
-    s.sprintf("%.4f", m_fillTrStart);
+    s.sprintf("%.4f", trS);
     propList.insert("cdr:tr-start", s);
-    s.sprintf("%.4f", m_fillTrEnd);
+    s.sprintf("%.4f", trE);
     propList.insert("cdr:tr-end", s);
   }
   if (m_currentFillStyle.fillType == 0)

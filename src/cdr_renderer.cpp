@@ -597,6 +597,8 @@ struct Fig
     float xfS = 1, xfDx = 0, xfDy = 0;
     // PowerClip 内容段号（libcdr 直绘模式打标记，渲染侧负责落框）
     int unit = -1;
+    // 图元原始类型：0 路径/多边形、1 矩形、2 椭圆
+    int prim = 0;
 
     // 图元所属页面（解析缓存收集全部页面，渲染时按页过滤）
     int page = -1;
@@ -775,6 +777,7 @@ public:
         double x = Len(p, "svg:x"), y = Len(p, "svg:y");
         double w = Len(p, "svg:width"), h = Len(p, "svg:height");
         f->path.AddRectangle(RectF((REAL)x, (REAL)y, (REAL)w, (REAL)h));
+        f->prim = 1;
         f->st = st;
     }
 
@@ -788,6 +791,7 @@ public:
         double rx = Len(p, "svg:rx"), ry = Len(p, "svg:ry");
         if (rx <= 0 && Has(p, "svg:r")) rx = ry = Len(p, "svg:r");
         f->path.AddEllipse(RectF((REAL)(cx - rx), (REAL)(cy - ry), (REAL)(2 * rx), (REAL)(2 * ry)));
+        f->prim = 2;
         f->st = st;
     }
 
@@ -1141,10 +1145,11 @@ private:
             if (GetEnvironmentVariableW(L"CDR_DEBUG", nullptr, 0) > 0)
                 fprintf(stderr, "cdr-opacity: %.4f\n", st.opacity);
         }
-        // 填充透明度渐变（cdr:tr-start/end 是“透明度”，1 = 全透明）
-        // 只在 CDR_TR_RAMP=1 时启用：Corel 的 JSON 里图元组也带着
-        // start=0.69/end=1.0，照搬会把整个工人洗成半透明，实测不可用。
-        if (Has(p, "cdr:tr-start") && getenv("CDR_TR_RAMP")) {
+        // 填充透明度渐变（cdr:tr-start/end 是“透明度”，1 = 全透明）。
+        // 注意这里不清零：这两个值是跟着样式（样式列表）走的，图元自己的
+        // 属性里通常没有。真正生效范围由 DrawShapeFig 限成“渐变填充”，
+        // 实心填充（工人黄帽/工装）一律不受影响。
+        if (Has(p, "cdr:tr-start")) {
             float ts = (float)Num(p, "cdr:tr-start", 1.0);
             float te = (float)Num(p, "cdr:tr-end", ts);
             st.trA = 1.0f - ts;
@@ -1843,8 +1848,23 @@ void DrawShapeFig(Graphics& g, Fig& f)
     const Style& st = f.st;
     f.path.SetFillMode(st.evenOdd ? FillModeAlternate : FillModeWinding);
     // 透明度渐变：沿填充轴从 trA 线性走到 trB（展厅施工的地面椭圆就是这样
-    // 一端亮黄、另一端淡出，用统一 alpha 画会变成一块死黄）
-    bool ramp = (st.trA != st.trB);
+    // 一端亮黄、另一端淡出，用统一 alpha 画会变成一块死黄）。只对椭圆启用，
+    // 其它图元的同类属性是 Corel 的“图元组样式”，照搬会整体洗淡。
+    // 只对“渐变填充”且形状很扁的图元启用透明度渐变：Corel 里 fountain fill
+    // 的透明度沿渐变轴淡出（展厅施工的地面椭圆 2666x509，宽高比 5.2）。
+    // 工人、警示牌也是渐变填充，但形状紧凑，不能一起洗淡。
+    RectF shapeBB;
+    bool flatish = false;
+    if (f.path.GetBounds(&shapeBB) == Ok && shapeBB.Height > 0)
+        flatish = (shapeBB.Width / shapeBB.Height >= 3.0f);
+    bool ramp = (st.trA != st.trB) && st.fill == 2 && st.stops.size() >= 2 &&
+                (f.prim == 2 || flatish);
+    if (getenv("CDR_DEBUG_CLIP") && (st.trA != st.trB)) {
+        RectF b;
+        f.path.GetBounds(&b);
+        fprintf(stderr, "ramp prim=%d trA=%.3f trB=%.3f bbox=(%.0f,%.0f %.0fx%.0f) fill=%d stops=%d\n",
+                f.prim, st.trA, st.trB, b.X, b.Y, b.Width, b.Height, st.fill, (int)st.stops.size());
+    }
     auto rampAlpha = [&](float p) -> float {
         if (!ramp) return st.opacity;
         if (p < 0) p = 0;
