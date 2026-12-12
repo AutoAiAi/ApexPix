@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: 800px 1100px; margin: 0; }
+  body { margin: 0; font-family: "Microsoft YaHei", "Segoe UI", sans-serif; color: #111; }
+  .p { width: 800px; height: 1100px; position: relative; page-break-after: always; }
+  h1 { font-size: 30px; margin: 40px 48px 8px; }
+  h2 { font-size: 19px; margin: 26px 48px 6px; color: #1f4e79; }
+  p { font-size: 14px; line-height: 1.75; margin: 6px 48px; text-align: justify; }
+  .small { font-size: 12px; color: #555; }
+  table { border-collapse: collapse; margin: 12px 48px; font-size: 13px; width: 700px; }
+  th, td { border: 1px solid #888; padding: 5px 8px; }
+  th { background: #e8eef7; }
+  .rule { margin: 14px 48px; height: 3px; background: linear-gradient(90deg, #1f4e79, #f0a500 70%, #ffffff); }
+  .tag { display: inline-block; padding: 2px 8px; margin-right: 6px; border-radius: 10px;
+         background: #e8eef7; color: #1f4e79; font-size: 12px; }
+  .quote { margin: 14px 70px; padding-left: 12px; border-left: 4px solid #f0a500; font-style: italic;
+           font-size: 14px; line-height: 1.7; color: #333; }
+  .imgbox { margin: 14px 48px; }
+  img { width: 360px; border: 1px solid #ccc; }
+  .foot { position: absolute; bottom: 30px; left: 48px; font-size: 11px; color: #999; }
+  .box2 { position: absolute; right: 48px; top: 40px; width: 150px; height: 90px;
+          background: #fff3cd; border: 1px solid #d39e00; border-radius: 8px; padding: 8px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="p">
+  <h1>PDF 渲染器验收报告</h1>
+  <div class="box2">页眉色块<br>含圆角与内边距</div>
+  <p class="small">生成时间 2026-12-10 · 用于验证自研 PDF 页面渲染器（内容流解释 + GDI+ 光栅化）</p>
+  <div class="rule"></div>
+
+  <h2>一、渲染能力清单</h2>
+  <p>本页测试项覆盖：真实字体文本（含中英混排与两端对齐）、矢量路径填充与描边、线性渐变与径向渐变、
+  裁剪路径、图层不透明度、行内标签、表格边框、引用块、内嵌位图以及整页渐变背景。以上元素全部来自
+  PDF 内容流中的操作符，而非内嵌图片，因此可以验证渲染器的解释能力。</p>
+
+  <p><span class="tag">文本</span><span class="tag">路径</span><span class="tag">渐变</span><span class="tag">裁剪</span><span class="tag">图像</span></p>
+
+  <h2>二、文本排布精度</h2>
+  <p>这一段用于观察逐字推进的累积误差。The quick brown fox jumps over the lazy dog, 0123456789.
+  如果字宽取值来自字体的 Widths 数组，长行末尾仍应与容器右边界基本对齐；若使用默认等宽估计，
+  后半行会明显偏移。这里刻意放长，方便肉眼判断。</p>
+
+  <div class="quote">引用：渲染器的价值不在于覆盖全部规范，而在于对常见文档给出稳定、可预期的结果。</div>
+
+  <h2>三、表格</h2>
+  <table>
+    <tr><th>格式</th><th>渲染方式</th><th>状态</th><th>备注</th></tr>
+    <tr><td>SVG</td><td>自研子集解释器</td><td>完成</td><td>路径/渐变/裁剪/文本</td></tr>
+    <tr><td>PSD / PSB</td><td>合并图解码</td><td>完成</td><td>RLE / ZIP / 预测</td></tr>
+    <tr><td>PDF</td><td>内容流解释</td><td>本次新增</td><td>矢量 + 文本 + 图像</td></tr>
+    <tr><td>EXR</td><td>扫描线解码</td><td>完成</td><td>HALF / FLOAT</td></tr>
+    <tr><td>DXF</td><td>实体绘制</td><td>完成</td><td>LINE / ARC / TEXT</td></tr>
+  </table>
+
+  <div class="imgbox"><img src="file:///F:/万能图片查看器/docs/fmt_psd.png" alt="psd"></div>
+  <div class="foot">第 1 页 / 共 2 页</div>
+</div>
+
+<div class="p">
+  <h1>第二页：图形与渐变</h1>
+  <div class="rule"></div>
+  <p>这一页主要验证路径构造与着色：圆形、圆角矩形、多边形、虚线描边、渐变填充的叠加顺序。</p>
+  <svg width="700" height="320" viewBox="0 0 700 320" xmlns="http://www.w3.org/2000/svg" style="margin: 10px 48px;">
+    <defs>
+      <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#1f4e79"/><stop offset="1" stop-color="#59c3ff"/>
+      </linearGradient>
+    </defs>
+    <rect x="10" y="10" width="200" height="130" rx="18" fill="url(#g1)"/>
+    <circle cx="300" cy="75" r="62" fill="#f0a500" opacity="0.9"/>
+    <polygon points="400,140 470,20 540,140" fill="#7b5cff"/>
+    <path d="M20 200 C 120 150, 220 260, 330 200 S 520 150, 660 240" fill="none" stroke="#e8453c" stroke-width="6"/>
+    <line x1="20" y1="290" x2="660" y2="290" stroke="#333" stroke-width="3" stroke-dasharray="12 8"/>
+    <text x="60" y="185" font-size="22" fill="#1f4e79">矢量图形 SVG 子集</text>
+  </svg>
+  <p class="small">说明：本页 SVG 由浏览器排版后整体绘制，PDF 中同样以路径与着色操作符表达。</p>
+  <div class="foot">第 2 页 / 共 2 页</div>
+</div>
+</body>
+</html>

@@ -1,0 +1,1431 @@
+// 自动更新（GitHub Release）
+// ---------------------------------------------------------------------------
+// 参照 AiPhoto 的做法，但这里只有一个 exe，不需要安装器：
+//   ① 查 https://api.github.com/repos/autoaiai/XPic/releases/latest
+//   ② 有新版本就在后台把安装包下到 %LOCALAPPDATA%\全能看图王\updates
+//   ③ 下完验 PE 头（远端返回错误页时别把 HTML 当 exe）
+//   ④ 用户点「立即更新」→ 启动新 exe 的 --apply-update 模式：等旧进程退出，
+//      覆盖旧 exe，再重新启动，然后本进程退出
+#include "updater.h"
+
+#include <winhttp.h>
+#include <wincrypt.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <cstdio>
+#include <cstdarg>
+#include <cwctype>
+#include <map>
+#include <memory>
+#include <atomic>
+#include <thread>
+#include <vector>
+#include <mutex>
+#include <deque>
+#include <string>
+
+namespace Upd {
+
+const wchar_t* kRepoPage = L"https://github.com/autoaiai/XPic";
+const wchar_t* kRepoApiLatest = L"https://api.github.com/repos/autoaiai/XPic/releases/latest";
+
+// ---------------------------------------------------------------- 小工具
+
+static std::string WideToUtf8(const std::wstring& s) {
+    if (s.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+static std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &out[0], n);
+    return out;
+}
+
+std::wstring CurrentVersion() { return XPIC_VERSION; }
+
+std::wstring NormalizeVersion(const std::wstring& s) {
+    size_t i = 0;
+    while (i < s.size() && !iswdigit(s[i])) ++i;
+    std::wstring v;
+    for (; i < s.size(); ++i) {
+        wchar_t c = s[i];
+        if (iswdigit(c) || c == L'.') {
+            v.push_back(c);
+        } else if (c == L'-' || c == L'+' || c == L' ') {
+            break;  // 预发布后缀不参与比较
+        } else {
+            break;
+        }
+    }
+    while (!v.empty() && v.back() == L'.') v.pop_back();
+    return v;
+}
+
+int CompareVersion(const std::wstring& a, const std::wstring& b) {
+    std::wstring x = NormalizeVersion(a), y = NormalizeVersion(b);
+    const wchar_t* p = x.c_str();
+    const wchar_t* q = y.c_str();
+    for (int i = 0; i < 4; ++i) {
+        int nx = 0, ny = 0;
+        while (*p >= L'0' && *p <= L'9') nx = nx * 10 + (*p++ - L'0');
+        while (*q >= L'0' && *q <= L'9') ny = ny * 10 + (*q++ - L'0');
+        if (nx != ny) return nx > ny ? 1 : -1;
+        if (*p == L'.') ++p;
+        if (*q == L'.') ++q;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- JSON（够用就行）
+
+struct JVal {
+    enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } t = NUL;
+    std::wstring s;
+    double num = 0;
+    std::vector<JVal> arr;
+    std::vector<std::pair<std::wstring, JVal>> obj;
+
+    const JVal* get(const wchar_t* key) const {
+        for (const auto& kv : obj)
+            if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    std::wstring str(const wchar_t* key) const {
+        const JVal* v = get(key);
+        return (v && v->t == STR) ? v->s : std::wstring();
+    }
+};
+
+namespace {
+
+struct JParser {
+    const std::string& src;
+    size_t i = 0;
+    explicit JParser(const std::string& s) : src(s) {}
+
+    void ws() {
+        while (i < src.size() && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' ||
+                                  src[i] == '\r'))
+            ++i;
+    }
+    bool lit(const char* w) {
+        size_t n = strlen(w);
+        if (src.compare(i, n, w) != 0) return false;
+        i += n;
+        return true;
+    }
+    static void putUtf8(std::string& o, unsigned cp) {
+        if (cp < 0x80) {
+            o.push_back((char)cp);
+        } else if (cp < 0x800) {
+            o.push_back((char)(0xC0 | (cp >> 6)));
+            o.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            o.push_back((char)(0xE0 | (cp >> 12)));
+            o.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            o.push_back((char)(0x80 | (cp & 0x3F)));
+        } else {
+            o.push_back((char)(0xF0 | (cp >> 18)));
+            o.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            o.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            o.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+    }
+    bool parseString(std::wstring& out) {
+        if (i >= src.size() || src[i] != '"') return false;
+        ++i;
+        std::string raw;
+        while (i < src.size() && src[i] != '"') {
+            char c = src[i++];
+            if (c != '\\') {
+                raw.push_back(c);
+                continue;
+            }
+            if (i >= src.size()) break;
+            char e = src[i++];
+            switch (e) {
+                case 'n': raw.push_back('\n'); break;
+                case 't': raw.push_back('\t'); break;
+                case 'r': raw.push_back('\r'); break;
+                case 'b': raw.push_back('\b'); break;
+                case 'f': raw.push_back('\f'); break;
+                case 'u': {
+                    if (i + 4 > src.size()) return false;
+                    unsigned cp = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        char h = src[i + k];
+                        cp <<= 4;
+                        if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                        else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                    }
+                    i += 4;
+                    putUtf8(raw, cp);
+                    break;
+                }
+                default: raw.push_back(e); break;
+            }
+        }
+        if (i >= src.size()) return false;
+        ++i;
+        out = Utf8ToWide(raw);
+        return true;
+    }
+    bool parseValue(JVal& v, int depth = 0) {
+        if (depth > 40) return false;
+        ws();
+        if (i >= src.size()) return false;
+        char c = src[i];
+        if (c == '{') {
+            v.t = JVal::OBJ;
+            ++i;
+            ws();
+            if (i < src.size() && src[i] == '}') {
+                ++i;
+                return true;
+            }
+            while (true) {
+                ws();
+                std::wstring k;
+                if (!parseString(k)) return false;
+                ws();
+                if (i >= src.size() || src[i] != ':') return false;
+                ++i;
+                JVal child;
+                if (!parseValue(child, depth + 1)) return false;
+                v.obj.emplace_back(k, std::move(child));
+                ws();
+                if (i < src.size() && src[i] == ',') {
+                    ++i;
+                    continue;
+                }
+                if (i < src.size() && src[i] == '}') {
+                    ++i;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '[') {
+            v.t = JVal::ARR;
+            ++i;
+            ws();
+            if (i < src.size() && src[i] == ']') {
+                ++i;
+                return true;
+            }
+            while (true) {
+                JVal child;
+                if (!parseValue(child, depth + 1)) return false;
+                v.arr.push_back(std::move(child));
+                ws();
+                if (i < src.size() && src[i] == ',') {
+                    ++i;
+                    continue;
+                }
+                if (i < src.size() && src[i] == ']') {
+                    ++i;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '"') {
+            v.t = JVal::STR;
+            return parseString(v.s);
+        }
+        if (lit("true")) {
+            v.t = JVal::BOOL;
+            v.num = 1;
+            return true;
+        }
+        if (lit("false")) {
+            v.t = JVal::BOOL;
+            return true;
+        }
+        if (lit("null")) {
+            v.t = JVal::NUL;
+            return true;
+        }
+        // 数字
+        size_t st = i;
+        if (i < src.size() && (src[i] == '-' || src[i] == '+')) ++i;
+        bool any = false;
+        while (i < src.size() && ((src[i] >= '0' && src[i] <= '9') || src[i] == '.' || src[i] == 'e' ||
+                                  src[i] == 'E' || src[i] == '-' || src[i] == '+')) {
+            any = true;
+            ++i;
+        }
+        if (!any) return false;
+        v.t = JVal::NUM;
+        v.num = atof(src.substr(st, i - st).c_str());
+        return true;
+    }
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------- HTTP
+
+namespace {
+
+struct Url {
+    std::wstring host, path;
+    INTERNET_PORT port = 443;
+    bool https = true;
+};
+
+bool CrackUrl(const std::wstring& url, Url& out) {
+    std::wstring u = url;
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.dwHostNameLength = (DWORD)-1;
+    uc.dwUrlPathLength = (DWORD)-1;
+    uc.dwExtraInfoLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(u.c_str(), (DWORD)u.size(), 0, &uc)) return false;
+    out.host.assign(uc.lpszHostName, uc.dwHostNameLength);
+    out.path.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
+    if (uc.dwExtraInfoLength) out.path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    out.port = uc.nPort;
+    out.https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+    if (out.path.empty()) out.path = L"/";
+    return true;
+}
+
+// GET 到内存
+bool HttpGetToBuffer(const std::wstring& url, std::string& body, std::wstring* err,
+                     DWORD* statusOut) {
+    Url u;
+    if (!CrackUrl(url, u)) {
+        if (err) *err = L"地址格式不对";
+        return false;
+    }
+    HINTERNET ses = WinHttpOpen(L"XPiC-Updater/1.0 (+https://github.com/autoaiai/XPic)",
+                                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                                WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) {
+        if (err) *err = L"WinHTTP 初始化失败";
+        return false;
+    }
+    WinHttpSetTimeouts(ses, 8000, 8000, 12000, 20000);
+    DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
+
+    bool ok = false;
+    HINTERNET con = WinHttpConnect(ses, u.host.c_str(), u.port, 0);
+    if (con) {
+        DWORD flags = u.https ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET req = WinHttpOpenRequest(con, L"GET", u.path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (req) {
+            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+            const wchar_t* hdr =
+                L"User-Agent: XPiC-Updater/1.0\r\n"
+                L"Accept: application/vnd.github+json\r\n"
+                L"Cache-Control: no-cache\r\n";
+            if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(req, nullptr)) {
+                DWORD code = 0, len = sizeof(code);
+                WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &code, &len,
+                                    WINHTTP_NO_HEADER_INDEX);
+                if (statusOut) *statusOut = code;
+                if (code == 200) {
+                    DWORD got = 0;
+                    char buf[8192];
+                    while (WinHttpReadData(req, buf, sizeof(buf), &got) && got > 0)
+                        body.append(buf, got);
+                    ok = !body.empty();
+                    if (!ok && err) *err = L"服务器返回空内容";
+                } else if (err) {
+                    wchar_t b[64];
+                    wsprintfW(b, L"HTTP %lu", code);
+                    *err = b;
+                }
+            } else if (err) {
+                *err = L"网络请求失败";
+            }
+            WinHttpCloseHandle(req);
+        }
+        WinHttpCloseHandle(con);
+    } else if (err) {
+        *err = L"连不上服务器";
+    }
+    WinHttpCloseHandle(ses);
+    return ok;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- 查版本
+
+static void CleanNotes(std::wstring& s) {
+    std::wstring o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'\r') continue;
+        o.push_back(s[i] == L'#' ? L' ' : s[i]);
+    }
+    while (!o.empty() && (o.back() == L'\n' || o.back() == L' ')) o.pop_back();
+    while (!o.empty() && (o.front() == L'\n' || o.front() == L' ')) o.erase(o.begin());
+    if (o.size() > 500) o = o.substr(0, 500) + L"…";
+    s = o;
+}
+
+Latest FetchLatest() {
+    Latest r;
+    r.pageUrl = kRepoPage;
+
+    // 测试/内网镜像可覆盖：XPIC_UPDATE_API 指向同格式的 releases/latest JSON
+    std::wstring api = kRepoApiLatest;
+    wchar_t env[1024]{};
+    if (GetEnvironmentVariableW(L"XPIC_UPDATE_API", env, 1024) && env[0]) api = env;
+
+    Log(L"check: GET %ls", api.c_str());
+
+    std::string body;
+    std::wstring err;
+    DWORD code = 0;
+    if (!HttpGetToBuffer(api, body, &err, &code)) {
+        if (code == 404) {
+            r.ok = true;
+            r.noRelease = true;  // 仓库还没有发布过
+            Log(L"check: 404，仓库还没有 Release");
+            return r;
+        }
+        r.error = err.empty() ? L"检查更新失败" : err;
+        if (code) {
+            wchar_t b[32];
+            wsprintfW(b, L" (HTTP %lu)", code);
+            r.error += b;
+        }
+        Log(L"check: 失败 %ls", r.error.c_str());
+        return r;
+    }
+
+    JVal root;
+    JParser p(body);
+    if (!p.parseValue(root) || root.t != JVal::OBJ) {
+        r.error = L"版本信息解析失败";
+        return r;
+    }
+    r.ok = true;
+    r.tag = root.str(L"tag_name");
+    r.version = NormalizeVersion(r.tag);
+    std::wstring html = root.str(L"html_url");
+    if (!html.empty()) r.pageUrl = html;
+    r.notes = root.str(L"body");
+    CleanNotes(r.notes);
+    if (r.version.empty()) {
+        r.error = L"发布里没有版本号";
+        return r;
+    }
+
+    // 选资源：优先 exe，其次 zip
+    const JVal* assets = root.get(L"assets");
+    std::wstring exeUrl, exeName, zipUrl, zipName;
+    long long exeSize = 0;
+    if (assets && assets->t == JVal::ARR) {
+        for (const auto& a : assets->arr) {
+            if (a.t != JVal::OBJ) continue;
+            std::wstring name = a.str(L"name");
+            std::wstring url = a.str(L"browser_download_url");
+            if (url.empty()) continue;
+            std::wstring lower = name;
+            for (auto& c : lower) c = (wchar_t)towlower(c);
+            const JVal* sz = a.get(L"size");
+            long long bytes = (sz && sz->t == JVal::NUM) ? (long long)sz->num : 0;
+            if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".exe") {
+                if (exeUrl.empty()) {
+                    exeUrl = url;
+                    exeName = name;
+                    exeSize = bytes;
+                }
+            } else if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".zip") {
+                if (zipUrl.empty()) {
+                    zipUrl = url;
+                    zipName = name;
+                }
+            }
+        }
+    }
+    if (!exeUrl.empty()) {
+        r.url = exeUrl;
+        r.fileName = exeName;
+        r.size = exeSize;
+    } else if (!zipUrl.empty()) {
+        r.url = zipUrl;
+        r.fileName = zipName;
+    } else {
+        r.error = L"这次发布里没有 exe / zip 安装包";
+        return r;
+    }
+    r.hasUpdate = CompareVersion(r.version, CurrentVersion()) > 0;
+    Log(L"check: 最新=%ls 本机=%ls 有更新=%d pkg=%ls", r.version.c_str(),
+        CurrentVersion().c_str(), r.hasUpdate ? 1 : 0, r.url.c_str());
+    return r;
+}
+
+// ---------------------------------------------------------------- 下载
+
+std::wstring UpdatesDir() {
+    wchar_t appdata[MAX_PATH]{};
+    std::wstring dir;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, appdata)))
+        dir = std::wstring(appdata) + L"\\全能看图王\\updates";
+    else
+        dir = L".\\updates";
+    // 逐级建
+    std::wstring cur;
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if (dir[i] == L'\\' && cur.size() > 3) CreateDirectoryW(cur.c_str(), nullptr);
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+std::wstring PendingFile() { return UpdatesDir() + L"\\pending.ini"; }
+
+void Log(const wchar_t* fmt, ...) {
+    static CRITICAL_SECTION cs;
+    static bool inited = false;
+    if (!inited) { InitializeCriticalSection(&cs); inited = true; }
+    wchar_t msg[1024]{};
+    va_list ap;
+    va_start(ap, fmt);
+    vswprintf_s(msg, fmt, ap);
+    va_end(ap);
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t line[1200]{};
+    swprintf_s(line, L"%02d-%02d %02d:%02d:%02d [%lu] %ls\r\n", st.wMonth, st.wDay, st.wHour,
+               st.wMinute, st.wSecond, (unsigned long)GetCurrentProcessId(), msg);
+    EnterCriticalSection(&cs);
+    std::wstring path = UpdatesDir() + L"\\update.log";
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        // 文件过大就重开一份
+        LARGE_INTEGER sz{};
+        if (GetFileSizeEx(h, &sz) && sz.QuadPart > 256 * 1024) {
+            CloseHandle(h);
+            DeleteFileW(path.c_str());
+            h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+        if (h != INVALID_HANDLE_VALUE) {
+            // 首次写入带 BOM，记事本才不会乱码
+            LARGE_INTEGER zero{};
+            if (GetFileSizeEx(h, &zero) && zero.QuadPart == 0) {
+                const unsigned char bom[2] = {0xFF, 0xFE};
+                DWORD w = 0;
+                WriteFile(h, bom, 2, &w, nullptr);
+            }
+            DWORD w = 0;
+            WriteFile(h, line, (DWORD)(wcslen(line) * sizeof(wchar_t)), &w, nullptr);
+            CloseHandle(h);
+        }
+    }
+    LeaveCriticalSection(&cs);
+}
+
+bool Download(const std::wstring& url, const std::wstring& path, volatile LONG* pct,
+              std::wstring* err) {
+    Url u;
+    if (!CrackUrl(url, u)) {
+        if (err) *err = L"下载地址格式不对";
+        return false;
+    }
+    Log(L"download: %ls -> %ls", url.c_str(), path.c_str());
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (err) *err = L"无法写入下载文件";
+        return false;
+    }
+
+    HINTERNET ses = WinHttpOpen(L"XPiC-Updater/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    bool ok = false;
+    if (ses) {
+        WinHttpSetTimeouts(ses, 15000, 15000, 30000, 60000);
+        DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
+        HINTERNET con = WinHttpConnect(ses, u.host.c_str(), u.port, 0);
+        if (con) {
+            HINTERNET req = WinHttpOpenRequest(con, L"GET", u.path.c_str(), nullptr,
+                                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                               u.https ? WINHTTP_FLAG_SECURE : 0);
+            if (req) {
+                DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+                WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+                const wchar_t* hdr = L"User-Agent: XPiC-Updater/1.0\r\n";
+                if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(req, nullptr)) {
+                    DWORD code = 0, cl = sizeof(code);
+                    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &code, &cl,
+                                        WINHTTP_NO_HEADER_INDEX);
+                    unsigned long long total = 0;
+                    wchar_t lenBuf[64]{};
+                    DWORD lb = sizeof(lenBuf);
+                    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH,
+                                            WINHTTP_HEADER_NAME_BY_INDEX, lenBuf, &lb,
+                                            WINHTTP_NO_HEADER_INDEX))
+                        total = _wcstoui64(lenBuf, nullptr, 10);
+                    if (code == 200) {
+                        DWORD got = 0;
+                        unsigned long long done = 0;
+                        char buf[65536];
+                        ok = true;
+                        while (WinHttpReadData(req, buf, sizeof(buf), &got) && got > 0) {
+                            DWORD wrote = 0;
+                            if (!WriteFile(file, buf, got, &wrote, nullptr) || wrote != got) {
+                                ok = false;
+                                if (err) *err = L"写磁盘失败";
+                                break;
+                            }
+                            done += got;
+                            if (pct && total)
+                                InterlockedExchange(pct, (LONG)(done * 100 / total));
+                        }
+                        if (ok && total && done != total) {
+                            ok = false;
+                            if (err) *err = L"下载不完整";
+                        }
+                    } else if (err) {
+                        wchar_t b[64];
+                        wsprintfW(b, L"HTTP %lu", code);
+                        *err = b;
+                    }
+                } else if (err) {
+                    *err = L"下载请求失败";
+                }
+                WinHttpCloseHandle(req);
+            }
+            WinHttpCloseHandle(con);
+        } else if (err) {
+            *err = L"连不上下载服务器";
+        }
+        WinHttpCloseHandle(ses);
+    }
+    CloseHandle(file);
+    if (!ok) {
+        Log(L"download: 失败 %ls", err ? err->c_str() : L"?");
+        DeleteFileW(path.c_str());
+        return false;
+    }
+    // 验 PE 头：远端挂掉时常回一个 HTML 错误页
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        BYTE mz[2]{};
+        DWORD rd = 0;
+        ReadFile(h, mz, 2, &rd, nullptr);
+        CloseHandle(h);
+        if (rd != 2 || mz[0] != 'M' || mz[1] != 'Z') {
+            // zip 允许 PK 头
+            HANDLE z = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            BYTE pk[2]{};
+            if (z != INVALID_HANDLE_VALUE) {
+                ReadFile(z, pk, 2, &rd, nullptr);
+                CloseHandle(z);
+            }
+            if (rd != 2 || pk[0] != 'P' || pk[1] != 'K') {
+                DeleteFileW(path.c_str());
+                if (err) *err = L"下载到的不是可执行文件";
+                return false;
+            }
+        }
+    }
+    if (pct) InterlockedExchange(pct, 100);
+    Log(L"download: 完成");
+    return true;
+}
+
+// ---------------------------------------------------------------- 多线程下载
+// 大文件（AiPhoto 安装包 100MB+）单连接只能跑到一条 TCP 的带宽，这里按 Range
+// 切 8 段并发拉，最后拼成一个文件。取不到 Content-Range 就老实退回单线程。
+
+namespace {
+
+bool ProbeRanges(const std::wstring& url, long long* total, bool* acceptRanges,
+                 std::wstring* err) {
+    *total = 0;
+    *acceptRanges = false;
+    Url u;
+    if (!CrackUrl(url, u)) {
+        if (err) *err = L"下载地址格式不对";
+        return false;
+    }
+    HINTERNET ses = WinHttpOpen(L"XPiC-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    bool ok = false;
+    if (ses) {
+        // 探测只发一个 1 字节请求，超时收紧：直链抖时别让用户干等半分钟
+        WinHttpSetTimeouts(ses, 5000, 8000, 8000, 10000);
+        DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
+        HINTERNET con = WinHttpConnect(ses, u.host.c_str(), u.port, 0);
+        if (con) {
+            HINTERNET req = WinHttpOpenRequest(con, L"GET", u.path.c_str(), nullptr,
+                                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                               u.https ? WINHTTP_FLAG_SECURE : 0);
+            if (req) {
+                DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+                WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+                const wchar_t* hdr = L"User-Agent: XPiC-Dl/1.0\r\nRange: bytes=0-0\r\n";
+                if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(req, nullptr)) {
+                    DWORD code = 0, cl = sizeof(code);
+                    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &code, &cl,
+                                        WINHTTP_NO_HEADER_INDEX);
+                    if (code == 206) {
+                        wchar_t cr[128]{};
+                        DWORD cb = sizeof(cr);
+                        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_RANGE,
+                                                WINHTTP_HEADER_NAME_BY_INDEX, cr, &cb,
+                                                WINHTTP_NO_HEADER_INDEX)) {
+                            const wchar_t* slash = wcschr(cr, L'/');
+                            if (slash) *total = _wcstoui64(slash + 1, nullptr, 10);
+                        }
+                        *acceptRanges = (*total > 0);
+                        ok = true;
+                    } else if (code == 200) {
+                        wchar_t lenBuf[64]{};
+                        DWORD lb = sizeof(lenBuf);
+                        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH,
+                                                WINHTTP_HEADER_NAME_BY_INDEX, lenBuf, &lb,
+                                                WINHTTP_NO_HEADER_INDEX))
+                            *total = _wcstoui64(lenBuf, nullptr, 10);
+                        ok = true;  // 能下，但不支持分段
+                    } else if (err) {
+                        wchar_t b[64];
+                        wsprintfW(b, L"HTTP %lu", code);
+                        *err = b;
+                    }
+                }
+                WinHttpCloseHandle(req);
+            }
+            WinHttpCloseHandle(con);
+        }
+        WinHttpCloseHandle(ses);
+    }
+    return ok;
+}
+
+// GitHub 直链在这边常常只有一两百 KB/s，配一条加速前缀一起测速择优
+std::vector<std::wstring> BuildMirrors(const std::wstring& url) {
+    std::vector<std::wstring> out;
+    out.push_back(url);
+    if (url.find(L"github.com/") != std::wstring::npos ||
+        url.find(L"githubusercontent.com/") != std::wstring::npos)
+        out.push_back(std::wstring(L"https://ghfast.top/") + url);
+    return out;
+}
+
+// 拉 1 MB 采样，返回字节/秒（<=0 表示这条不通）
+double SampleSpeed(const std::wstring& url) {
+    Url u;
+    if (!CrackUrl(url, u)) return 0.0;
+    HINTERNET ses = WinHttpOpen(L"XPiC-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return 0.0;
+    WinHttpSetTimeouts(ses, 9000, 9000, 9000, 9000);
+    DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
+    double bps = 0.0;
+    HINTERNET con = WinHttpConnect(ses, u.host.c_str(), u.port, 0);
+    if (con) {
+        HINTERNET req = WinHttpOpenRequest(con, L"GET", u.path.c_str(), nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           u.https ? WINHTTP_FLAG_SECURE : 0);
+        if (req) {
+            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+            const wchar_t* hdr = L"User-Agent: XPiC-Dl/1.0\r\nAccept-Encoding: identity\r\n"
+                                 L"Range: bytes=0-1048575\r\n";
+            if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(req, nullptr)) {
+                DWORD code = 0, cl = sizeof(code);
+                WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &code, &cl,
+                                    WINHTTP_NO_HEADER_INDEX);
+                if (code == 206 || code == 200) {
+                    std::vector<char> buf(131072);
+                    long long got = 0;
+                    DWORD n = 0;
+                    ULONGLONG t0 = GetTickCount64();
+                    while (got < (1LL << 20)) {
+                        if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &n) || !n) break;
+                        got += n;
+                        if (GetTickCount64() - t0 > 8000) break;
+                    }
+                    double sec = (double)(GetTickCount64() - t0) / 1000.0;
+                    if (sec > 0.05) bps = (double)got / sec;
+                }
+            }
+            WinHttpCloseHandle(req);
+        }
+        WinHttpCloseHandle(con);
+    }
+    WinHttpCloseHandle(ses);
+    return bps;
+}
+
+// 单次请求拉 [from,end]，返回这次真正写进文件的字节数（0 = 这轮没拿到）
+// 连接复用：con 由调用方持有，请求失败才关掉重开，避免 1MB 一块就重握一次 TLS
+long long PullChunkOnce(HINTERNET ses, HINTERNET& con, const Url& u, HANDLE file, long long from,
+                        long long end, volatile LONG64* shared, volatile LONG* cancel,
+                        volatile LONG* badStatus) {
+    if (from > end) return 0;
+    if (!con) {
+        con = WinHttpConnect(ses, u.host.c_str(), u.port, 0);
+        if (!con) return 0;
+    }
+    HINTERNET req = WinHttpOpenRequest(con, L"GET", u.path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                       u.https ? WINHTTP_FLAG_SECURE : 0);
+    long long written = 0;
+    if (req) {
+        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+        wchar_t hdr[192];
+        wsprintfW(hdr,
+                  L"User-Agent: XPiC-Dl/1.0\r\nAccept-Encoding: identity\r\n"
+                  L"Connection: keep-alive\r\nRange: bytes=%I64d-%I64d\r\n", from, end);
+        if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(req, nullptr)) {
+            DWORD code = 0, cl = sizeof(code);
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &code, &cl,
+                                WINHTTP_NO_HEADER_INDEX);
+            if (code == 206) {
+                LARGE_INTEGER off;
+                off.QuadPart = from;
+                SetFilePointerEx(file, off, nullptr, FILE_BEGIN);
+                std::vector<char> buf(262144);
+                DWORD got = 0;
+                while (from + written <= end) {
+                    DWORD ask = (DWORD)((end - (from + written) + 1) < (long long)buf.size()
+                                            ? (end - (from + written) + 1)
+                                            : (long long)buf.size());
+                    if (!WinHttpReadData(req, buf.data(), ask, &got) || got == 0) break;
+                    if (cancel && *cancel) break;
+                    DWORD wrote = 0;
+                    if (!WriteFile(file, buf.data(), got, &wrote, nullptr) || wrote != got) break;
+                    written += got;
+                    InterlockedExchangeAdd64(shared, (LONG64)got);
+                }
+                WinHttpCloseHandle(req);
+                // 读中断（超时/被掐）说明这条连接脏了，交给上层下一轮
+                if (from + written <= end) { WinHttpCloseHandle(con); con = nullptr; }
+                return written;
+            }
+            InterlockedExchange(badStatus, code ? (LONG)code : 1);
+        }
+        WinHttpCloseHandle(req);
+    }
+    WinHttpCloseHandle(con);
+    con = nullptr;
+    return written;
+}
+
+}  // namespace
+
+bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile LONG* pct,
+                   std::wstring* err, volatile LONG* cancel, int threads) {
+    if (threads <= 0) threads = 12;
+    long long total = 0;
+    bool ranges = false;
+    std::wstring perr;
+    // 直链 + 镜像并行探测，最多等 12 秒：WinHTTP 偶发卡在代理/握手时不至于
+    // 把窗口钉在 0% 上；探测不过关的照样留在候选池里（单连接抖，并发常常能跑）
+    struct ProbeOut {
+        std::mutex m;
+        long long total = 0;
+        bool ranges = false;
+        bool ok = false;
+        bool done = false;
+    };
+    std::vector<std::wstring> cands = BuildMirrors(url);
+    std::vector<std::shared_ptr<ProbeOut>> outs;
+    std::vector<std::thread> probes;
+    for (const auto& cand : cands) {
+        auto out = std::make_shared<ProbeOut>();
+        outs.push_back(out);
+        probes.emplace_back([cand, out]() {
+            long long t = 0;
+            bool r = false;
+            std::wstring e;
+            bool ok = ProbeRanges(cand, &t, &r, &e);
+            std::lock_guard<std::mutex> lk(out->m);
+            out->total = t;
+            out->ranges = r;
+            out->ok = ok;
+            out->done = true;
+        });
+    }
+    std::vector<std::wstring> live;
+    DWORD probeT0 = GetTickCount();
+    while (GetTickCount() - probeT0 < 12000) {
+        int doneCnt = 0;
+        {
+            long long t0 = 0;
+            for (auto& o : outs) {
+                std::lock_guard<std::mutex> lk(o->m);
+                if (!o->done) continue;
+                ++doneCnt;
+                if (o->ok && o->ranges && o->total > 0 && t0 <= 0) t0 = o->total;
+            }
+            if (t0 > 0) total = t0;
+        }
+        if ((int)outs.size() == doneCnt || total > 0) break;
+        Sleep(100);
+    }
+    for (auto& t : probes) t.detach();  // 可能卡在系统网络栈里，不阻塞下载
+
+    for (size_t i = 0; i < outs.size(); ++i) {
+        std::lock_guard<std::mutex> lk(outs[i]->m);
+        if (!outs[i]->done) continue;
+        if (outs[i]->ok && outs[i]->ranges) live.push_back(cands[i]);
+        if (total <= 0 && outs[i]->ok && outs[i]->total > 0) total = outs[i]->total;
+    }
+    if (live.empty()) {
+        if (total <= 0) {
+            // 探测全超时：交回单线程，让它把「网络/代理不可用」直接报给用户
+            Log(L"dl-multi: 探测 12 秒无响应，转单线程");
+            return Download(url, path, pct, err);
+        }
+        live.push_back(url);
+    }
+    if (total > 0 && !cands.empty() && live.front() != cands.front()) {
+        Log(L"dl-multi: 直链探测抖动，照样并进候选池");
+        live.insert(live.begin(), cands.front());
+    }
+    std::wstring useUrl = live.front();
+    ranges = true;  // live 里的地址都是探测过 Range 的
+    if (live.size() > 1) {
+        // 两条一起用，不挑单源：单源 16 连接容易被限流（ghfast 429），
+        // 某条被封时任务自动切到另一条。这里不再测速——1MB 采样在网络抖时
+        // 要白等十几秒，收益还不如直接开跑
+        useUrl = url;
+        Log(L"dl-multi: 双源并行（直链 + ghfast），单线程兜底用直链");
+    }
+    Log(L"dl-multi: url=%ls total=%lld ranges=%d threads=%d", useUrl.c_str(), total,
+        ranges ? 1 : 0, threads);
+    // 太小或者不分段：直接单线程，省事
+    if (!ranges || total < (8LL << 20) || threads < 2) return Download(useUrl, path, pct, err);
+
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        if (err) *err = L"无法写入下载文件";
+        return false;
+    }
+    LARGE_INTEGER sz;
+    sz.QuadPart = total;
+    SetFilePointerEx(f, sz, nullptr, FILE_BEGIN);
+    SetEndOfFile(f);
+    CloseHandle(f);
+
+    if (threads > 24) threads = 24;
+    // 分块 + 多轮：东西切成 1~8 MB 的小块，谁抢到谁拉；
+    // 某块中途断了就留到下一轮给别的连接接手，只补没拿到的那一段。
+    long long chunk = total / (long long)(threads * 6);
+    if (chunk < (512LL << 10)) chunk = 512LL << 10;
+    if (chunk > (4LL << 20)) chunk = 4LL << 20;
+    std::vector<std::pair<long long, long long>> chunks;
+    chunks.reserve((size_t)(total / chunk + 1));
+    for (long long s = 0; s < total; s += chunk) {
+        long long e = s + chunk - 1;
+        if (e > total - 1) e = total - 1;
+        chunks.emplace_back(s, e);
+    }
+    std::vector<long long> gotChunk(chunks.size(), 0);
+    int workers = 0;
+    std::vector<int> workerSrc;
+    {
+        // 连接数按 threads 走，具体用哪条源在 worker 里动态选
+        // （某条 429 被封就自动换另一条，不再固定分配）
+        workers = threads;
+        if ((int)chunks.size() < workers) workers = (int)chunks.size();
+        if (workers < 1) workers = 1;
+        workerSrc.assign((size_t)workers, 0);
+    }
+
+    std::vector<Url> srcUrls(live.size());
+    for (size_t s = 0; s < live.size(); ++s) {
+        if (!CrackUrl(live[s], srcUrls[s])) {
+            if (err) *err = L"下载地址解析失败";
+            return false;
+        }
+    }
+
+    volatile LONG64 done = 0;
+    volatile LONG badStatus = 0;
+    std::wstring pathCopy = path;
+    // 每条源的冷却时间（GetTickCount64）：撞 429 就先别碰它，任务自动走另一条
+    std::vector<long long> banUntil(live.size(), 0);
+    std::vector<long long> srcBytes(live.size(), 0);
+    std::vector<int> srcGood(live.size(), 0);  // 命中成功率打分，谁靠谱多用谁
+    // 抢块队列：没有轮次屏障，谁空谁拿，拉不动的块立刻回队给别人
+    std::mutex qm;
+    std::deque<size_t> qd;
+    for (size_t k = 0; k < chunks.size(); ++k) qd.push_back(k);
+    std::vector<int> ctry(chunks.size(), 0);
+    std::atomic<int> remaining{(int)chunks.size()};
+    std::vector<std::thread> pool;
+    for (int i = 0; i < workers; ++i) {
+        pool.emplace_back([&, i]() {
+            HANDLE file = CreateFileW(pathCopy.c_str(), GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+            HINTERNET ses = WinHttpOpen(L"XPiC-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            if (file == INVALID_HANDLE_VALUE || !ses) {
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+                if (ses) WinHttpCloseHandle(ses);
+                return;
+            }
+            WinHttpSetTimeouts(ses, 6000, 6000, 5000, 5000);
+            DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
+            std::vector<HINTERNET> con(live.size(), nullptr);
+            while (remaining.load() > 0) {
+                if (cancel && *cancel) break;
+                size_t idx = 0;
+                bool took = false;
+                {
+                    std::lock_guard<std::mutex> lk(qm);
+                    if (!qd.empty()) {
+                        idx = qd.front();
+                        qd.pop_front();
+                        took = true;
+                    }
+                }
+                if (!took) {
+                    Sleep(20);
+                    continue;
+                }
+                const long long chunkLen = chunks[idx].second - chunks[idx].first + 1;
+                bool full = false;
+                for (int t = 0; t < 4 && !full; ++t) {
+                    if (cancel && *cancel) break;
+                    long long from = chunks[idx].first + gotChunk[idx];
+                    if (from > chunks[idx].second) {
+                        full = true;
+                        break;
+                    }
+                    // 跳过冷却中的源，再按成功率挑最靠谱的那条；
+                    // 一直超时的源分数会掉到 0，不会再让 worker 白等
+                    size_t pick = live.size();
+                    size_t startAt = (idx + (size_t)i) % live.size();
+                    int bestScore = -1;
+                    for (size_t k = 0; k < live.size(); ++k) {
+                        size_t cand = (startAt + k) % live.size();
+                        if ((long long)InterlockedCompareExchange64(
+                                (volatile LONG64*)&banUntil[cand], 0, 0) >
+                            (long long)GetTickCount64())
+                            continue;
+                        int sc = (int)srcGood[cand];
+                        if (sc > bestScore) {
+                            bestScore = sc;
+                            pick = cand;
+                        }
+                    }
+                    if (pick == live.size()) {  // 全在冷却，等一下再来
+                        Sleep(80);
+                        continue;
+                    }
+                    long long n = PullChunkOnce(ses, con[pick], srcUrls[pick], file, from,
+                                                chunks[idx].second, &done, cancel, &badStatus);
+                    if (n > 0) {
+                        gotChunk[idx] += n;
+                        InterlockedExchangeAdd64((volatile LONG64*)&srcBytes[pick], (LONG64)n);
+                        InterlockedExchange((volatile LONG*)&srcGood[pick], srcGood[pick] + 1);
+                        if (gotChunk[idx] >= chunkLen) full = true;
+                        continue;
+                    }
+                    // 冷却别太长：一个 429 不该让一堆连接一起等 3 秒
+                    long long cool = (badStatus == 429 || badStatus == 403) ? 1200 : 500;
+                    InterlockedExchange64((volatile LONG64*)&banUntil[pick],
+                                          (LONG64)(GetTickCount64() + (ULONGLONG)cool));
+                    if (srcGood[pick] > 0)
+                        InterlockedExchange((volatile LONG*)&srcGood[pick], srcGood[pick] - 1);
+                    Sleep(60);
+                }
+                if (cancel && *cancel) break;
+                if (full) {
+                    remaining.fetch_sub(1);
+                } else {
+                    int c = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(qm);
+                        c = ++ctry[idx];
+                        if (c <= 12) qd.push_back(idx);
+                    }
+                    if (c > 12) {
+                        Log(L"dl-multi: 块 %zu 放弃（重试 %d 次）", idx, c);
+                        remaining.fetch_sub(1);
+                    }
+                }
+            }
+            for (HINTERNET& c : con)
+                if (c) WinHttpCloseHandle(c);
+            WinHttpCloseHandle(ses);
+            CloseHandle(file);
+        });
+    }
+    if (pct) InterlockedExchange(pct, 0);
+    {
+        LONG lastPct = -1;
+        long long lastD = 0;
+        DWORD lastMove = GetTickCount();
+        DWORD lastClear = lastMove;
+        while (remaining.load() > 0) {
+            Sleep(150);
+            long long d = (long long)InterlockedCompareExchange64(&done, 0, 0);
+            LONG p = total ? (LONG)(d * 100 / total) : 0;
+            if (p > 100) p = 100;
+            if (pct) InterlockedExchange(pct, p);
+            if (p / 10 != lastPct / 10) {
+                lastPct = p;
+                Log(L"dl-multi: %ld%% (%lld/%lld)", p, d, total);
+            }
+            if (d > lastD) {
+                lastD = d;
+                lastMove = GetTickCount();
+            } else {
+                DWORD idle = GetTickCount() - lastMove;
+                // 全源同时被限流/抖起来时，光靠冷却会一直干等：定期全部解封
+                if (idle > 12000 && GetTickCount() - lastClear > 12000) {
+                    lastClear = GetTickCount();
+                    for (size_t s = 0; s < live.size(); ++s)
+                        InterlockedExchange64((volatile LONG64*)&banUntil[s], 0);
+                    Log(L"dl-multi: 卡了 %lu 秒，清空源冷却重试", idle / 1000);
+                }
+                // 一点字节都进不来超过 45 秒：别让窗口永远停在 0%，交回单线程报错
+                if (d == 0 && idle > 45000) {
+                    Log(L"dl-multi: 45 秒零字节，放弃分段转单线程");
+                    break;
+                }
+            }
+            if (cancel && *cancel) break;
+        }
+    }
+    for (auto& t : pool) t.join();
+    bool allFull = true;
+    for (size_t k = 0; k < chunks.size(); ++k) {
+        if (gotChunk[k] < chunks[k].second - chunks[k].first + 1) {
+            allFull = false;
+            break;
+        }
+    }
+
+    if (cancel && *cancel) {
+        DeleteFileW(path.c_str());
+        if (err) *err = L"已取消";
+        return false;
+    }
+    if (!allFull) {
+        Log(L"dl-multi: 分段失败 bad=%ld got=%lld/%lld，转单线程", (long)badStatus, (long long)done,
+            total);
+        DeleteFileW(path.c_str());
+        if (pct) InterlockedExchange(pct, 0);
+        return Download(useUrl, path, pct, err);
+    }
+    if (pct) InterlockedExchange(pct, 100);
+    for (size_t s = 0; s < live.size(); ++s)
+        Log(L"dl-multi: %ls 贡献 %lld 字节",
+            live[s].find(L"ghfast.top") != std::wstring::npos ? L"ghfast" : L"直链",
+            (long long)srcBytes[s]);
+    Log(L"dl-multi: 完成 %lld 字节", total);
+    return true;
+}
+
+// ---------------------------------------------------------------- AiPhoto 安装包
+
+std::wstring PackagesDir() {
+    wchar_t appdata[MAX_PATH]{};
+    std::wstring dir;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, appdata)))
+        dir = std::wstring(appdata) + L"\\全能看图王\\packages";
+    else
+        dir = L".\\packages";
+    std::wstring cur;
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if (dir[i] == L'\\' && cur.size() > 3) CreateDirectoryW(cur.c_str(), nullptr);
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+// 本机安装器（开发机 / 内网镜像）：F:\AiPhoto\installer\AiPhoto-Installer.exe
+std::wstring AiPhotoLocalInstaller() {
+    std::wstring dir = L"F:\\AiPhoto\\installer";
+    wchar_t env[1024]{};
+    if (GetEnvironmentVariableW(L"XPIC_AIPHOTO_INSTALLER_DIR", env, 1024) && env[0]) dir = env;
+    std::wstring exe = dir + L"\\AiPhoto-Installer.exe";
+    DWORD a = GetFileAttributesW(exe.c_str());
+    if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return exe;
+    return std::wstring();
+}
+
+namespace {
+
+bool ReadTextFileAuto(const std::wstring& path, std::string* utf8Out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::string raw;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) raw.append(buf, got);
+    CloseHandle(h);
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        std::wstring w((const wchar_t*)(raw.data() + 2), (raw.size() - 2) / sizeof(wchar_t));
+        *utf8Out = WideToUtf8(w);
+        return true;
+    }
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF) raw.erase(0, 3);  // UTF-8 BOM
+    *utf8Out = raw;
+    return true;
+}
+
+// 从 releases/latest JSON 里挑 Windows 安装包
+AiPhotoPkg PkgFromReleaseJson(const std::string& body, long long manifestSize) {
+    AiPhotoPkg p;
+    JVal root;
+    JParser jp(body);
+    if (!jp.parseValue(root) || root.t != JVal::OBJ) {
+        p.error = L"版本信息解析失败";
+        return p;
+    }
+    p.version = NormalizeVersion(root.str(L"tag_name"));
+    const JVal* assets = root.get(L"assets");
+    if (!assets || assets->t != JVal::ARR) {
+        p.error = L"发布里没有安装包";
+        return p;
+    }
+    for (const auto& a : assets->arr) {
+        if (a.t != JVal::OBJ) continue;
+        std::wstring name = a.str(L"name");
+        std::wstring url = a.str(L"browser_download_url");
+        if (name.empty() || url.empty()) continue;
+        std::wstring low = name;
+        for (auto& c : low) c = (wchar_t)towlower(c);
+        if (low.size() < 4 || low.substr(low.size() - 4) != L".exe") continue;
+        p.url = url;
+        p.fileName = name;
+        const JVal* sz = a.get(L"size");
+        p.size = (sz && sz->t == JVal::NUM) ? (long long)sz->num : manifestSize;
+        p.ok = true;
+        return p;
+    }
+    p.error = L"发布里没有 .exe 安装包";
+    return p;
+}
+
+}  // namespace
+
+AiPhotoPkg FetchAiPhotoPkg() {
+    AiPhotoPkg p;
+    // ① 本机清单：AiPhoto 官网 feed（开发机上就是 F:\AiPhoto\installer\site\AiPhoto.json）
+    std::wstring manifest = L"F:\\AiPhoto\\installer\\site\\AiPhoto.json";
+    wchar_t env[1024]{};
+    if (GetEnvironmentVariableW(L"XPIC_AIPHOTO_JSON", env, 1024) && env[0]) manifest = env;
+    std::string text;
+    if (ReadTextFileAuto(manifest, &text) && !text.empty()) {
+        JVal v;
+        JParser jp(text);
+        if (jp.parseValue(v) && v.t == JVal::OBJ) {
+            p.version = v.str(L"version");
+            p.url = v.str(L"file");
+            p.fileName = v.str(L"fileName");
+            p.sha256 = v.str(L"sha256");
+            const JVal* sz = v.get(L"size");
+            if (sz && sz->t == JVal::NUM) p.size = (long long)sz->num;
+            if (!p.url.empty()) {
+                p.ok = true;
+                Log(L"aiphoto: 清单 %ls -> %ls", manifest.c_str(), p.url.c_str());
+                return p;
+            }
+        }
+    }
+    // ② GitHub releases/latest
+    std::wstring api = L"https://api.github.com/repos/autoaiai/AiPhoto/releases/latest";
+    if (GetEnvironmentVariableW(L"XPIC_AIPHOTO_API", env, 1024) && env[0]) api = env;
+    std::string body;
+    std::wstring err;
+    DWORD code = 0;
+    if (!HttpGetToBuffer(api, body, &err, &code)) {
+        p.error = err.empty() ? L"查不到 AiPhoto 安装包" : err;
+        return p;
+    }
+    return PkgFromReleaseJson(body, 0);
+}
+
+bool Sha256File(const std::wstring& path, std::wstring* hex) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = false;
+    HCRYPTPROV prov = 0;
+    HCRYPTHASH hash = 0;
+    if (CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+        CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash)) {
+        unsigned char buf[65536];
+        DWORD got = 0;
+        while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
+            CryptHashData(hash, buf, got, 0);
+        unsigned char digest[32]{};
+        DWORD dlen = sizeof(digest);
+        if (CryptGetHashParam(hash, HP_HASHVAL, digest, &dlen, 0) && dlen == 32) {
+            std::wstring s;
+            wchar_t b[8];
+            for (int i = 0; i < 32; ++i) {
+                wsprintfW(b, L"%02x", digest[i]);
+                s += b;
+            }
+            *hex = s;
+            ok = true;
+        }
+    }
+    if (hash) CryptDestroyHash(hash);
+    if (prov) CryptReleaseContext(prov, 0);
+    CloseHandle(h);
+    return ok;
+}
+
+// ---------------------------------------------------------------- 解压 / 应用
+
+bool ExtractZip(const std::wstring& zip, const std::wstring& dir, std::wstring* exeOut,
+                std::wstring* err) {
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring cmd = L"powershell -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive "
+                       L"-LiteralPath '" +
+                       zip + L"' -DestinationPath '" + dir + L"' -Force\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                        nullptr, &si, &pi)) {
+        if (err) *err = L"解压失败（起不了 PowerShell）";
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 60000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*.exe").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err) *err = L"压缩包里没有 exe";
+        return false;
+    }
+    *exeOut = dir + L"\\" + fd.cFileName;
+    FindClose(h);
+    return true;
+}
+
+bool LaunchApply(const std::wstring& newExe, const std::wstring& targetExe) {
+    wchar_t cmd[2048]{};
+    swprintf_s(cmd, L"\"%ls\" --apply-update \"%ls\" %lu", newExe.c_str(), targetExe.c_str(),
+               (unsigned long)GetCurrentProcessId());
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+        return false;
+    Log(L"apply: 已启动更新进程 cmd=%ls", cmd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+static bool CopyOver(const std::wstring& src, const std::wstring& dst) {
+    std::wstring tmp = dst + L".new";
+    if (!CopyFileW(src.c_str(), tmp.c_str(), FALSE)) return false;
+    for (int i = 0; i < 40; ++i) {
+        if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        Sleep(250);
+    }
+    DeleteFileW(tmp.c_str());
+    return false;
+}
+
+int RunApplyUpdate(const std::wstring& args) {
+    // 参数：<目标 exe> <旧进程 pid>
+    std::vector<std::wstring> a;
+    size_t i = 0;
+    while (i < args.size()) {
+        while (i < args.size() && args[i] == L' ') ++i;
+        if (i >= args.size()) break;
+        std::wstring s;
+        if (args[i] == L'"') {
+            ++i;
+            while (i < args.size() && args[i] != L'"') s.push_back(args[i++]);
+            if (i < args.size()) ++i;
+        } else {
+            while (i < args.size() && args[i] != L' ') s.push_back(args[i++]);
+        }
+        a.push_back(s);
+    }
+    if (a.size() < 2) return 2;
+
+    std::wstring target = a[0];
+    DWORD pid = (DWORD)_wtoi(a[1].c_str());
+    Log(L"apply-run: 目标=%ls 等旧进程=%lu", target.c_str(), (unsigned long)pid);
+    HANDLE old = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (old) {
+        WaitForSingleObject(old, 60000);
+        CloseHandle(old);
+    }
+    Sleep(400);
+
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+
+    bool ok = false;
+    for (int i = 0; i < 6 && !ok; ++i) {
+        ok = CopyOver(self, target);
+        if (!ok) Sleep(700);
+    }
+    Log(L"apply-run: 覆盖=%d", ok ? 1 : 0);
+    if (ok) {
+        // 装好了就清掉待装标记，避免新版本启动后又弹一次「已就绪」
+        DeleteFileW(PendingFile().c_str());
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::wstring cmd = L"\"" + target + L"\"";
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+        buf.push_back(0);
+        if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
+                           &pi)) {
+            Log(L"apply-run: 已重启 %ls", target.c_str());
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    } else {
+        Log(L"apply-run: 覆盖失败");
+    }
+    return ok ? 0 : 1;
+}
+
+}  // namespace Upd

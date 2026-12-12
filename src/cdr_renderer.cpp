@@ -1,0 +1,2662 @@
+// cdr_renderer.cpp —— CorelDRAW (.cdr) 完整矢量预览
+//
+// 解码由 libcdr 完成（CorelDRAW 官方开源实现，MPL 2.0）。它把文档解析结果通过
+// librevenge 的 RVNGDrawingInterface 回调吐出来；这里实现该接口，先把每个图元
+// 收进显示列表（记录矢量路径、样式、文本、嵌入位图），算出内容包围盒后再统一
+// 变换、用 GDI+ 一次性画成位图。不依赖任何外部 DLL。
+//
+// 为什么要两段式：CorelDRAW 文档里的对象坐标是「文档绝对坐标」，常常和 libcdr
+// 给出的页面框（svg:width/height）不一致（例如页面 1190×1683 pt，而图形画在
+// 2821,608 这种位置）。直接按页面框绘制会得到一张白纸，所以先量出真实内容范围，
+// 内容完全落在页面外时改用内容包围盒取景。
+#include "cdr_renderer.h"
+
+#include <windows.h>
+#include <gdiplus.h>
+#include <shlwapi.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <zlib.h>
+#include <algorithm>
+#include <map>
+#include <set>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <librevenge/librevenge.h>
+#include <librevenge-stream/librevenge-stream.h>
+#include <libcdr/libcdr.h>
+
+using namespace Gdiplus;
+using namespace librevenge;
+
+namespace {
+
+const double kPi = 3.14159265358979323846;
+long dbgGraphicImages = 0;
+long dbgFillImages = 0;
+unsigned long dbgFillBytes = 0;
+bool dbgText = false;
+
+// ------------------------------------------------------------------ 属性读取
+// 把所有长度统一换算成 pt（1pt = 1/72 inch），GDI+ 内部用 UnitPoint 正好对齐
+double Len(const RVNGPropertyList& p, const char* key, double dflt = 0.0)
+{
+    const RVNGProperty* pr = p[key];
+    if (!pr) return dflt;
+    double v = pr->getDouble();
+    switch (pr->getUnit()) {
+        case RVNG_INCH: return v * 72.0;
+        case RVNG_POINT: return v;
+        case RVNG_TWIP: return v / 20.0;
+        default: return v;  // PERCENT / GENERIC 按原值
+    }
+}
+
+double Num(const RVNGPropertyList& p, const char* key, double dflt = 0.0)
+{
+    const RVNGProperty* pr = p[key];
+    return pr ? pr->getDouble() : dflt;
+}
+
+std::string Str(const RVNGPropertyList& p, const char* key, const char* dflt = "")
+{
+    const RVNGProperty* pr = p[key];
+    return pr ? std::string(pr->getStr().cstr()) : std::string(dflt);
+}
+
+bool Has(const RVNGPropertyList& p, const char* key) { return p[key] != nullptr; }
+
+std::vector<BYTE> DecodeBinaryProp(const RVNGPropertyList& p, const char* key)
+{
+    const RVNGProperty* pr = p[key];
+    if (!pr) return {};
+    // 二进制属性对外只暴露 getStr()，这里是 base64；必须解回字节。
+    RVNGBinaryData data(pr->getStr());
+    if (data.empty()) return {};
+    const unsigned char* raw = data.getDataBuffer();
+    unsigned long sz = data.size();
+    if (!raw || !sz) return {};
+    return std::vector<BYTE>(raw, raw + sz);
+}
+
+Bitmap* DecodeImageBytes(const std::vector<BYTE>& b)
+{
+    if (b.empty()) return nullptr;
+    IStream* s = SHCreateMemStream(b.data(), (UINT)b.size());
+    if (!s) return nullptr;
+    Bitmap* img = Bitmap::FromStream(s);
+    s->Release();
+    if (!img || img->GetLastStatus() != Ok) {
+        delete img;
+        return nullptr;
+    }
+    return img;
+}
+
+inline int PxLuma(const BYTE* p) { return (int)(0.229 * p[2] + 0.587 * p[1] + 0.114 * p[0] + 0.5); }
+inline int PxSat(const BYTE* p)
+{
+    int mx = std::max(p[0], std::max(p[1], p[2]));
+    int mn = std::min(p[0], std::min(p[1], p[2]));
+    return mx - mn;
+}
+
+// CorelDRAW 的「位图透明」在 CDR 里是独立记录，libcdr 不解析，导出的位图就把背景烘成
+// 「大黑边框 + 中性灰渐变」，直接画出来就是黑框方块。这里按像素自己还原一份 alpha：
+// 从黑边内侧漫水填充，容忍缓慢的渐变过渡，遇到产品边缘（颜色突变）就停下。
+// 只有「四边有实心黑框 + 内部大面积中性灰」的图才处理，普通照片原样返回。
+Bitmap* KeyNeutralBackdrop(Bitmap* src)
+{
+    if (!src) return nullptr;
+    UINT w = src->GetWidth(), h = src->GetHeight();
+    if (w < 64 || h < 64 || (unsigned long long)w * h > 40ull * 1000 * 1000) return nullptr;
+
+    BitmapData bd;
+    Rect lock(0, 0, (INT)w, (INT)h);
+    if (src->LockBits(&lock, ImageLockModeRead, PixelFormat32bppARGB, &bd) != Ok) return nullptr;
+    const int stride = bd.Stride;
+    std::vector<BYTE> px((size_t)stride * h);
+    memcpy(px.data(), bd.Scan0, px.size());
+    src->UnlockBits(&bd);
+
+    auto at = [&](int x, int y) -> BYTE* { return px.data() + (size_t)y * stride + x * 4; };
+    auto blackish = [&](int x, int y) { return PxLuma(at(x, y)) < 45; };
+
+    int maxT = (int)std::min<UINT>(h / 4, 400);
+    int tT = 0, tB = 0, tL = 0, tR = 0;
+    while (tT < maxT) {
+        int dark = 0;
+        for (int x = 0; x < (int)w; x += 2) dark += blackish(x, tT) ? 1 : 0;
+        if (dark < (int)(w / 2) * 0.9) break;
+        ++tT;
+    }
+    while (tB < maxT) {
+        int dark = 0;
+        for (int x = 0; x < (int)w; x += 2) dark += blackish(x, (int)h - 1 - tB) ? 1 : 0;
+        if (dark < (int)(w / 2) * 0.9) break;
+        ++tB;
+    }
+    int maxL = (int)std::min<UINT>(w / 4, 400);
+    while (tL < maxL) {
+        int dark = 0;
+        for (int y = 0; y < (int)h; y += 2) dark += blackish(tL, y) ? 1 : 0;
+        if (dark < (int)(h / 2) * 0.9) break;
+        ++tL;
+    }
+    while (tR < maxL) {
+        int dark = 0;
+        for (int y = 0; y < (int)h; y += 2) dark += blackish((int)w - 1 - tR, y) ? 1 : 0;
+        if (dark < (int)(h / 2) * 0.9) break;
+        ++tR;
+    }
+    int minSide = (int)std::min(w, h);
+    if (tT < minSide / 100 || tB < minSide / 100 || tL < minSide / 100 || tR < minSide / 100)
+        return nullptr;  // 没有实心黑框，不是这种图
+    int x0 = tL, y0 = tT, x1 = (int)w - tR, y1 = (int)h - tB;
+    if (x1 - x0 < 32 || y1 - y0 < 32) return nullptr;
+
+    // 内部必须是中性灰（渐变底、无彩色），否则可能是正常照片
+    int neutral = 0, samples = 0;
+    int stepX = std::max(1, (x1 - x0) / 40), stepY = std::max(1, (y1 - y0) / 40);
+    for (int y = y0; y < y1; y += stepY) {
+        for (int x = x0; x < x1; x += stepX) {
+            BYTE* p = at(x, y);
+            int l = PxLuma(p);
+            if (PxSat(p) <= 20 && l > 40 && l < 250) ++neutral;
+            ++samples;
+        }
+    }
+    if (samples < 16 || neutral < samples * 65 / 100) return nullptr;
+
+    // 漫水填充：只走颜色缓慢变化的中性底色，产品边缘色差大，走不过去
+    std::vector<BYTE> bg((size_t)w * h, 0);
+    std::vector<int> stack;
+    stack.reserve((size_t)w * h / 4);
+    auto pushSeed = [&](int x, int y) {
+        if (x < x0 || x >= x1 || y < y0 || y >= y1) return;
+        if (bg[(size_t)y * w + x]) return;
+        bg[(size_t)y * w + x] = 1;
+        stack.push_back(y * (int)w + x);
+    };
+    for (int x = x0; x < x1; ++x) { pushSeed(x, y0); pushSeed(x, y1 - 1); }
+    for (int y = y0; y < y1; ++y) { pushSeed(x0, y); pushSeed(x1 - 1, y); }
+
+    const int tol = 8;
+    // 渐变底常是「一圈圈平涂的色阶」，相邻环之间色差会突然跳一下。
+    // 除了容忍缓慢过渡，还允许跨过「局部纯色的中性灰块」这种阶跃，
+    // 但要求它是 3x3 平整、亮度不太暗，避免把产品的金属面吃掉。
+    auto flatNeutral = [&](int x, int y) {
+        if (x < 1 || y < 1 || x >= (int)w - 1 || y >= (int)h - 1) return false;
+        int mn = 255, mx = 0, sat = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                BYTE* q = at(x + dx, y + dy);
+                int l = PxLuma(q);
+                if (l < mn) mn = l;
+                if (l > mx) mx = l;
+                sat = std::max(sat, PxSat(q));
+            }
+        }
+        return (mx - mn) <= 10 && sat <= 18 && mn >= 70 && mx <= 252;
+    };
+    while (!stack.empty()) {
+        int idx = stack.back();
+        stack.pop_back();
+        int cx = idx % (int)w, cy = idx / (int)w;
+        BYTE* cp = at(cx, cy);
+        static const int kDx[4] = {-1, 1, 0, 0}, kDy[4] = {0, 0, -1, 1};
+        for (int k = 0; k < 4; ++k) {
+            int dx = kDx[k], dy = kDy[k];
+            int hit = 0;
+            // 先按颜色连续走；色阶之间常有 1~2px 的接缝，允许跨过去接着走
+            for (int st = 1; st <= 3; ++st) {
+                int nx = cx + dx * st, ny = cy + dy * st;
+                if (nx < x0 || nx >= x1 || ny < y0 || ny >= y1) break;
+                if (bg[(size_t)ny * w + nx]) break;
+                BYTE* np = at(nx, ny);
+                if (PxSat(np) > 24) break;
+                int d = std::max(abs((int)np[0] - (int)cp[0]),
+                                 std::max(abs((int)np[1] - (int)cp[1]), abs((int)np[2] - (int)cp[2])));
+                if (d <= tol) { hit = st; break; }
+                if (st >= 2 && d <= 46 && flatNeutral(nx, ny)) { hit = st; break; }
+            }
+            for (int st = 1; st <= hit; ++st) {
+                int nx = cx + dx * st, ny = cy + dy * st;
+                if (bg[(size_t)ny * w + nx]) continue;
+                bg[(size_t)ny * w + nx] = 1;
+                stack.push_back(ny * (int)w + nx);
+            }
+        }
+    }
+
+    size_t bgCount = 0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) bgCount += bg[(size_t)y * w + x];
+    size_t area = (size_t)(x1 - x0) * (size_t)(y1 - y0);
+    if (bgCount < area / 5 || bgCount > area * 95 / 100) return nullptr;  // 抠不出像样的底
+
+    // 生成带 alpha 的图：背景透明，边缘做一次 3x3 柔化
+    std::vector<BYTE> mask((size_t)w * h);
+    for (int y = 0; y < (int)h; ++y) {
+        for (int x = 0; x < (int)w; ++x) {
+            bool in = (x >= x0 && x < x1 && y >= y0 && y < y1);
+            mask[(size_t)y * w + x] = (in && !bg[(size_t)y * w + x]) ? 255 : 0;
+        }
+    }
+    std::vector<BYTE> soft = mask;
+    for (int y = 1; y + 1 < (int)h; ++y) {
+        for (int x = 1; x + 1 < (int)w; ++x) {
+            int sum = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) sum += mask[(size_t)(y + dy) * w + (x + dx)];
+            soft[(size_t)y * w + x] = (BYTE)(sum / 9);
+        }
+    }
+
+    Bitmap* outBmp = new Bitmap((INT)w, (INT)h, PixelFormat32bppPARGB);
+    if (outBmp->GetLastStatus() != Ok) { delete outBmp; return nullptr; }
+    BitmapData od;
+    if (outBmp->LockBits(&lock, ImageLockModeWrite, PixelFormat32bppPARGB, &od) != Ok) {
+        delete outBmp;
+        return nullptr;
+    }
+    for (int y = 0; y < (int)h; ++y) {
+        BYTE* dst = (BYTE*)od.Scan0 + (size_t)y * od.Stride;
+        for (int x = 0; x < (int)w; ++x) {
+            BYTE a = soft[(size_t)y * w + x];
+            const BYTE* s = at(x, y);
+            dst[x * 4 + 0] = (BYTE)((s[0] * a + 127) / 255);  // 预乘
+            dst[x * 4 + 1] = (BYTE)((s[1] * a + 127) / 255);
+            dst[x * 4 + 2] = (BYTE)((s[2] * a + 127) / 255);
+            dst[x * 4 + 3] = a;
+        }
+    }
+    outBmp->UnlockBits(&od);
+    return outBmp;
+}
+
+// ----------------------------------------------------------------- 位图透明
+bool ReadAll(const std::wstring& path, std::vector<unsigned char>& out);  // 定义在文件后部
+// CorelDRAW 的「位图透明」并没有写进页面对象里（transparency 是空的），而是把 alpha
+// 存成一张与彩图同尺寸的 8bpp 图，和彩图一起放在 content/data/Bitmaps.dat 里；
+// libcdr 只读彩图，所以背景被烘成「黑框 + 灰渐变」。这里自己从 CDR（ZIP 容器）
+// 里把那张蒙版捞出来，按 alpha 合成，效果就和 CorelDRAW 里一致。
+
+inline uint32_t Rd32(const BYTE* p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+inline uint16_t Rd16(const BYTE* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+std::wstring g_cdrPath;  // 当前正在渲染的 CDR（蒙版按文件缓存）
+
+bool ReadZipEntry(const std::wstring& path, const char* want, std::vector<BYTE>& out)
+{
+    std::vector<BYTE> f;
+    if (!ReadAll(path, f)) return false;
+    if (f.size() < 22 || f[0] != 'P' || f[1] != 'K') return false;
+    size_t eocd = (size_t)-1;
+    size_t from = f.size() > 66560 ? f.size() - 66560 : 0;
+    for (size_t i = f.size() - 22; i >= from && i < f.size(); --i) {
+        if (f[i] == 'P' && f[i + 1] == 'K' && f[i + 2] == 5 && f[i + 3] == 6) {
+            eocd = i;
+            break;
+        }
+        if (i == from) break;
+    }
+    if (eocd == (size_t)-1) return false;
+    size_t cdOff = Rd32(&f[eocd + 16]);
+    size_t count = Rd16(&f[eocd + 10]);
+    for (size_t k = 0; k < count; ++k) {
+        if (cdOff + 46 > f.size()) return false;
+        const BYTE* e = &f[cdOff];
+        if (!(e[0] == 'P' && e[1] == 'K' && e[2] == 1 && e[3] == 2)) return false;
+        size_t nameLen = Rd16(e + 28), extraLen = Rd16(e + 30), commLen = Rd16(e + 32);
+        std::string name((const char*)e + 46, nameLen);
+        uint16_t method = Rd16(e + 10);
+        size_t compSize = Rd32(e + 20), uncompSize = Rd32(e + 24);
+        size_t localOff = Rd32(e + 42);
+        cdOff += 46 + nameLen + extraLen + commLen;
+        if (name != want) continue;
+        if (localOff + 30 > f.size()) return false;
+        size_t lnLen = Rd16(&f[localOff + 26]), leLen = Rd16(&f[localOff + 28]);
+        size_t data = localOff + 30 + lnLen + leLen;
+        if (data + compSize > f.size()) compSize = f.size() - data;
+        if (method == 0) {
+            out.assign(f.begin() + data, f.begin() + data + compSize);
+            return true;
+        }
+        if (method != 8) return false;
+        out.assign(uncompSize ? uncompSize : compSize * 3, 0);
+        z_stream zs{};
+        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+        zs.next_in = (Bytef*)&f[data];
+        zs.avail_in = (uInt)compSize;
+        zs.next_out = out.data();
+        zs.avail_out = (uInt)out.size();
+        int rc = inflate(&zs, Z_FINISH);
+        size_t got = out.size() - zs.avail_out;
+        inflateEnd(&zs);
+        if (rc != Z_STREAM_END) return false;
+        out.resize(got);
+        return true;
+    }
+    return false;
+}
+
+// 在解压后的 Bitmaps.dat 里找「宽高与彩图一致、8bpp、size=stride*h」的 alpha 图
+struct MaskCache {
+    std::wstring path;
+    size_t fsize = 0;
+    unsigned long long mtime = 0;
+    std::vector<BYTE> bits;
+    std::vector<std::pair<int, std::vector<BYTE>>> masks;  // key = w*100000 + h
+};
+MaskCache g_maskCache;
+
+const std::vector<BYTE>* CdrAlphaPlane(int w, int h)
+{
+    if (g_cdrPath.empty()) return nullptr;
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    unsigned long long fsize = 0, mtime = 0;
+    if (!GetFileAttributesExW(g_cdrPath.c_str(), GetFileExInfoStandard, &fa)) return nullptr;
+    fsize = fa.nFileSizeLow;
+    mtime = ((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+    if (g_maskCache.path != g_cdrPath || g_maskCache.fsize != fsize || g_maskCache.mtime != mtime) {
+        g_maskCache.path = g_cdrPath;
+        g_maskCache.fsize = fsize;
+        g_maskCache.mtime = mtime;
+        g_maskCache.bits.clear();
+        g_maskCache.masks.clear();
+        if (!ReadZipEntry(g_cdrPath, "content/data/Bitmaps.dat", g_maskCache.bits))
+            g_maskCache.bits.clear();
+    }
+    if (g_maskCache.bits.empty()) return nullptr;
+    int key = w * 100000 + h;
+    for (auto& m : g_maskCache.masks)
+        if (m.first == key) return &m.second;
+    const std::vector<BYTE>& b = g_maskCache.bits;
+    if (b.size() < 64) return nullptr;
+    for (size_t i = 0; i + 56 < b.size(); ++i) {
+        if ((int)Rd32(&b[i]) != w || (int)Rd32(&b[i + 4]) != h) continue;
+        if (Rd32(&b[i + 12]) != 8) continue;
+        uint32_t stride = Rd32(&b[i + 16]);
+        uint32_t size = Rd32(&b[i + 20]);
+        if (stride < (uint32_t)w || stride > (uint32_t)w + 64) continue;
+        if (size != (uint32_t)(stride * (uint32_t)h)) continue;
+        int dataOff = 52;
+        if (const wchar_t* e = _wgetenv(L"CDR_MASK_OFF")) dataOff = _wtoi(e);
+        size_t data = i + (size_t)dataOff;
+        if (data + size > b.size()) continue;
+        std::vector<BYTE> plane((size_t)w * h, 0);
+        for (int y = 0; y < h; ++y)
+            memcpy(plane.data() + (size_t)y * w, &b[data + (size_t)y * stride], (size_t)w);
+        if (!_wgetenv(L"CDR_MASK_NOFLIP")) {  // 蒙版是自下而上的行序，按 BMP 习惯翻回来
+            for (int y = 0; y < h / 2; ++y)
+                std::swap_ranges(plane.begin() + (size_t)y * w, plane.begin() + (size_t)(y + 1) * w,
+                                 plane.begin() + (size_t)(h - 1 - y) * w);
+        }
+        if (_wgetenv(L"CDR_MASK_FLIPX")) {
+            for (int y = 0; y < h; ++y)
+                std::reverse(plane.begin() + (size_t)y * w, plane.begin() + (size_t)(y + 1) * w);
+        }
+        g_maskCache.masks.emplace_back(key, std::move(plane));
+        return &g_maskCache.masks.back().second;
+    }
+    g_maskCache.masks.emplace_back(key, std::vector<BYTE>());  // 记一笔「没有」
+    return nullptr;
+}
+
+// 彩图 + alpha 合成成预乘 BGRA
+Bitmap* ApplyAlphaPlane(Bitmap* src, const std::vector<BYTE>& plane)
+{
+    UINT w = src->GetWidth(), h = src->GetHeight();
+    if (plane.size() < (size_t)w * h) return nullptr;
+    BitmapData bd;
+    Rect lock(0, 0, (INT)w, (INT)h);
+    if (src->LockBits(&lock, ImageLockModeRead, PixelFormat32bppARGB, &bd) != Ok) return nullptr;
+    std::vector<BYTE> px((size_t)bd.Stride * h);
+    memcpy(px.data(), bd.Scan0, px.size());
+    src->UnlockBits(&bd);
+
+    Bitmap* outBmp = new Bitmap((INT)w, (INT)h, PixelFormat32bppPARGB);
+    if (outBmp->GetLastStatus() != Ok) { delete outBmp; return nullptr; }
+    BitmapData od;
+    if (outBmp->LockBits(&lock, ImageLockModeWrite, PixelFormat32bppPARGB, &od) != Ok) {
+        delete outBmp;
+        return nullptr;
+    }
+    for (int y = 0; y < (int)h; ++y) {
+        const BYTE* s = px.data() + (size_t)y * bd.Stride;
+        BYTE* d = (BYTE*)od.Scan0 + (size_t)y * od.Stride;
+        for (int x = 0; x < (int)w; ++x) {
+            BYTE a = plane[(size_t)y * w + x];
+            d[x * 4 + 0] = (BYTE)((s[x * 4 + 0] * a + 127) / 255);
+            d[x * 4 + 1] = (BYTE)((s[x * 4 + 1] * a + 127) / 255);
+            d[x * 4 + 2] = (BYTE)((s[x * 4 + 2] * a + 127) / 255);
+            d[x * 4 + 3] = a;
+        }
+    }
+    outBmp->UnlockBits(&od);
+    return outBmp;
+}
+
+// CDR 里的位图：先解出来，再尽量还原 Corel 的位图透明
+Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
+{
+    Bitmap* img = DecodeImageBytes(b);
+    if (!img) return nullptr;
+    UINT w = img->GetWidth(), h = img->GetHeight();
+    // ① 首选：CDR 里存的 8bpp alpha 蒙版（和 CorelDRAW 显示完全一致）
+    //    注意 Bitmaps.dat 里同尺寸的 8bpp 记录未必是这张图的蒙版（可能是别的位图
+    //    或分隔数据），误用会把整张照片压暗。只有「明显是蒙版」才用：要么有成片
+    //    全透明像素（抠图），要么几乎全不透明（不掉色）。
+    if (!_wgetenv(L"CDR_MASK_NO"))
+    if (const std::vector<BYTE>* plane = CdrAlphaPlane((int)w, (int)h)) {
+        size_t n = plane->size();
+        size_t zeros = 0, opaque = 0;
+        for (size_t i = 0; i < n; ++i) {
+            BYTE a = (*plane)[i];
+            if (a < 8) ++zeros;
+            else if (a > 248) ++opaque;
+        }
+        double zeroFrac = n ? (double)zeros / (double)n : 0.0;
+        double opaqueFrac = n ? (double)opaque / (double)n : 0.0;
+        if (_wgetenv(L"CDR_DEBUG_MASK"))
+            fprintf(stderr, "cdr-mask %ux%u zero=%.1f%% opaque=%.1f%%\n", w, h,
+                    zeroFrac * 100, opaqueFrac * 100);
+        if (zeroFrac > 0.02 || opaqueFrac > 0.90) {
+            Bitmap* comp = ApplyAlphaPlane(img, *plane);
+            if (comp) {
+                delete img;
+                return comp;
+            }
+        }
+    }
+    // ② 兜底：从像素里把「黑框 + 中性灰渐变」抠掉（CDR_KEY_NO=1 可关，便于排查误判）
+    if (_wgetenv(L"CDR_KEY_NO")) return img;
+    Bitmap* keyed = KeyNeutralBackdrop(img);
+    if (keyed) {
+        delete img;
+        return keyed;
+    }
+    return img;
+}
+
+
+std::wstring Utf8ToWide(const char* s){    if (!s || !*s) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 1) return std::wstring();
+    std::wstring w((size_t)n - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
+    return w;
+}
+
+std::string WideToUtf8(const std::wstring& w)
+{
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+Color ParseColor(const std::string& s, BYTE alpha = 255)
+{
+    if (s.empty() || s[0] != '#') return Color(alpha, 0, 0, 0);
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return 0;
+    };
+    if (s.size() >= 7)
+        return Color(alpha, (BYTE)(hex(s[1]) * 16 + hex(s[2])), (BYTE)(hex(s[3]) * 16 + hex(s[4])),
+                     (BYTE)(hex(s[5]) * 16 + hex(s[6])));
+    if (s.size() >= 4)
+        return Color(alpha, (BYTE)(hex(s[1]) * 17), (BYTE)(hex(s[2]) * 17), (BYTE)(hex(s[3]) * 17));
+    return Color(alpha, 0, 0, 0);
+}
+
+// ------------------------------------------------------------------ 样式
+struct GradStop
+{
+    float off = 0;
+    Color col;
+};
+
+struct Style
+{
+    int fill = 0;  // 0 无，1 纯色，2 渐变，3 位图填充
+    Color fillColor = Color(255, 0, 0, 0);
+    std::vector<GradStop> stops;
+    std::vector<BYTE> fillImg;
+    float angle = 0;   // 度
+    bool radial = false;
+    int stroke = 0;    // 0 无，1 实线，2 虚线
+    Color strokeColor = Color(255, 0, 0, 0);
+    float strokeW = 0;
+    int cap = 0;       // 0 butt, 1 round, 2 square
+    int join = 0;      // 0 miter, 1 round, 2 bevel
+    std::vector<float> dash;
+    float opacity = 1.0f;
+    // 填充透明度渐变：trA/trB 是沿填充渐变轴起点/终点的 alpha（1 = 完全不透明）
+    float trA = 1.0f;
+    float trB = 1.0f;
+    bool evenOdd = true;
+};
+
+struct TextRun
+{
+    std::wstring text;
+    std::wstring font;
+    float size = 12;
+    Color color = Color(255, 0, 0, 0);
+    bool bold = false;
+    bool italic = false;
+};
+
+struct TextLine
+{
+    std::vector<TextRun> runs;
+    int align = 0;  // 0 left, 1 center, 2 right
+};
+
+// ------------------------------------------------------------------ 显示列表
+struct Fig
+{
+    enum Kind { Shape, Image, Text } kind = Shape;
+
+    GraphicsPath path;
+    Style st;
+
+    // Image：保留原始编码字节，绘制时再解码，避免长期持有 GDI+ 对象
+    std::vector<BYTE> img;
+    float ix = 0, iy = 0, iw = 0, ih = 0;
+    float rotate = 0;
+    bool mirrorX = false;
+    bool mirrorY = false;
+
+    // Text
+    float tx = 0, ty = 0, tw = 0, th = 0;
+    float trot = 0;     // 文本旋转角（度，Corel 的竖排文字就是 90/-90）
+    std::vector<TextLine> lines;
+
+    // PowerClip 容器裁剪框（文档坐标）；libcdr 直绘模式经 startLayer 传入
+    RectF clip{};
+    bool hasClip = false;
+
+    // PowerClip 内容画布 → 容器框 的缩放/平移（内容自成一套坐标时要补）
+    bool hasXf = false;
+    float xfS = 1, xfDx = 0, xfDy = 0;
+    // PowerClip 内容段号（libcdr 直绘模式打标记，渲染侧负责落框）
+    int unit = -1;
+
+    // 图元所属页面（解析缓存收集全部页面，渲染时按页过滤）
+    int page = -1;
+};
+
+// 字体族缓存项（只增不减，见 PickFamily 里的说明）
+struct FamilyEntry
+{
+    std::wstring name;
+    FontFamily* fam = nullptr;
+};
+
+// ------------------------------------------------------------------ 绘制辅助
+const FontFamily* PickFamily(const std::wstring& name)
+{
+    // GDI+ 对象不能放进函数静态变量：它们会在 GdiplusShutdown 之后析构，届时
+    // GdipDeleteFontFamily 拿到的是非法句柄（实测会 0xC0000005）。所以缓存用
+    // 裸指针并刻意不释放，规模也就几十个字体名。
+    static std::vector<FamilyEntry>* cache = new std::vector<FamilyEntry>();
+    static const wchar_t* kFallbacks[] = {L"Microsoft YaHei", L"SimHei", L"SimSun", L"Arial"};
+
+    auto lookup = [](const std::wstring& key) -> FontFamily* {
+        for (auto& e : *cache)
+            if (e.name == key) return e.fam;
+        FontFamily* fam = new FontFamily(key.c_str());
+        if (fam->GetLastStatus() != Ok) {
+            delete fam;
+            return nullptr;
+        }
+        cache->push_back(FamilyEntry{key, fam});
+        return fam;
+    };
+
+    if (!name.empty()) {
+        FontFamily* fam = lookup(name);
+        if (fam) return fam;
+        // libcdr 有时只把字体名的 UTF-16 低字节带出来（「思源黑体 CN Normal」变成
+        // \x1d\x90\xd1S CN Normal），直接查不到已安装字体，就会落到 Arial，
+        // 中文字宽整体偏宽 3%，整段折行比 CorelDRAW 少排一个字。这里拿低字节
+        // 签名去扫系统字体，找回真正的字族。
+        bool damaged = false;
+        for (wchar_t c : name)
+            if (c < 0x20 || (c >= 0x7F && c <= 0x9F)) damaged = true;
+        if (damaged) {
+            static std::vector<std::pair<std::wstring, std::wstring>>* sig = nullptr;
+            if (!sig) {
+                sig = new std::vector<std::pair<std::wstring, std::wstring>>();
+                InstalledFontCollection col;
+                INT cnt = col.GetFamilyCount();
+                std::vector<FontFamily> all((size_t)std::max(0, cnt));
+                INT found = 0;
+                if (cnt > 0 && col.GetFamilies(cnt, all.data(), &found) == Ok) {
+                    for (INT i = 0; i < found; ++i) {
+                        WCHAR nm[LF_FACESIZE] = {0};
+                        if (all[i].GetFamilyName(nm) != Ok) continue;
+                        std::wstring fn = nm;
+                        std::wstring s2;
+                        for (wchar_t c : fn) s2.push_back((wchar_t)(c & 0xFF));
+                        sig->push_back(std::make_pair(s2, fn));
+                    }
+                }
+            }
+            for (auto& e : *sig)
+                if (e.first.size() == name.size() &&
+                    std::equal(e.first.begin(), e.first.end(), name.begin()))
+                    if (FontFamily* f2 = lookup(e.second)) {
+                        if (dbgText) fprintf(stderr, "pickfont: %.24ls -> %.24ls (sig)\n",
+                                             name.c_str(), e.second.c_str());
+                        return f2;
+                    }
+        }
+    }
+    for (auto fb : kFallbacks) {
+        FontFamily* fam = lookup(fb);
+        if (fam) {
+            if (dbgText && !name.empty()) fprintf(stderr, "pickfont: %.24ls -> %.24ls (fallback)\n",
+                                                   name.c_str(), fb);
+            return fam;
+        }
+    }
+    // 兜底：用通用无衬线族名建一个（GDI+ 里 GenericSansSerif() 是常量引用，
+    // 不能拿去构造新的 FontFamily）
+    FontFamily* fam = lookup(L"Arial");
+    if (!fam) fam = lookup(L"Microsoft Sans Serif");
+    return fam;
+}
+
+// ------------------------------------------------------------------ Painter
+class CdrPainter : public RVNGDrawingInterface
+{
+public:
+    explicit CdrPainter(int targetPage = -1) : target_(targetPage) {}
+    ~CdrPainter() override = default;
+
+    int pageCount() const { return pageCount_; }
+    double pageW() const { return pageW_; }
+    double pageH() const { return pageH_; }
+    double pageW(int i) const { return (i >= 0 && i < (int)pageDims_.size()) ? pageDims_[i].first : 612.0; }
+    double pageH(int i) const { return (i >= 0 && i < (int)pageDims_.size()) ? pageDims_[i].second : 792.0; }
+    std::vector<std::unique_ptr<Fig>>& figs() { return figs_; }
+
+    // ---------------------------------------------------------- 文档/页面
+    void startDocument(const RVNGPropertyList&) override {}
+    void endDocument() override {}
+    void setDocumentMetaData(const RVNGPropertyList&) override {}
+    void defineEmbeddedFont(const RVNGPropertyList&) override {}
+
+    void startPage(const RVNGPropertyList& p) override
+    {
+        pageIndex_ = pageCount_++;
+        double w = Len(p, "svg:width", 612.0);
+        double h = Len(p, "svg:height", 792.0);
+        pageW_ = (w > 0) ? w : 612.0;
+        pageH_ = (h > 0) ? h : 792.0;
+        pageDims_.emplace_back(pageW_, pageH_);
+        // 收集全部页面：解析缓存复用同一份图元列表，渲染时按 Fig::page 过滤。
+        active_ = (target_ < 0 || pageIndex_ == target_);
+        style_ = Style();
+    }
+
+    void endPage() override { active_ = false; }
+    void startMasterPage(const RVNGPropertyList& p) override { startPage(p); }
+    void endMasterPage() override { endPage(); }
+
+    void setStyle(const RVNGPropertyList& p) override { ApplyStyle(p, style_); }
+
+    void startLayer(const RVNGPropertyList& p) override
+    {
+        // libcdr 直绘模式用带 librevenge:clip-* 层包裹 PowerClip 内容；
+        // 普通组标记也走 startLayer/endLayer，压入空矩形保持栈平衡。
+        if (GetEnvironmentVariableW(L"CDR_DEBUG", nullptr, 0) > 0)
+            fprintf(stderr, "cdr-layer: clip-x=%s\n", Has(p, "librevenge:clip-x") ? "yes" : "no");
+        if (Has(p, "librevenge:clip-x")) {
+            float x = (float)Len(p, "librevenge:clip-x");
+            float y = (float)Len(p, "librevenge:clip-y");
+            float w = (float)Len(p, "librevenge:clip-width");
+            float h = (float)Len(p, "librevenge:clip-height");
+            clipStack_.push_back(RectF(x, y, w, h));
+        } else if (!clipStack_.empty()) {
+            // 无裁剪属性的普通组标记：继承当前裁剪状态（PowerClip 内容
+            // 里的组标记不能把外层裁剪顶掉）
+            clipStack_.push_back(clipStack_.back());
+        } else {
+            clipStack_.push_back(RectF());
+        }
+        Xf xf;
+        if (Has(p, "cdr:unit")) xf.unit = (int)Num(p, "cdr:unit", -1.0);
+        else if (Has(p, "cdr:xf-scale")) {
+            xf.has = true;
+            xf.s = (float)Num(p, "cdr:xf-scale", 1.0);
+            xf.dx = (float)Num(p, "cdr:xf-dx", 0.0);
+            xf.dy = (float)Num(p, "cdr:xf-dy", 0.0);
+        } else if (!xfStack_.empty()) {
+            xf = xfStack_.back();
+        }
+        xfStack_.push_back(xf);
+    }
+    void endLayer() override
+    {
+        if (!clipStack_.empty()) clipStack_.pop_back();
+        if (!xfStack_.empty()) xfStack_.pop_back();
+    }
+    void startEmbeddedGraphics(const RVNGPropertyList&) override {}
+    void endEmbeddedGraphics() override {}
+    void openGroup(const RVNGPropertyList&) override {}
+    void closeGroup() override {}
+
+    // ---------------------------------------------------------- 图元
+    void drawRectangle(const RVNGPropertyList& p) override
+    {
+        if (!active_) return;
+        Style st = style_;
+        ApplyStyle(p, st);
+        auto f = NewFig(Fig::Shape);
+        double x = Len(p, "svg:x"), y = Len(p, "svg:y");
+        double w = Len(p, "svg:width"), h = Len(p, "svg:height");
+        f->path.AddRectangle(RectF((REAL)x, (REAL)y, (REAL)w, (REAL)h));
+        f->st = st;
+    }
+
+    void drawEllipse(const RVNGPropertyList& p) override
+    {
+        if (!active_) return;
+        Style st = style_;
+        ApplyStyle(p, st);
+        auto f = NewFig(Fig::Shape);
+        double cx = Len(p, "svg:cx"), cy = Len(p, "svg:cy");
+        double rx = Len(p, "svg:rx"), ry = Len(p, "svg:ry");
+        if (rx <= 0 && Has(p, "svg:r")) rx = ry = Len(p, "svg:r");
+        f->path.AddEllipse(RectF((REAL)(cx - rx), (REAL)(cy - ry), (REAL)(2 * rx), (REAL)(2 * ry)));
+        f->st = st;
+    }
+
+    void drawPolygon(const RVNGPropertyList& p) override { DrawPoly(p, true); }
+    void drawPolyline(const RVNGPropertyList& p) override { DrawPoly(p, false); }
+
+    void drawPath(const RVNGPropertyList& p) override
+    {
+        if (!active_) return;
+        Style st = style_;
+        ApplyStyle(p, st);
+        auto f = NewFig(Fig::Shape);
+        if (!BuildPath(p, f->path)) {
+            figs_.pop_back();
+            return;
+        }
+        f->st = st;
+    }
+
+    void drawConnector(const RVNGPropertyList& p) override
+    {
+        if (!active_) return;
+        Style st = style_;
+        ApplyStyle(p, st);
+        auto f = NewFig(Fig::Shape);
+        if (Has(p, "svg:d")) {
+            if (!BuildPath(p, f->path)) {
+                figs_.pop_back();
+                return;
+            }
+        } else {
+            f->path.AddLine((REAL)Len(p, "svg:x1"), (REAL)Len(p, "svg:y1"), (REAL)Len(p, "svg:x2"),
+                            (REAL)Len(p, "svg:y2"));
+        }
+        f->st = st;
+    }
+
+    void drawGraphicObject(const RVNGPropertyList& p) override
+    {
+        if (GetEnvironmentVariableW(L"CDR_DEBUG", nullptr, 0) > 0)
+            fprintf(stderr, "cdr-debug: drawGraphicObject active=%d page=%d target=%d\n",
+                    (int)active_, pageIndex_, target_);
+        if (!active_) return;
+        static const bool dbgImgProps = GetEnvironmentVariableW(L"CDR_DEBUG_IMG", nullptr, 0) > 0;
+        if (dbgImgProps) {
+            RVNGPropertyList::Iter it(p);
+            int n = 0;
+            while (it.next() && n < 40) {
+                const char* k = it.key();
+                if (!k) break;
+                if (strcmp(k, "office:binary-data") == 0) { fprintf(stderr, "cdr-img-key: %s\n", k); ++n; continue; }
+                const RVNGProperty* v = it();
+                fprintf(stderr, "cdr-img-key: %s = %s\n", k,
+                        v ? v->getStr().cstr() : "");
+                ++n;
+            }
+        }
+        ++dbgGraphicImages;
+        std::vector<BYTE> raw = DecodeBinaryProp(p, "office:binary-data");
+        if (raw.empty()) return;
+
+        // 调试：CDR_DUMP_IMG=<目录> 时把每张嵌入位图的原始字节落盘，便于查透明通道
+        if (const wchar_t* dir = _wgetenv(L"CDR_DUMP_IMG")) {
+            wchar_t path[MAX_PATH];
+            wsprintfW(path, L"%s\\img%d.bin", dir, dbgGraphicImages - 1);
+            FILE* f = _wfopen(path, L"wb");
+            if (f) {
+                fwrite(raw.data(), 1, raw.size(), f);
+                fclose(f);
+            }
+        }
+
+        // 先解一次拿到真实像素尺寸（CDR 里有时不给 svg:width/height）
+        Bitmap* img = DecodeImageBytes(raw);
+        if (!img) return;
+        UINT iw = img->GetWidth(), ih = img->GetHeight();
+        delete img;
+        if (!iw || !ih) return;
+
+        auto f = NewFig(Fig::Image);
+        f->img = std::move(raw);
+        f->ix = (float)Len(p, "svg:x");
+        f->iy = (float)Len(p, "svg:y");
+        f->iw = (float)Len(p, "svg:width");
+        f->ih = (float)Len(p, "svg:height");
+        if (f->iw <= 0 || f->ih <= 0) {
+            f->iw = (float)iw;
+            f->ih = (float)ih;
+        }
+        f->rotate = (float)Num(p, "librevenge:rotate");
+        if (const RVNGProperty* pr = p["draw:mirror-horizontal"]) f->mirrorX = pr->getInt() != 0;
+        if (const RVNGProperty* pr = p["draw:mirror-vertical"]) f->mirrorY = pr->getInt() != 0;
+    }
+
+    // ---------------------------------------------------------- 文本
+    void startTextObject(const RVNGPropertyList& p) override
+    {
+        if (!active_) return;
+        textActive_ = true;
+        boxX_ = Len(p, "svg:x");
+        boxY_ = Len(p, "svg:y");
+        boxW_ = Len(p, "svg:width");
+        boxH_ = Len(p, "svg:height");
+        textRot_ = (float)Num(p, "librevenge:rotate");
+        if (getenv("CDR_DUMP_PROPS")) {
+            RVNGPropertyList::Iter it(p);
+            for (; it.next();)
+                fprintf(stderr, "prop: %s = %s\n", it.key(), it()->getStr().cstr());
+            fprintf(stderr, "prop: ----\n");
+        }
+        lines_.clear();
+        cur_ = TextLine();
+        lastSize_ = 12;
+        span_ = TextRun();
+    }
+
+    void endTextObject() override
+    {
+        if (!active_) {
+            textActive_ = false;
+            return;
+        }
+        FlushLine();
+        if (!lines_.empty()) {
+            auto f = NewFig(Fig::Text);
+            f->tx = (float)boxX_;
+            f->ty = (float)boxY_;
+            f->tw = (float)boxW_;
+            f->th = (float)boxH_;
+            f->lines = lines_;
+            f->trot = textRot_;
+            if (dbgText) {
+                std::string head;
+                for (auto& r : lines_[0].runs) {
+                    head += std::string(r.text.begin(), r.text.end());
+                    if (head.size() > 24) break;
+                }
+                std::string face;
+                for (auto& r : lines_[0].runs) {
+                    face += " [";
+                    face += std::string(r.font.begin(), r.font.end());
+                    char b[24];
+                    snprintf(b, sizeof(b), " %.1f]", r.size);
+                    face += b;
+                }
+                fprintf(stderr, "cdr-text: x=%.2f y=%.2f w=%.2f h=%.2f lines=%zu color=%08lx%s \"%s\"\n",
+                        f->tx, f->ty, f->tw, f->th, f->lines.size(),
+                        lines_[0].runs.empty() ? 0ul : (unsigned long)lines_[0].runs[0].color.GetValue(),
+                        face.c_str(), head.c_str());
+            }
+        }
+        lines_.clear();
+        textActive_ = false;
+    }
+
+    void openParagraph(const RVNGPropertyList& p) override
+    {
+        if (!active_) return;
+        FlushLine();
+        cur_ = TextLine();
+        std::string a = Str(p, "fo:text-align");
+        if (a == "end" || a == "right") cur_.align = 2;
+        else if (a == "center") cur_.align = 1;
+    }
+
+    void closeParagraph() override { if (active_) FlushLine(); }
+
+    void openSpan(const RVNGPropertyList& p) override
+    {
+        if (!active_) return;
+        span_ = TextRun();
+        std::string f = Str(p, "style:font-name");
+        if (f.empty()) f = Str(p, "fo:font-family");
+        span_.font = Utf8ToWide(f.c_str());
+        double sz = Len(p, "fo:font-size", 12.0);
+        span_.size = (float)(sz > 0 ? sz : 12.0);
+        lastSize_ = span_.size;
+        std::string c = Str(p, "fo:color");
+        if (!c.empty()) span_.color = ParseColor(c);
+        std::string wgt = Str(p, "fo:font-weight");
+        span_.bold = (wgt == "bold" || wgt == "600" || wgt == "700" || wgt == "800" || wgt == "900");
+        span_.italic = (Str(p, "fo:font-style") == "italic");
+    }
+
+    void closeSpan() override {}
+    void insertText(const RVNGString& t) override
+    {
+        if (!active_) return;
+        TextRun r = span_;
+        r.text = Utf8ToWide(t.cstr());
+        if (!r.text.empty()) cur_.runs.push_back(r);
+    }
+    void insertSpace() override
+    {
+        if (!active_) return;
+        TextRun r = span_;
+        r.text = L" ";
+        cur_.runs.push_back(r);
+    }
+    void insertTab() override { insertSpace(); }
+    void insertLineBreak() override { FlushLine(); }
+    void insertField(const RVNGPropertyList&) override {}
+
+    // 表格 / 列表：CDR 基本不用，保持空实现
+    void startTableObject(const RVNGPropertyList&) override {}
+    void endTableObject() override {}
+    void openTableRow(const RVNGPropertyList&) override {}
+    void closeTableRow() override {}
+    void openTableCell(const RVNGPropertyList&) override {}
+    void closeTableCell() override {}
+    void insertCoveredTableCell(const RVNGPropertyList&) override {}
+    void openOrderedListLevel(const RVNGPropertyList&) override {}
+    void openUnorderedListLevel(const RVNGPropertyList&) override {}
+    void closeOrderedListLevel() override {}
+    void closeUnorderedListLevel() override {}
+    void openListElement(const RVNGPropertyList&) override
+    {
+        if (!active_) return;
+        FlushLine();
+        cur_ = TextLine();
+    }
+    void closeListElement() override { if (active_) FlushLine(); }
+    void defineParagraphStyle(const RVNGPropertyList&) override {}
+    void defineCharacterStyle(const RVNGPropertyList&) override {}
+    void openLink(const RVNGPropertyList&) override {}
+    void closeLink() override {}
+
+private:
+    Fig* NewFig(Fig::Kind k)
+    {
+        figs_.emplace_back(new Fig());
+        figs_.back()->kind = k;
+        figs_.back()->page = pageIndex_;
+        if (!clipStack_.empty() && clipStack_.back().Width > 0 && clipStack_.back().Height > 0) {
+            figs_.back()->clip = clipStack_.back();
+            figs_.back()->hasClip = true;
+        }
+        if (!xfStack_.empty() && xfStack_.back().has) {
+            figs_.back()->hasXf = true;
+            figs_.back()->xfS = xfStack_.back().s;
+            figs_.back()->xfDx = xfStack_.back().dx;
+            figs_.back()->xfDy = xfStack_.back().dy;
+        }
+        if (!xfStack_.empty()) figs_.back()->unit = xfStack_.back().unit;
+        return figs_.back().get();
+    }
+
+    void ApplyStyle(const RVNGPropertyList& p, Style& st)
+    {
+        if (Has(p, "draw:fill")) {
+            std::string f = Str(p, "draw:fill");
+            if (f == "solid") st.fill = 1;
+            else if (f == "gradient") st.fill = 2;
+            else if (f == "bitmap" || f == "pattern") st.fill = 3;
+            else st.fill = 0;
+        }
+        if (Has(p, "draw:fill-image")) {
+            st.fillImg = DecodeBinaryProp(p, "draw:fill-image");
+            ++dbgFillImages;
+            dbgFillBytes += (unsigned long)st.fillImg.size();
+        }
+        if (Has(p, "draw:fill-color")) st.fillColor = ParseColor(Str(p, "draw:fill-color"));
+        if (Has(p, "draw:style")) {
+            std::string s = Str(p, "draw:style");
+            st.radial = (s == "radial" || s == "ellipsoid");
+        }
+        if (Has(p, "draw:angle")) st.angle = (float)Num(p, "draw:angle");
+
+        if (const RVNGPropertyListVector* gv = p.child("svg:linearGradient")) {
+            st.stops.clear();
+            // svg:offset 有的文件给百分比（0..100），有的给小数（0..1）。
+            // 以前一律 /100，遇到小数就全塌成 0 → 整条渐变退化成纯色
+            // （展厅施工的黄色工装/警示牌就是这么糊成一片棕的）
+            double maxOff = 0;
+            for (unsigned long i = 0; i < gv->count(); ++i) {
+                double v = Num((*gv)[i], "svg:offset", 0.0);
+                if (v > maxOff) maxOff = v;
+            }
+            double offScale = (maxOff > 1.001) ? 0.01 : 1.0;
+            for (unsigned long i = 0; i < gv->count(); ++i) {
+                const RVNGPropertyList& s = (*gv)[i];
+                GradStop gs;
+                gs.off = (float)(Num(s, "svg:offset") * offScale);
+                if (gs.off < 0) gs.off = 0;
+                if (gs.off > 1) gs.off = 1;
+                gs.col = ParseColor(Str(s, "svg:stop-color"));
+                // svg:stop-opacity 也有两种写法：百分比 0..100 或小数 0..1。
+                // libcdr 声明成 RVNG_PERCENT 却塞的是 0..1 的小数，一律 /100
+                // 会让色标透明度变成 0.003 → 渐变整体近乎全透明（展厅施工的
+                // 黄色工装/警示牌就是这么消失的）。
+                double op = Num(s, "svg:stop-opacity", -1.0);
+                if (op >= 0.0) {
+                    double a = (op > 1.001) ? op / 100.0 : op;
+                    if (a < 0) a = 0;
+                    if (a > 1) a = 1;
+                    gs.col = Color((BYTE)(255.0 * a + 0.5), gs.col.GetR(), gs.col.GetG(),
+                                   gs.col.GetB());
+                }
+                st.stops.push_back(gs);
+            }
+            if (!st.stops.empty()) st.fill = 2;
+        }
+        // Corel 的渐变常以 draw:start-color / draw:end-color 形式给出（没有
+        // svg:linearGradient 的色标表），以前只认色标表，这类渐变就被丢掉、
+        // 整个图形不画（例如「灵鲨科技」的橙红圆标）。
+        if (st.fill == 2 && st.stops.empty() && Has(p, "draw:start-color")) {
+            Color a = ParseColor(Str(p, "draw:start-color"));
+            Color b = Has(p, "draw:end-color") ? ParseColor(Str(p, "draw:end-color")) : a;
+            st.stops.clear();
+            GradStop s0;
+            s0.off = 0;
+            s0.col = a;
+            GradStop s1;
+            s1.off = 1;
+            s1.col = b;
+            st.stops.push_back(s0);
+            st.stops.push_back(s1);
+        }
+
+        if (Has(p, "draw:stroke")) {
+            std::string s = Str(p, "draw:stroke");
+            st.stroke = (s == "solid") ? 1 : (s == "dash") ? 2 : 0;
+        }
+        if (Has(p, "svg:stroke-color")) st.strokeColor = ParseColor(Str(p, "svg:stroke-color"));
+        if (Has(p, "svg:stroke-width")) st.strokeW = (float)Len(p, "svg:stroke-width");
+        if (Has(p, "svg:stroke-linecap")) {
+            std::string c = Str(p, "svg:stroke-linecap");
+            st.cap = (c == "round") ? 1 : (c == "square" || c == "projecting") ? 2 : 0;
+        }
+        if (Has(p, "svg:stroke-linejoin")) {
+            std::string j = Str(p, "svg:stroke-linejoin");
+            st.join = (j == "round") ? 1 : (j == "bevel") ? 2 : 0;
+        }
+        if (const RVNGPropertyListVector* dv = p.child("draw:stroke-dash")) {
+            st.dash.clear();
+            for (unsigned long i = 0; i < dv->count(); ++i) {
+                const RVNGPropertyList& d = (*dv)[i];
+                int dots = (int)Num(d, "draw:dots1", 1);
+                float dotLen = (float)Len(d, "draw:dots1-length", 2.0);
+                if (dotLen <= 0) dotLen = std::max(1.0f, st.strokeW);
+                for (int k = 0; k < dots && k < 16; ++k) st.dash.push_back(dotLen);
+                float gap = (float)Len(d, "draw:distance", dotLen);
+                if (gap > 0) st.dash.push_back(gap);
+            }
+            if (st.stroke == 0 && !st.dash.empty()) st.stroke = 2;
+        }
+        if (Has(p, "draw:opacity")) {
+            double op = Num(p, "draw:opacity", 100.0);
+            st.opacity = (float)(op > 1.0 ? op / 100.0 : op);
+            if (getenv("CDR_OP_FORCE")) st.opacity = 1.0f;
+            if (GetEnvironmentVariableW(L"CDR_DEBUG", nullptr, 0) > 0)
+                fprintf(stderr, "cdr-opacity: %.4f\n", st.opacity);
+        }
+        // 填充透明度渐变（cdr:tr-start/end 是“透明度”，1 = 全透明）
+        // 只在 CDR_TR_RAMP=1 时启用：Corel 的 JSON 里图元组也带着
+        // start=0.69/end=1.0，照搬会把整个工人洗成半透明，实测不可用。
+        if (Has(p, "cdr:tr-start") && getenv("CDR_TR_RAMP")) {
+            float ts = (float)Num(p, "cdr:tr-start", 1.0);
+            float te = (float)Num(p, "cdr:tr-end", ts);
+            st.trA = 1.0f - ts;
+            st.trB = 1.0f - te;
+            if (st.trA < 0) st.trA = 0;
+            if (st.trA > 1) st.trA = 1;
+            if (st.trB < 0) st.trB = 0;
+            if (st.trB > 1) st.trB = 1;
+            st.opacity = 1.0f;
+            if (getenv("CDR_OP_FORCE")) {
+                st.trA = 1.0f;
+                st.trB = 1.0f;
+            }
+        }
+        if (Has(p, "svg:fill-rule")) st.evenOdd = (Str(p, "svg:fill-rule") != "nonzero");
+        if (getenv("CDR_DUMP_PROPS2") && st.fill == 2) {
+            RVNGPropertyList::Iter it(p);
+            for (; it.next();)
+                fprintf(stderr, "shprop: %s = %s\n", it.key(), it()->getStr().cstr());
+            fprintf(stderr, "shprop: ----\n");
+        }
+    }
+
+    // SVG 端点圆弧（A 指令）转折线：libcdr 的椭圆整条都是 A 指令发出来的，
+    // 早先 BuildPath 只认 M/L/C/Z，圆弧全被丢掉，导致椭圆变成 0x0 的空图元
+    // （标志logo.cdr 里「流星民宿」那颗橙点就是这么丢的）。
+    void AppendArc(GraphicsPath& path, float x0, float y0, float rx, float ry, float rotDeg,
+                   bool largeArc, bool sweepArc, float x1, float y1)
+    {
+        rx = fabsf(rx);
+        ry = fabsf(ry);
+        if (rx < 1e-4f || ry < 1e-4f) {
+            path.AddLine(x0, y0, x1, y1);
+            return;
+        }
+        const float kPi = 3.14159265f;
+        float phi = rotDeg * kPi / 180.0f;
+        float dx = (x0 - x1) * 0.5f, dy = (y0 - y1) * 0.5f;
+        float xp = cosf(phi) * dx + sinf(phi) * dy;
+        float yp = -sinf(phi) * dx + cosf(phi) * dy;
+        float lambda = (xp * xp) / (rx * rx) + (yp * yp) / (ry * ry);
+        if (lambda > 1.0f) {
+            float s = sqrtf(lambda);
+            rx *= s;
+            ry *= s;
+        }
+        float num = rx * rx * ry * ry - rx * rx * yp * yp - ry * ry * xp * xp;
+        float den = rx * rx * yp * yp + ry * ry * xp * xp;
+        float coef = (den > 1e-9f ? sqrtf(num > 0 ? num / den : 0.0f) : 0.0f) *
+                     ((largeArc != sweepArc) ? 1.0f : -1.0f);
+        float cxp = coef * rx * yp / ry;
+        float cyp = -coef * ry * xp / rx;
+        float ccx = cosf(phi) * cxp - sinf(phi) * cyp + (x0 + x1) * 0.5f;
+        float ccy = sinf(phi) * cxp + cosf(phi) * cyp + (y0 + y1) * 0.5f;
+        float ux = (xp - cxp) / rx, uy = (yp - cyp) / ry;
+        float vx = (-xp - cxp) / rx, vy = (-yp - cyp) / ry;
+        float a1 = atan2f(uy, ux);
+        float da = atan2f(ux * vy - uy * vx, ux * vx + uy * vy);
+        if (!sweepArc && da > 0) da -= 2 * kPi;
+        if (sweepArc && da < 0) da += 2 * kPi;
+        int n = (int)ceilf(fabsf(da) / (kPi / 18.0f));  // 每段约 10°
+        if (n < 4) n = 4;
+        if (n > 360) n = 360;
+        std::vector<PointF> pts;
+        pts.reserve((size_t)n + 1);
+        pts.push_back(PointF(x0, y0));
+        for (int i = 1; i <= n; ++i) {
+            float t = a1 + da * (float)i / (float)n;
+            float px = cosf(phi) * (rx * cosf(t)) - sinf(phi) * (ry * sinf(t)) + ccx;
+            float py = sinf(phi) * (rx * cosf(t)) + cosf(phi) * (ry * sinf(t)) + ccy;
+            if (i == n) {
+                px = x1;
+                py = y1;
+            }
+            pts.push_back(PointF(px, py));
+        }
+        path.AddLines(pts.data(), (INT)pts.size());
+    }
+
+    bool BuildPath(const RVNGPropertyList& p, GraphicsPath& path)
+    {
+        const RVNGPropertyListVector* dv = p.child("svg:d");
+        if (!dv) return false;
+        bool any = false;
+        float cx = 0, cy = 0, sx = 0, sy = 0;
+        for (unsigned long i = 0; i < dv->count(); ++i) {
+            const RVNGPropertyList& e = (*dv)[i];
+            std::string act = Str(e, "librevenge:path-action");
+            if (act.empty()) continue;
+            char a = act[0];
+            float x = (float)Len(e, "svg:x"), y = (float)Len(e, "svg:y");
+            switch (a) {
+                case 'M':
+                    path.StartFigure();
+                    path.AddLine(x, y, x, y);
+                    cx = sx = x;
+                    cy = sy = y;
+                    any = true;
+                    break;
+                case 'L':
+                    if (!any) {
+                        path.StartFigure();
+                        sx = cx;
+                        sy = cy;
+                        any = true;
+                    }
+                    path.AddLine(cx, cy, x, y);
+                    cx = x;
+                    cy = y;
+                    break;
+                case 'C': {
+                    if (!any) {
+                        path.StartFigure();
+                        sx = cx;
+                        sy = cy;
+                        any = true;
+                    }
+                    float x1 = (float)Len(e, "svg:x1"), y1 = (float)Len(e, "svg:y1");
+                    float x2 = (float)Len(e, "svg:x2"), y2 = (float)Len(e, "svg:y2");
+                    path.AddBezier(cx, cy, x1, y1, x2, y2, x, y);
+                    cx = x;
+                    cy = y;
+                    break;
+                }
+                case 'Q': {
+                    if (!any) {
+                        path.StartFigure();
+                        sx = cx;
+                        sy = cy;
+                        any = true;
+                    }
+                    float qx = (float)Len(e, "svg:x1"), qy = (float)Len(e, "svg:y1");
+                    // 二次贝塞尔转三次：c1 = p0 + 2/3(q-p0)，c2 = p2 + 2/3(q-p2)
+                    float c1x = cx + 2.0f / 3.0f * (qx - cx), c1y = cy + 2.0f / 3.0f * (qy - cy);
+                    float c2x = x + 2.0f / 3.0f * (qx - x), c2y = y + 2.0f / 3.0f * (qy - y);
+                    path.AddBezier(cx, cy, c1x, c1y, c2x, c2y, x, y);
+                    cx = x;
+                    cy = y;
+                    break;
+                }
+                case 'A': {
+                    if (!any) {
+                        path.StartFigure();
+                        sx = cx;
+                        sy = cy;
+                        any = true;
+                    }
+                    float rx = (float)Len(e, "svg:rx"), ry = (float)Len(e, "svg:ry");
+                    float rot = (float)Num(e, "librevenge:rotate");
+                    bool largeArc = Num(e, "librevenge:large-arc") != 0.0;
+                    bool sweepArc = Num(e, "librevenge:sweep") != 0.0;
+                    AppendArc(path, cx, cy, rx, ry, rot, largeArc, sweepArc, x, y);
+                    cx = x;
+                    cy = y;
+                    break;
+                }
+                case 'Z':
+                    path.CloseFigure();
+                    cx = sx;
+                    cy = sy;
+                    break;
+                default:
+                    break;
+            }
+        }
+        return any;
+    }
+
+    void DrawPoly(const RVNGPropertyList& p, bool closed)
+    {
+        if (!active_) return;
+        Style st = style_;
+        ApplyStyle(p, st);
+        const RVNGPropertyListVector* pv = p.child("svg:points");
+        if (!pv || pv->count() < 2) return;
+        std::vector<PointF> pts;
+        pts.reserve(pv->count());
+        for (unsigned long i = 0; i < pv->count(); ++i) {
+            const RVNGPropertyList& e = (*pv)[i];
+            pts.push_back(PointF((REAL)Len(e, "svg:x"), (REAL)Len(e, "svg:y")));
+        }
+        auto f = NewFig(Fig::Shape);
+        f->path.AddPolygon(pts.data(), (INT)pts.size());
+        if (!closed) st.fill = 0;
+        f->st = st;
+    }
+
+    void FlushLine()
+    {
+        if (!cur_.runs.empty()) lines_.push_back(cur_);
+        cur_ = TextLine();
+    }
+
+    int maxDimUnused_ = 0;
+    int target_ = 0;
+    int pageIndex_ = -1;
+    int pageCount_ = 0;
+    double pageW_ = 612;
+    double pageH_ = 792;
+    std::vector<std::pair<double, double>> pageDims_;
+    bool active_ = false;
+
+    Style style_;
+    std::vector<std::unique_ptr<Fig>> figs_;
+    std::vector<RectF> clipStack_;
+    struct Xf
+    {
+        bool has = false;
+        float s = 1, dx = 0, dy = 0;
+        int unit = -1;
+    };
+    std::vector<Xf> xfStack_;
+
+    bool textActive_ = false;
+    double boxX_ = 0, boxY_ = 0, boxW_ = 0, boxH_ = 0;
+    float textRot_ = 0;
+    float lastSize_ = 12;
+    TextRun span_;
+    TextLine cur_;
+    std::vector<TextLine> lines_;
+};
+
+// ------------------------------------------------------------------ 解析缓存
+// 同一文档的多次请求（主视图 + 每页缩略图 + 缩放重绘）共享一次解析结果：
+// 解析大文件要 10 秒级（134MB 的稿子逐条记录 + 解压全部数据流），
+// 而用现成图元列表重画一页只要几百毫秒甚至更少。
+struct CdrParseCacheEntry
+{
+    std::wstring path;
+    unsigned long long size = 0;
+    unsigned long long mtime = 0;
+    unsigned long long stamp = 0;
+    unsigned long long bytes = 0;      // 图元里图片字节量的粗估（内存保护）
+    std::shared_ptr<CdrPainter> painter;
+};
+
+class CdrParseCache
+{
+public:
+    CdrParseCache() { InitializeCriticalSectionAndSpinCount(&cs_, 100); }
+    ~CdrParseCache() { DeleteCriticalSection(&cs_); }
+
+    std::shared_ptr<CdrPainter> Find(const std::wstring& path, unsigned long long size,
+                                     unsigned long long mtime)
+    {
+        EnterCriticalSection(&cs_);
+        std::shared_ptr<CdrPainter> p;
+        for (auto& e : entries_)
+            if (e.painter && e.path == path && e.size == size && e.mtime == mtime)
+            {
+                p = e.painter;
+                e.stamp = ++stampGen_;
+            }
+        LeaveCriticalSection(&cs_);
+        return p;
+    }
+
+    void Put(const std::wstring& path, unsigned long long size, unsigned long long mtime,
+             unsigned long long bytes, std::shared_ptr<CdrPainter> p)
+    {
+        if (bytes > (unsigned long long)768 << 20) return; // 太大的文档不缓存，防内存失控
+        EnterCriticalSection(&cs_);
+        int victim = 0;
+        for (int i = 1; i < 2; ++i)
+            if (entries_[i].stamp < entries_[victim].stamp) victim = i;
+        entries_[victim].path = path;
+        entries_[victim].size = size;
+        entries_[victim].mtime = mtime;
+        entries_[victim].stamp = ++stampGen_;
+        entries_[victim].bytes = bytes;
+        entries_[victim].painter = std::move(p);
+        LeaveCriticalSection(&cs_);
+    }
+
+private:
+    CRITICAL_SECTION cs_;
+    unsigned long long stampGen_ = 0;
+    CdrParseCacheEntry entries_[2];
+};
+
+CdrParseCache& ParseCache()
+{
+    // 刻意泄漏、永不析构：缓存里持有 GDI+ 对象（Fig::GraphicsPath），
+    // 若在 GdiplusShutdown 之后析构，GdipDeletePath 会拿到非法句柄
+    //（实测 0xC0000005，与 PickFamily 的注释同理）。
+    static CdrParseCache* cache = new CdrParseCache();
+    return *cache;
+}
+
+// ------------------------------------------------------------------ 渲染
+struct Metrics
+{
+    float lineH = 0;
+    std::vector<std::unique_ptr<Font>> fonts;
+    std::vector<float> widths;
+};
+
+void MeasureLine(Graphics& g, const TextLine& line, Metrics& m)
+{
+    // 文本按 pt 排版，但 GDI+ 的 MeasureString 会跟随世界变换，画布又整体缩放过，
+    // 于是量出来的是设备像素。这里临时把变换还原成恒等，量到的才是「pt」。
+    Matrix saved;
+    g.GetTransform(&saved);
+    g.ResetTransform();
+    m.lineH = 0;
+    for (auto& r : line.runs) {
+        int style = (r.bold ? FontStyleBold : 0) | (r.italic ? FontStyleItalic : 0);
+        m.fonts.emplace_back(new Font(PickFamily(r.font), (REAL)r.size, style, UnitPixel));
+        // 必须用 Typographic 格式量：默认 MeasureString 会在每段两端各留约 1/6 em
+        // 的“字形外扩”余量，逐段拼接时这些余量变成字与字之间的空隙（表现为
+        // 「1 、 N 款 头 …」这种散开的排版），累积起来还会把整行推出画面。
+        StringFormat sf(StringFormat::GenericTypographic());
+        sf.SetFormatFlags(StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoClip);
+        RectF bb;
+        g.MeasureString(r.text.c_str(), (INT)r.text.size(), m.fonts.back().get(), PointF(0, 0), &sf,
+                        &bb);
+        m.widths.push_back(bb.Width);
+        m.lineH = std::max(m.lineH, r.size);
+    }
+    g.SetTransform(&saved);
+}
+
+// ---- 自动折行 -------------------------------------------------------
+// libcdr 只按 CorelDRAW 文件里存的分段（段落）输出，软换行是排版引擎每帧重算的，
+// 文件里没有记录。所以文本框宽度内的断行必须在这里补：CJK 逐字可断，拉丁文按
+// 空格/连字符断，并做基本的避头尾处理。
+static bool IsCJK(wchar_t c)
+{
+    return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) ||
+           (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE4F) ||
+           (c >= 0xFF00 && c <= 0xFFEF) || (c >= 0x3000 && c <= 0x303F);
+}
+
+// 避头：不能出现在行首的标点/符号
+static bool CannotStartLine(wchar_t c)
+{
+    static const wchar_t* k = L"，。、；：！？）］｝》」』】〉·”’,.;:!?)]}%";
+    return c && wcschr(k, c) != nullptr;
+}
+
+// 避尾：不能出现在行尾的标点
+static bool CannotEndLine(wchar_t c)
+{
+    static const wchar_t* k = L"（［｛《「『【〈“‘([{";
+    return c && wcschr(k, c) != nullptr;
+}
+
+struct Glyph
+{
+    int run = 0;
+    size_t ch = 0;
+    float w = 0;
+    bool space = false;
+};
+
+// 把一段（一个段落）按 maxW 折成若干行；不超宽时原样返回，不做逐字测量。
+static void LayoutParagraph(Graphics& g, const TextLine& line, float maxW,
+                            std::vector<TextLine>& out)
+{
+    out.clear();
+    if (line.runs.empty()) {
+        out.push_back(line);
+        return;
+    }
+
+    std::vector<std::unique_ptr<Font>> fonts;
+    std::vector<std::vector<float>> pre;  // pre[i] = 前 i 个字的宽度
+    float total = 0;
+    Matrix saved;
+    g.GetTransform(&saved);
+    g.ResetTransform();  // 同上：量出来的必须是 pt，不能带画布缩放
+    for (auto& r : line.runs) {
+        int style = (r.bold ? FontStyleBold : 0) | (r.italic ? FontStyleItalic : 0);
+        fonts.emplace_back(new Font(PickFamily(r.font), (REAL)r.size, style, UnitPixel));
+        int n = (int)r.text.size();
+        std::vector<float> p((size_t)n + 1, 0);
+        StringFormat sf(StringFormat::GenericTypographic());
+        sf.SetFormatFlags(StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoClip);
+        RectF bb;
+        for (int i = 1; i <= n; ++i) {
+            g.MeasureString(r.text.c_str(), i, fonts.back().get(), PointF(0, 0), &sf, &bb);
+            p[(size_t)i] = bb.Width;
+        }
+        total += p[(size_t)n];
+        pre.push_back(std::move(p));
+    }
+    g.SetTransform(&saved);
+
+    // 1% + 0.5pt 容差：GDI+ 与 CorelDRAW 的字宽不可能完全一致，差一点点不该换行
+    if (maxW <= 0 || total <= maxW * 1.01f + 0.5f) {
+        if (dbgText)
+            fprintf(stderr, "cdr-wrap: total=%.2f maxW=%.2f -> 1 line\n", total, maxW);
+        out.push_back(line);
+        return;
+    }
+    if (dbgText) fprintf(stderr, "cdr-wrap: total=%.2f maxW=%.2f -> wrap\n", total, maxW);
+
+    std::vector<Glyph> gl;
+    for (size_t ri = 0; ri < pre.size(); ++ri) {
+        for (size_t ci = 0; ci + 1 < pre[ri].size(); ++ci) {
+            Glyph x;
+            x.run = (int)ri;
+            x.ch = ci;
+            x.w = pre[ri][ci + 1] - pre[ri][ci];
+            x.space = line.runs[ri].text[ci] == L' ';
+            gl.push_back(x);
+        }
+    }
+    if (gl.empty()) {
+        out.push_back(line);
+        return;
+    }
+
+    auto chAt = [&](size_t i) -> wchar_t {
+        return line.runs[(size_t)gl[i].run].text[gl[i].ch];
+    };
+    auto canBreakAt = [&](size_t i) -> bool {  // 在 i-1 与 i 之间断开
+        if (i == 0 || i >= gl.size()) return false;
+        const wchar_t a = chAt(i - 1), b = chAt(i);
+        if (a == L' ' || a == L'-' || a == L'/') return true;
+        if (CannotEndLine(a) || CannotStartLine(b) || b == L' ') return false;
+        return IsCJK(a) || IsCJK(b);
+    };
+
+    auto emit = [&](size_t b, size_t e) {
+        // 段首前导空格是 CorelDRAW 的首行缩进（文件里就是这么存的），必须保留；
+        // 只有折行处才允许吃掉空格。
+        if (b != 0)
+            while (b < e && gl[b].space) ++b;
+        while (e > b && gl[e - 1].space) --e;
+        if (b >= e) return false;
+        TextLine nl;
+        nl.align = line.align;
+        size_t k = b;
+        while (k < e) {
+            int ri = gl[k].run;
+            size_t sb = gl[k].ch, se = sb;
+            while (k < e && gl[k].run == ri) {
+                se = gl[k].ch + 1;
+                ++k;
+            }
+            TextRun nr = line.runs[(size_t)ri];
+            nr.text = line.runs[(size_t)ri].text.substr(sb, se - sb);
+            nl.runs.push_back(nr);
+        }
+        out.push_back(nl);
+        return true;
+    };
+
+    size_t start = 0;
+    while (start < gl.size()) {
+        float acc = 0;
+        size_t i = start, best = (size_t)-1;
+        while (i < gl.size()) {
+            float nw = acc + gl[i].w;
+            if (nw > maxW && i > start) break;
+            acc = nw;
+            ++i;
+            if (i < gl.size() && canBreakAt(i)) best = i;
+        }
+        size_t cut = (i >= gl.size()) ? gl.size() : (best != (size_t)-1 ? best : i);
+        if (cut <= start) cut = start + 1;  // 防止死循环（单字超宽）
+        if (!emit(start, cut)) break;
+        start = cut;
+    }
+}
+
+void DrawTextFig(Graphics& g, const Fig& f, float widthLimit)
+{
+    if (widthLimit <= 0) widthLimit = f.tw;
+    if (dbgText) fprintf(stderr, "draw-text @ (%.2f,%.2f) %.1fx%.1f\n", f.tx, f.ty, f.tw, f.th);
+    float maxSize = 0;
+    for (auto& l : f.lines)
+        for (auto& r : l.runs) maxSize = std::max(maxSize, r.size);
+    if (maxSize <= 0) maxSize = 12.0f;
+
+    // ---- 竖排文字 ----------------------------------------------------
+    // CorelDRAW 的「竖排」在 libcdr 里表现为一个很窄很高的文本框（一行一个字），
+    // 且不带任何旋转信息。按横排画就会整段冲出框外（流星民宿 / mingsu 那种）。
+    // 判定：框明显竖长（高 > 1.6 倍宽）且横排估算宽度远超框宽。
+    {
+        float estW = 0;
+        for (auto& l : f.lines)
+            for (auto& r : l.runs) estW += r.size * (float)r.text.size();
+        if (f.tw > 0 && f.th > f.tw * 1.3f && estW > f.tw * 1.5f) {
+            std::vector<std::pair<std::wstring, const TextRun*>> chars;
+            for (auto& l : f.lines)
+                for (auto& r : l.runs)
+                    for (size_t i = 0; i < r.text.size(); ++i) {
+                        wchar_t ch = r.text[i];
+                        if (ch == L' ' || ch == L'\t') continue;
+                        chars.emplace_back(std::wstring(1, ch), &r);
+                    }
+            if (!chars.empty()) {
+                // 汉字：一字一格往下排（竖直堆叠）；拉丁文：整串转 90°（Corel 的竖排
+                // 拉丁文就是整行旋转，不是逐字旋转，逐字会挤成一坨）。
+                bool allLatin = true;
+                for (auto& c : chars)
+                    if (IsCJK(c.first[0])) { allLatin = false; break; }
+                if (allLatin) {
+                    const TextRun& r = *chars.front().second;
+                    std::wstring s;
+                    for (auto& c : chars) s += c.first;
+                    int st = (r.bold ? FontStyleBold : 0) | (r.italic ? FontStyleItalic : 0);
+                    Font fn(PickFamily(r.font), (REAL)r.size, st, UnitPixel);
+                    StringFormat sf(StringFormat::GenericTypographic());
+                    sf.SetFormatFlags(StringFormatFlagsMeasureTrailingSpaces |
+                                      StringFormatFlagsNoClip);
+                    RectF bb;
+                    g.MeasureString(s.c_str(), (INT)s.size(), &fn, PointF(0, 0), &sf, &bb);
+                    SolidBrush br(r.color);
+                    // Corel 的竖排拉丁文：整串顺时针转 90°，从文本框右上角往下排，
+                    // 字身落在框右缘左侧，串长了就自然溢出框底（mingsu 那种）。
+                    Matrix m;
+                    m.Translate((REAL)(f.tx + f.tw), (REAL)(f.ty - bb.Height));
+                    m.Rotate(90.0f);
+                    GraphicsState gs = g.Save();
+                    g.MultiplyTransform(&m, MatrixOrderPrepend);
+                    g.DrawString(s.c_str(), (INT)s.size(), &fn, PointF(0, 0), &sf, &br);
+                    g.Restore(gs);
+                    return;
+                }
+                float pitch = f.th / (float)chars.size();
+                if (pitch < maxSize * 0.75f || pitch > maxSize * 1.9f) pitch = maxSize * 1.05f;
+                double y = f.ty;
+                for (auto& c : chars) {
+                    const TextRun& r = *c.second;
+                    int st = (r.bold ? FontStyleBold : 0) | (r.italic ? FontStyleItalic : 0);
+                    // 字高超出格距会互相压字（缺字回退字体往往比原字更高），按格距收一点
+                    float sz = std::min(r.size, pitch * 0.95f);
+                    Font fn(PickFamily(r.font), (REAL)sz, st, UnitPixel);
+                    StringFormat sf(StringFormat::GenericTypographic());
+                    sf.SetFormatFlags(StringFormatFlagsMeasureTrailingSpaces |
+                                      StringFormatFlagsNoClip);
+                    RectF bb;
+                    g.MeasureString(c.first.c_str(), 1, &fn, PointF(0, 0), &sf, &bb);
+                    SolidBrush br(r.color);
+                    double x = f.tx + (f.tw - bb.Width) * 0.5;
+                    double dy = y + (pitch - bb.Height) * 0.5;
+                    g.DrawString(c.first.c_str(), 1, &fn, PointF((REAL)x, (REAL)dy), &sf, &br);
+                    y += pitch;
+                }
+                return;
+            }
+        }
+    }
+
+    // 先把每个段落都折行，拿到真实的视觉行数——文本框里存的段落数不等于排版行数，
+    // 拿段落数反推行距会把 6 行文字挤成 1.2em（比 CorelDRAW 密一半）。
+    std::vector<std::vector<TextLine>> paras;
+    size_t visualLines = 0;
+    for (auto& src : f.lines) {
+        std::vector<TextLine> w;
+        LayoutParagraph(g, src, widthLimit, w);
+        visualLines += w.size();
+        paras.push_back(std::move(w));
+    }
+
+    // 行距：CorelDRAW 的文本框高度存的是排版总高，用它反推比写死 1.2em 准。
+    // 紧排（≤1.6em）直接除以行数；松排时框底还留有约半行的下沉余量，多除 0.5。
+    float pitch = 0;
+    if (f.th > 0 && visualLines > 0) {
+        float p = f.th / (float)visualLines;
+        if (p >= maxSize * 0.85f && p <= maxSize * 1.6f) pitch = p;
+        else {
+            p = f.th / ((float)visualLines + 0.5f);
+            if (p >= maxSize * 0.85f && p <= maxSize * 2.6f) pitch = p;
+        }
+    }
+    if (pitch <= 0) pitch = maxSize * 1.2f;
+
+    if (dbgText) {
+        std::string t8;
+        if (!f.lines.empty() && !f.lines[0].runs.empty()) {
+            const std::wstring& ws = f.lines[0].runs[0].text;
+            for (wchar_t ch : ws) t8 += (ch < 128 ? (char)ch : '?');
+        }
+        fprintf(stderr, "cdr-textfig: box=(%.1f,%.1f %.1fx%.1f) limit=%.1f lines=%zu pitch=%.2f "
+                        "maxSize=%.1f txt=%s\n",
+                f.tx, f.ty, f.tw, f.th, widthLimit, visualLines, pitch, maxSize, t8.c_str());
+        for (size_t li = 0; li < f.lines.size(); ++li)
+            for (size_t ri = 0; ri < f.lines[li].runs.size(); ++ri) {
+                const TextRun& r = f.lines[li].runs[ri];
+                std::string rs;
+                for (wchar_t ch : r.text) rs += (ch < 128 ? (char)ch : '?');
+                fprintf(stderr, "   line%zu run%zu n=%zu size=%.1f font=%ls txt=%s\n",
+                        li, ri, r.text.size(), r.size, r.font.c_str(), rs.c_str());
+                if (!r.text.empty()) {
+                    Font fnt(PickFamily(r.font), (REAL)r.size, FontStyleRegular, UnitPixel);
+                    StringFormat sf2(StringFormat::GenericTypographic());
+                    sf2.SetFormatFlags(StringFormatFlagsMeasureTrailingSpaces);
+                    RectF b1, b2;
+                    g.MeasureString(r.text.c_str(), (INT)r.text.size(), &fnt, PointF(0, 0), &sf2, &b1);
+                    std::wstring one(1, r.text[0]);
+                    g.MeasureString(one.c_str(), 1, &fnt, PointF(0, 0), &sf2, &b2);
+                    WCHAR famName[LF_FACESIZE] = {0};
+                    FontFamily ff2;
+                    fnt.GetFamily(&ff2);
+                    ff2.GetFamilyName(famName);
+                    fprintf(stderr, "   measure: fam=%ls str=%.2f ch1=%.2f (size=%.1f)\n",
+                            famName, b1.Width, b2.Width, r.size);
+                    RectF bb0;
+                    g.MeasureString(r.text.c_str(), (INT)r.text.size(), &fnt, PointF(0, 0), &sf2, &bb0);
+                    fprintf(stderr, "   measure2: x=%.2f y=%.2f w=%.2f h=%.2f\n",
+                            bb0.X, bb0.Y, bb0.Width, bb0.Height);
+                }
+            }
+    }
+
+    double y = f.ty;
+    for (auto& wrapped : paras) {
+        for (auto& line : wrapped) {
+            Metrics m;
+            MeasureLine(g, line, m);
+            if (m.fonts.empty()) {
+                y += pitch;
+                continue;
+            }
+            float totalW = 0;
+            for (float w : m.widths) totalW += w;
+
+            // 单行拉丁文的「字距」：CorelDRAW 的 LOGO 英文常用大字符间距把字撑满文本框，
+            // 而 libcdr 不输出字距，按默认间距画就缩成一小坨（东山府 DONGSHANFU）。
+            float letterGap = 0;
+            if (paras.size() == 1 && wrapped.size() == 1 && totalW > 0 &&
+                widthLimit > totalW * 1.8f) {
+                int glyphs = 0;
+                bool hasCJK = false;
+                for (auto& r : line.runs)
+                    for (wchar_t ch : r.text) {
+                        ++glyphs;
+                        if (IsCJK(ch)) hasCJK = true;
+                    }
+                float gap = (widthLimit - totalW) / (float)(std::max(1, glyphs - 1));
+                float em = maxSize > 0 ? maxSize : 12.0f;
+                // 拉丁 LOGO 英文：字距 0.3~1.4em；短标题汉字：1.8~2.8em（CorelDRAW 的
+                // 「灵 鲨 科 技」那种拉满框的排法）；两者都不碰正文段落（多行已排除）。
+                if (!hasCJK && glyphs > 3 && gap >= em * 0.3f && gap <= em * 1.4f) {
+                    letterGap = gap;
+                }
+            }
+
+            double x = f.tx;
+            if (line.align == 1) x = f.tx + (widthLimit - totalW) / 2;
+            else if (line.align == 2) x = f.tx + widthLimit - totalW;
+            if (x < f.tx) x = f.tx;
+
+            for (size_t i = 0; i < line.runs.size(); ++i) {
+                SolidBrush brush(line.runs[i].color);
+                // 用 Typographic 格式按基线定位：量宽度时用的就是这个格式，
+                // 画的时候也用它，段与段之间才不会有那半个字宽的空隙。
+                FontFamily fam2;
+                m.fonts[i]->GetFamily(&fam2);
+                int st = line.runs[i].bold ? FontStyleBold : FontStyleRegular;
+                INT emH = fam2.GetEmHeight(st);
+                INT asc = fam2.GetCellAscent(st);
+                float baseline = (float)(y + (emH > 0 ? (double)line.runs[i].size * asc / emH
+                                                        : line.runs[i].size * 0.88));
+                if (dbgText && y == f.ty && i == 0) {
+                    WCHAR fn[LF_FACESIZE] = {0};
+                    fam2.GetFamilyName(fn);
+                    fprintf(stderr, "cdr-baseline: fam=%ls size=%.1f em=%d asc=%d "
+                                    "y=%.2f pitch=%.2f base=%.2f\n",
+                            fn, line.runs[i].size, (int)emH, (int)asc, y, pitch, baseline);
+                }
+                StringFormat tf(StringFormat::GenericTypographic());
+                tf.SetFormatFlags(StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoClip);
+                // 注意：GDI+ 的 DrawString 把传入的点当作「行框左上角」，不是基线。
+                // 之前在这里额外加了 ascent 当基线，等于把字整体压低约一个字高，
+                // 整段文字比 CorelDRAW 低 7~9px。直接用行框顶部对齐才和 Corel 一致。
+                if (letterGap > 0) {
+                    // 逐字画：本段宽度已经按整串量过，这里按单字宽度累加再加字距
+                    double cx = x;
+                    for (size_t k = 0; k < line.runs[i].text.size(); ++k) {
+                        std::wstring one(1, line.runs[i].text[k]);
+                        RectF cb;
+                        g.MeasureString(one.c_str(), 1, m.fonts[i].get(), PointF(0, 0), &tf, &cb);
+                        g.DrawString(one.c_str(), 1, m.fonts[i].get(), PointF((REAL)cx, (REAL)y),
+                                     &tf, &brush);
+                        cx += cb.Width + letterGap;
+                    }
+                    x = cx - letterGap;
+                } else {
+                    g.DrawString(line.runs[i].text.c_str(), (INT)line.runs[i].text.size(),
+                                 m.fonts[i].get(), PointF((REAL)x, (REAL)y), &tf, &brush);
+                    x += m.widths[i];
+                }
+            }
+            y += pitch;
+        }
+    }
+}
+
+void DrawShapeFig(Graphics& g, Fig& f)
+{
+    const Style& st = f.st;
+    f.path.SetFillMode(st.evenOdd ? FillModeAlternate : FillModeWinding);
+    // 透明度渐变：沿填充轴从 trA 线性走到 trB（展厅施工的地面椭圆就是这样
+    // 一端亮黄、另一端淡出，用统一 alpha 画会变成一块死黄）
+    bool ramp = (st.trA != st.trB);
+    auto rampAlpha = [&](float p) -> float {
+        if (!ramp) return st.opacity;
+        if (p < 0) p = 0;
+        if (p > 1) p = 1;
+        return st.trA + (st.trB - st.trA) * p;
+    };
+
+    if (st.fill == 1) {
+        Color c = st.fillColor;
+        float a = ramp ? rampAlpha(0.5f) : st.opacity;
+        if (a < 1.0f)
+            c = Color((BYTE)(c.GetAlpha() * a + 0.5f), c.GetRed(), c.GetGreen(), c.GetBlue());
+        SolidBrush brush(c);
+        g.FillPath(&brush, &f.path);
+    } else if (st.fill == 2 && st.stops.size() >= 2) {
+        RectF bb;
+        if (f.path.GetBounds(&bb) == Ok && bb.Width > 0 && bb.Height > 0) {
+            std::vector<Color> cols;
+            std::vector<REAL> pos;
+            for (auto& s : st.stops) {
+                Color col = s.col;
+                float p = (s.off < 0) ? 0 : (s.off > 1 ? 1 : s.off);
+                float a = ramp ? rampAlpha(p) : st.opacity;
+                if (a < 1.0f)
+                    col = Color((BYTE)(col.GetAlpha() * a + 0.5f),
+                                col.GetRed(), col.GetGreen(), col.GetBlue());
+                cols.push_back(col);
+                pos.push_back((REAL)p);
+            }
+            for (size_t i = 1; i < pos.size(); ++i)
+                if (pos[i] < pos[i - 1]) pos[i] = pos[i - 1];
+            if (pos.front() > 0) {
+                pos.insert(pos.begin(), 0);
+                cols.insert(cols.begin(), cols.front());
+            }
+            if (pos.back() < 1) {
+                pos.push_back(1);
+                cols.push_back(cols.back());
+            }
+            if (st.radial) {
+                GraphicsPath circle;
+                float r = std::max(bb.Width, bb.Height) * 0.5f;
+                circle.AddEllipse(bb.X + bb.Width / 2 - r, bb.Y + bb.Height / 2 - r, r * 2, r * 2);
+                PathGradientBrush pgb(&circle);
+                pgb.SetCenterColor(cols.front());
+                INT n = (INT)cols.size() - 1;
+                std::vector<Color> surround((size_t)std::max(1, (int)n), cols.back());
+                pgb.SetSurroundColors(surround.data(), &n);
+                g.FillPath(&pgb, &f.path);
+            } else {
+                float ang = st.angle * (float)(kPi / 180.0);
+                LinearGradientBrush lgb(bb, cols.front(), cols.back(), ang, TRUE);
+                lgb.SetInterpolationColors(cols.data(), pos.data(), (INT)cols.size());
+                g.FillPath(&lgb, &f.path);
+            }
+        }
+    } else if (st.fill == 3 && !st.fillImg.empty()) {
+        // 框内图片 / PowerClip：位图作为形状填充，裁到路径范围内绘制。
+        Bitmap* bmp = DecodeCdrImage(st.fillImg);
+        if (bmp) {
+            RectF bb;
+            if (f.path.GetBounds(&bb) == Ok && bb.Width > 0 && bb.Height > 0) {
+                ImageAttributes ia;
+                if (st.opacity < 1.0f) {
+                    ColorMatrix cm = {{
+                        {1, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0},
+                        {0, 0, 0, st.opacity, 0}, {0, 0, 0, 0, 1}}};
+                    ia.SetColorMatrix(&cm);
+                }
+                // Save/Restore 而不是 ResetClip：外层可能还有 PowerClip 裁剪
+                GraphicsState gs = g.Save();
+                g.SetClip(&f.path);
+                g.DrawImage(bmp, bb, 0, 0, (REAL)bmp->GetWidth(), (REAL)bmp->GetHeight(),
+                            UnitPixel, &ia);
+                g.Restore(gs);
+            }
+            delete bmp;
+        }
+    }
+
+    if (st.stroke != 0 && st.strokeW > 0) {
+        Color sc = st.strokeColor;
+        if (st.opacity < 1.0f)
+            sc = Color((BYTE)(sc.GetAlpha() * st.opacity + 0.5f), sc.GetRed(), sc.GetGreen(), sc.GetBlue());
+        Pen pen(sc, st.strokeW);
+        pen.SetLineCap(st.cap == 1 ? LineCapRound : st.cap == 2 ? LineCapSquare : LineCapFlat,
+                       LineCapFlat, DashCapFlat);
+        pen.SetLineJoin(st.join == 1 ? LineJoinRound : st.join == 2 ? LineJoinBevel : LineJoinMiter);
+        if (st.dash.size() >= 2) {
+            std::vector<float> dash = st.dash;
+            for (auto& d : dash)
+                if (d <= 0) d = 1;
+            pen.SetDashPattern(dash.data(), (INT)dash.size());
+        }
+        g.DrawPath(&pen, &f.path);
+    }
+}
+
+void DrawImageFig(Graphics& g, const Fig& f)
+{
+    Bitmap* img = DecodeCdrImage(f.img);
+    if (!img) return;
+
+    if (f.rotate != 0 || f.mirrorX || f.mirrorY) {
+        float cx = f.ix + f.iw / 2.0f;
+        float cy = f.iy + f.ih / 2.0f;
+        Matrix m;
+        m.Translate(cx, cy);
+        if (f.mirrorX) m.Scale(-1.0f, 1.0f);
+        if (f.mirrorY) m.Scale(1.0f, -1.0f);
+        if (f.rotate != 0) m.Rotate(f.rotate);
+        m.Translate(-cx, -cy);
+        g.MultiplyTransform(&m, MatrixOrderPrepend);
+    }
+    g.DrawImage(img, RectF(f.ix, f.iy, f.iw, f.ih));
+    delete img;
+}
+
+// PowerClip 内的图片：libcdr 只给出图片的原始尺寸和左上角，容器框往往比它小得多。
+// CorelDRAW 的显示是「按容器框铺满（cover）再居中裁切」——直接按原始尺寸画，就会
+// 只在框里露出一块左上角，看着像没嵌进框。这里按 cover 规则把图片缩放并居中。
+static RectF CoverIntoClip(float ix, float iy, float iw, float ih, const RectF& clip)
+{
+    RectF d(ix, iy, iw, ih);
+    if (iw <= 0 || ih <= 0 || clip.Width <= 0 || clip.Height <= 0) return d;
+    float s = std::max(clip.Width / iw, clip.Height / ih);
+    d.Width = iw * s;
+    d.Height = ih * s;
+    d.X = clip.X + (clip.Width - d.Width) / 2.0f;
+    d.Y = clip.Y + (clip.Height - d.Height) / 2.0f;
+    return d;
+}
+
+// 按指定的目标矩形画图片（PowerClip 用 cover 后的矩形）
+void DrawImageFigAt(Graphics& g, const Fig& f, const RectF& dest)
+{
+    Bitmap* img = DecodeCdrImage(f.img);
+    if (!img) return;
+    if (f.rotate != 0 || f.mirrorX || f.mirrorY) {
+        float cx = dest.X + dest.Width / 2.0f;
+        float cy = dest.Y + dest.Height / 2.0f;
+        Matrix m;
+        m.Translate(cx, cy);
+        if (f.mirrorX) m.Scale(-1.0f, 1.0f);
+        if (f.mirrorY) m.Scale(1.0f, -1.0f);
+        if (f.rotate != 0) m.Rotate(f.rotate);
+        m.Translate(-cx, -cy);
+        g.MultiplyTransform(&m, MatrixOrderPrepend);
+    }
+    g.DrawImage(img, dest);
+    delete img;
+}
+
+bool ReadAll(const std::wstring& path, std::vector<unsigned char>& out)
+{
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    _fseeki64(f, 0, SEEK_END);
+    long long n = _ftelli64(f);
+    _fseeki64(f, 0, SEEK_SET);
+    // 超大的印刷稿（几百 MB 展板）不做矢量解析，调用方回退到内嵌缩略图
+    if (n <= 8 || n > (long long)384 * 1024 * 1024) {
+        fclose(f);
+        return false;
+    }
+    out.resize((size_t)n);
+    size_t rd = fread(out.data(), 1, out.size(), f);
+    fclose(f);
+    return rd == out.size();
+}
+
+// 解析（或从缓存取）一份 CDR；主视图 / 页码缩略图 / 调试导出共用
+bool LoadCdrPainter(const std::wstring& path, std::shared_ptr<CdrPainter>& out)
+{
+    unsigned long long fsize = 0, fmtime = 0;
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) {
+            fsize = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+            fmtime = ((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32) |
+                     fa.ftLastWriteTime.dwLowDateTime;
+        }
+    }
+    out = ParseCache().Find(path, fsize, fmtime);
+    if (out) return true;
+
+    std::vector<unsigned char> bytes;
+    if (!ReadAll(path, bytes)) return false;
+
+    RVNGStringStream stream(bytes.data(), (unsigned)bytes.size());
+    if (!libcdr::CDRDocument::isSupported(&stream)) return false;
+    stream.seek(0, RVNG_SEEK_SET);
+
+    out = std::make_shared<CdrPainter>();
+    dbgText = GetEnvironmentVariableW(L"CDR_DEBUG_TEXT", nullptr, 0) > 0;
+    if (!libcdr::CDRDocument::parse(&stream, out.get())) return false;
+
+    unsigned long long imgBytes = 0;
+    for (auto& f : out->figs()) {
+        imgBytes += f->img.size();
+        imgBytes += f->st.fillImg.size();
+    }
+    ParseCache().Put(path, fsize, fmtime, imgBytes, out);
+    return true;
+}
+
+} // namespace
+
+long CdrRasterCount() { return dbgGraphicImages + dbgFillImages; }
+
+bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageIndex, int* pageCount)
+{
+    out = DIB32();
+    dbgGraphicImages = 0;
+    dbgFillImages = 0;
+    dbgFillBytes = 0;
+    if (pageCount) *pageCount = 0;
+    if (maxDim <= 0) maxDim = 1400;
+
+    // ---- 解析缓存：主视图、页码缩略图、缩放重绘共享一次解析 ----
+    std::shared_ptr<CdrPainter> painterS;
+    if (!LoadCdrPainter(path, painterS)) return false;
+    g_cdrPath = path;  // 位图蒙版要从这个 CDR 里读
+    CdrPainter& painter = *painterS;
+    if (GetEnvironmentVariableW(L"CDR_DEBUG", nullptr, 0) > 0)
+        fprintf(stderr, "cdr-debug: graphic=%ld fill=%ld fillBytes=%lu figs=%zu\n",
+                dbgGraphicImages, dbgFillImages, dbgFillBytes, painter.figs().size());
+    if (pageCount) *pageCount = painter.pageCount();
+    if (pageIndex < 0 || pageIndex >= painter.pageCount()) return false;
+
+    // 调试：CDR_FIGSTAT=1 时把图元清单打到 stderr（--cdr-dump 会把它落盘，
+    // 大文件二次解析偶发失败，走这条路更稳）
+    if (getenv("CDR_FIGSTAT")) {
+        int k = 0;
+        for (auto& f : painter.figs()) {
+            if (f->page != pageIndex) continue;
+            RectF fb;
+            if (f->kind == Fig::Shape) f->path.GetBounds(&fb);
+            else if (f->kind == Fig::Image) fb = RectF(f->ix, f->iy, f->iw, f->ih);
+            else fb = RectF(f->tx, f->ty, f->tw, f->th);
+            fprintf(stderr, "[fig] #%d %s bbox=(%.1f,%.1f %.1fx%.1f) fill=%d fillBytes=%zu "
+                    "op=%.2f clip=%d imgBytes=%zu\n",
+                    k++, f->kind == Fig::Shape ? "shape" : f->kind == Fig::Image ? "image" : "text",
+                    fb.X, fb.Y, fb.Width, fb.Height, f->st.fill, f->st.fillImg.size(),
+                    f->st.opacity, f->hasClip ? 1 : 0, f->img.size());
+        }
+    }
+
+    // ---- 取景范围：页面框优先；内容完全跑到页面外时退回内容包围盒 ----
+    RectF pageR(0, 0, (REAL)painter.pageW(pageIndex), (REAL)painter.pageH(pageIndex));
+
+    // 实体内容（非文本）的包围盒。文本框 libcdr 常给得比实际文字大得多
+    // （一个 553pt 的框实际文字只占面板宽），先把实体内容框出来，
+    // 文本框只按它与实体内容的交集参与取景，避免空框撑宽画面。
+    RectF contentB0;
+    bool hasContent0 = false;
+    for (auto& f : painter.figs()) {
+        if (f->page != pageIndex || f->kind == Fig::Text) continue;
+        if (f->unit >= 0) continue; // PowerClip 内容由落框流程统一处理
+        // 近乎不可见的图元（禁用 PowerClip 占位盘等）不参与取景，
+        // 否则一个 7% 透明的大圆盘会把内容包围盒撑大几百 pt
+        if (f->st.opacity < 0.10f) continue;
+        RectF b;
+        switch (f->kind) {
+            case Fig::Shape:
+                if (f->path.GetBounds(&b) != Ok) continue;
+                break;
+            case Fig::Image:
+                b = RectF(f->ix, f->iy, f->iw, f->ih);
+                break;
+            default:
+                continue;
+        }
+        if (b.Width <= 0 && b.Height <= 0) continue;
+        if (f->hasClip) {
+            RectF ic;
+            RectF::Intersect(ic, b, f->clip);
+            b = ic;
+            if (b.Width <= 0 && b.Height <= 0) continue;
+        }
+        if (!hasContent0) {
+            contentB0 = b;
+            hasContent0 = true;
+        } else {
+            REAL x0 = std::min(contentB0.X, b.X), y0 = std::min(contentB0.Y, b.Y);
+            REAL x1 = std::max(contentB0.X + contentB0.Width, b.X + b.Width);
+            REAL y1 = std::max(contentB0.Y + contentB0.Height, b.Y + b.Height);
+            contentB0 = RectF(x0, y0, x1 - x0, y1 - y0);
+        }
+    }
+
+    RectF contentB;
+    bool hasContent = false;
+    for (auto& f : painter.figs()) {
+        if (f->page != pageIndex) continue;
+        if (f->unit >= 0) continue;
+        if (f->st.opacity < 0.10f) continue;
+        RectF b;
+        switch (f->kind) {
+            case Fig::Shape:
+                if (f->path.GetBounds(&b) != Ok) continue;
+                break;
+            case Fig::Image:
+                b = RectF(f->ix, f->iy, f->iw, f->ih);
+                break;
+            case Fig::Text:
+                b = RectF(f->tx, f->ty, f->tw, f->th);
+                // 文本框与实体内容交集参与取景；实体内容为空时按框本身
+                if (hasContent0) {
+                    RectF ic;
+                    RectF::Intersect(ic, b, contentB0);
+                    if (ic.Width <= 0 && ic.Height <= 0) continue;
+                    b = ic;
+                }
+                break;
+        }
+        if (b.Width <= 0 && b.Height <= 0) continue;
+        // 被裁剪的图元按裁剪后的可见范围参与取景（裁剪后不可见的内容
+        // 不应撑大画面，例如容器外被 CorelDRAW 裁掉的水印）
+        if (f->hasClip) {
+            RectF ic;
+            RectF::Intersect(ic, b, f->clip);
+            b = ic;
+            if (b.Width <= 0 && b.Height <= 0) continue;
+        }
+        if (!hasContent) {
+            contentB = b;
+            hasContent = true;
+        } else {
+            REAL x0 = std::min(contentB.X, b.X), y0 = std::min(contentB.Y, b.Y);
+            REAL x1 = std::max(contentB.X + contentB.Width, b.X + b.Width);
+            REAL y1 = std::max(contentB.Y + contentB.Height, b.Y + b.Height);
+            contentB = RectF(x0, y0, x1 - x0, y1 - y0);
+        }
+    }
+
+    RectF view = pageR;
+    if (hasContent) {
+        RectF inter;
+        RectF::Intersect(inter, pageR, contentB);
+        double pageArea = (double)pageR.Width * pageR.Height;
+        double contArea = (double)contentB.Width * contentB.Height;
+        double interArea = (double)inter.Width * inter.Height;
+        // 内容基本落在页面里 → 按页面取景（和 CorelDRAW 的打印区域一致）；
+        // 内容明显跑到页面外（libcdr 坐标偏移，或对象散在画板各处）→ 按内容取景，
+        // 否则会得到一张白纸。
+        bool typical = (contArea <= pageArea * 1.5) && (interArea >= contArea * 0.5);
+        view = typical ? pageR : contentB;
+    }
+    if (view.Width <= 0 || view.Height <= 0) view = (hasContent ? contentB : pageR);
+    if (view.Width <= 0 || view.Height <= 0) return false;
+
+    // --------------------------------------------------- PowerClip 内容落框
+    // libcdr 直绘出来的 clpt 内容可能自成一套坐标（和页面对象不在同一空间，
+    // 刘萍展架就是如此）。这里在渲染侧统一“落地”：算出每段内容的包围盒，
+    // 在页面上挑一个没有填充的空框（宽高比最接近、且没被别的段占用），按
+    // cover 缩放进去并裁到框内。内容和框本来就在同一空间时 scale≈1。
+    std::map<int, RectF> unitBox;
+    for (auto& f : painter.figs()) {
+        if (f->page != pageIndex || f->unit < 0) continue;
+        RectF b;
+        if (f->kind == Fig::Shape) {
+            if (f->path.GetBounds(&b) != Ok) continue;
+        } else if (f->kind == Fig::Image) {
+            b = RectF(f->ix, f->iy, f->iw, f->ih);
+        } else {
+            continue;
+        }
+        if (b.Width <= 0 || b.Height <= 0) continue;
+        auto it = unitBox.find(f->unit);
+        if (it == unitBox.end()) {
+            unitBox[f->unit] = b;
+        } else {
+            REAL x0 = std::min(it->second.X, b.X), y0 = std::min(it->second.Y, b.Y);
+            REAL x1 = std::max(it->second.X + it->second.Width, b.X + b.Width);
+            REAL y1 = std::max(it->second.Y + it->second.Height, b.Y + b.Height);
+            it->second = RectF(x0, y0, x1 - x0, y1 - y0);
+        }
+    }
+    std::map<int, RectF> unitFrame;   // 段号 → 目标框
+    std::map<int, RectF> unitSrc;     // 段号 → 内容包围盒
+    std::map<int, bool> unitSkip;
+    std::map<int, bool> unitAsIs;  // 内容坐标本就正确，原样画
+    if (!unitBox.empty()) {
+        // 候选框：无填充、无裁剪、不是内容本身的形状
+        std::vector<const Fig*> cands;
+        double minArea = (double)view.Width * view.Height * 0.015;
+        for (auto& f : painter.figs()) {
+            if (f->page != pageIndex || f->unit >= 0) continue;
+            if (f->kind != Fig::Shape || f->hasClip || f->st.fill != 0) continue;
+            if (f->st.opacity < 0.10f) continue;
+            RectF b;
+            if (f->path.GetBounds(&b) != Ok) continue;
+            if (b.Width <= 0 || b.Height <= 0) continue;
+            if ((double)b.Width * b.Height < minArea) continue;
+            cands.push_back(f.get());
+        }
+        std::vector<bool> used(cands.size(), false);
+        std::map<int, bool> doneUnit;
+        std::set<const Fig*> usedPtr;
+        // 第一步：位置对齐优先。有些文件的 clpt 内容本来就落在页面坐标里，
+        // 内容包围盒和容器框几乎重合，这种情况直接按重叠率认领最稳。
+        // 内容本来就落在页面内容区里的（坐标空间一致），直接原样画，
+        // 不需要裁剪/缩放——这才是 PowerClip 正常的“已嵌入”状态。
+        for (auto& kv : unitBox) {
+            RectF sb = kv.second;
+            if (sb.Width <= 0 || sb.Height <= 0) continue;
+            if (hasContent) {
+                RectF ic;
+                RectF::Intersect(ic, sb, contentB);
+                double ia = (double)ic.Width * ic.Height;
+                double sa0 = (double)sb.Width * sb.Height;
+                if (sa0 > 0 && ia / sa0 >= 0.5) {
+                    doneUnit[kv.first] = true;
+                    unitAsIs[kv.first] = true;
+                    // 内容坐标已经对，但仍然要裁到容器框里：找与它重叠最多、
+                    // 且不比它大太多的最小形状（Corel 的 PowerClip 容器）
+                    const Fig* holder = nullptr;
+                    double holderScore = 1e18;
+                    for (auto& g : painter.figs()) {
+                        if (g->page != pageIndex) continue;
+                        if (g->kind != Fig::Shape || g->hasClip) continue;
+                        if (g->st.opacity < 0.10f) continue;
+                        RectF b;
+                        if (g->path.GetBounds(&b) != Ok) continue;
+                        if (b.Width <= 0 || b.Height <= 0) continue;
+                        double ba = (double)b.Width * b.Height;
+                        // 页面背景这种跟整个内容区差不多大的不算容器
+                        double contentArea = hasContent ? (double)contentB.Width * contentB.Height : 0.0;
+                        if (contentArea > 0 && ba >= contentArea * 0.45) continue;
+                        if (ba > sa0 * 1.6) continue;
+                        RectF ic2;
+                        RectF::Intersect(ic2, sb, b);
+                        double ia2 = (double)ic2.Width * ic2.Height;
+                        if (ia2 / sa0 < 0.55) continue;  // 框大致要铺在内容上
+                        double score = fabs(log(ba / sa0));  // 面积越接近内容越像容器
+                        if (score < holderScore) {
+                            holderScore = score;
+                            holder = g.get();
+                        }
+                    }
+                    if (holder) {
+                        RectF hb;
+                        holder->path.GetBounds(&hb);
+                        unitFrame[kv.first] = hb;
+                    }
+                    if (getenv("CDR_DEBUG_CLIP"))
+                        fprintf(stderr, "unit %d as-is (in content area, ratio=%.2f) holder=%d\n",
+                                kv.first, ia / sa0, holder ? 1 : 0);
+                    if (getenv("CDR_DEBUG_CLIP") && holder) {
+                        RectF hb;
+                        holder->path.GetBounds(&hb);
+                        fprintf(stderr, "   holder box=(%.0f,%.0f %.0fx%.0f)\n", hb.X, hb.Y,
+                                hb.Width, hb.Height);
+                    }
+                }
+            }
+        }
+        for (auto& kv : unitBox) {
+            if (doneUnit[kv.first]) continue;
+            const RectF sb = kv.second;
+            if (sb.Width <= 0 || sb.Height <= 0) continue;
+            double sa = (double)sb.Width * sb.Height;
+            int best = -1;
+            double bestRatio = 0.0;
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (used[i]) continue;
+                RectF b;
+                cands[i]->path.GetBounds(&b);
+                RectF ic;
+                RectF::Intersect(ic, sb, b);
+                double ia = (double)ic.Width * ic.Height;
+                if (ia <= 0) continue;
+                double ratio = ia / sa;
+                if (ratio > bestRatio) {
+                    bestRatio = ratio;
+                    best = (int)i;
+                }
+            }
+            if (best >= 0 && bestRatio >= 0.55) {
+                used[best] = true;
+                doneUnit[kv.first] = true;
+                RectF fb;
+                cands[best]->path.GetBounds(&fb);
+                unitFrame[kv.first] = fb;
+                unitSrc[kv.first] = sb;
+                usedPtr.insert(cands[best]);
+                if (getenv("CDR_DEBUG_CLIP"))
+                    fprintf(stderr, "unit %d align ratio=%.2f frame=(%.1f,%.1f %.1fx%.1f)\n", kv.first,
+                            bestRatio, fb.X, fb.Y, fb.Width, fb.Height);
+            }
+        }
+        // 第二步：剩下的按宽高比全局贪心配对
+        struct Pair { double d; int uid; int fi; };
+        std::vector<Pair> pairs;
+        for (auto& kv : unitBox) {
+            RectF sb = kv.second;
+            if (sb.Width <= 0 || sb.Height <= 0) continue;
+            double sa = sb.Width / sb.Height;
+            for (size_t i = 0; i < cands.size(); ++i) {
+                RectF b;
+                cands[i]->path.GetBounds(&b);
+                Pair pr;
+                pr.d = fabs(log((b.Width / b.Height) / sa));
+                pr.uid = kv.first;
+                pr.fi = (int)i;
+                pairs.push_back(pr);
+            }
+        }
+        std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.d < b.d; });
+        for (auto& pr : pairs) {
+            if (doneUnit[pr.uid] || used[pr.fi] || usedPtr.count(cands[pr.fi])) continue;
+            if (pr.d > 0.45) continue;   // 宽高比差太多就不硬塞
+            doneUnit[pr.uid] = true;
+            used[pr.fi] = true;
+            const int uid = pr.uid;
+            const RectF& sb = unitBox[uid];
+            const int best = pr.fi;
+            const double bestD = pr.d;
+            RectF fb;
+            cands[best]->path.GetBounds(&fb);
+            unitFrame[uid] = fb;
+            unitSrc[uid] = sb;
+            if (getenv("CDR_DEBUG_CLIP"))
+                fprintf(stderr, "unit %d src=(%.1f,%.1f %.1fx%.1f) -> frame=(%.1f,%.1f %.1fx%.1f) d=%.2f\n",
+                        uid, sb.X, sb.Y, sb.Width, sb.Height, fb.X, fb.Y, fb.Width, fb.Height, bestD);
+        }
+        if (getenv("CDR_DEBUG_CLIP"))
+            fprintf(stderr, "units=%d frames=%d skipped=%d\n", (int)unitBox.size(),
+                    (int)unitFrame.size(), (int)unitSkip.size());
+    }
+
+
+    if (GetEnvironmentVariableW(L"CDR_DEBUG", nullptr, 0) > 0) {
+        fprintf(stderr, "cdr-view: page=(%.1f,%.1f %.1fx%.1f) content=(%.1f,%.1f %.1fx%.1f) view=(%.1f,%.1f %.1fx%.1f)\n",
+                pageR.X, pageR.Y, pageR.Width, pageR.Height,
+                hasContent ? contentB.X : 0.f, hasContent ? contentB.Y : 0.f,
+                hasContent ? contentB.Width : 0.f, hasContent ? contentB.Height : 0.f,
+                view.X, view.Y, view.Width, view.Height);
+        for (auto& f : painter.figs()) {
+            if (f->page != pageIndex) continue;
+            if (f->st.opacity < 0.999f) {
+                RectF fb;
+                if (f->kind == Fig::Shape) f->path.GetBounds(&fb);
+                else if (f->kind == Fig::Image) fb = RectF(f->ix, f->iy, f->iw, f->ih);
+                else fb = RectF(f->tx, f->ty, f->tw, f->th);
+                fprintf(stderr, "cdr-lowop: kind=%c op=%.3f fill=%d bbox=(%.1f,%.1f %.1fx%.1f)\n",
+                        f->kind == Fig::Shape ? 's' : f->kind == Fig::Image ? 'i' : 't',
+                        f->st.opacity, f->st.fill, fb.X, fb.Y, fb.Width, fb.Height);
+        }
+        for (auto& f : painter.figs()) {
+            if (f->page != pageIndex) continue;
+            RectF fb;
+            if (f->kind == Fig::Shape) f->path.GetBounds(&fb);
+            else if (f->kind == Fig::Image) fb = RectF(f->ix, f->iy, f->iw, f->ih);
+            else fb = RectF(f->tx, f->ty, f->tw, f->th);
+            if (fb.X + fb.Width > contentB.X + contentB.Width - 5)
+                fprintf(stderr, "cdr-far: kind=%c op=%.3f fill=%d bbox=(%.1f,%.1f %.1fx%.1f)\n",
+                        f->kind == Fig::Shape ? 's' : f->kind == Fig::Image ? 'i' : 't',
+                        f->st.opacity, f->st.fill, fb.X, fb.Y, fb.Width, fb.Height);
+        }
+        }
+    }
+
+    float scale = (float)((double)maxDim / std::max(view.Width, view.Height));
+    int devW = (int)std::max(1.0, floor(view.Width * scale + 0.5));
+    int devH = (int)std::max(1.0, floor(view.Height * scale + 0.5));
+
+    Bitmap bmp(devW, devH, PixelFormat32bppPARGB);
+    if (bmp.GetLastStatus() != Ok) return false;
+    Graphics g(&bmp);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    g.Clear(Color(255, 255, 255, 255));
+
+    Matrix m(scale, 0, 0, scale, -view.X * scale, -view.Y * scale);
+    g.SetTransform(&m);
+
+    // 容器形状裁剪：PowerClip 内容默认只按容器包围盒（矩形）裁剪；
+    // 若页面上某个形状路径的包围盒与裁剪框一致（六边形、圆角等
+    // 非矩形容器），改用形状路径裁剪，露出角落就没了。
+    auto findClipShape = [&](const RectF& clip) -> const Fig* {
+        const Fig* best = nullptr;
+        for (auto& s : painter.figs()) {
+            if (s->page != pageIndex || s->kind != Fig::Shape || s->hasClip) continue;
+            if (s->st.opacity < 0.10f) continue;
+            RectF bb;
+            if (s->path.GetBounds(&bb) != Ok) continue;
+            if (bb.Width <= 0 || bb.Height <= 0) continue;
+            const float tol = 3.0f;
+            if (fabsf(bb.X - clip.X) < tol && fabsf(bb.Y - clip.Y) < tol &&
+                fabsf(bb.Width - clip.Width) < tol && fabsf(bb.Height - clip.Height) < tol) {
+                if (!best || s->st.fill != 0) best = s.get(); // 优先带填充的（多为真实容器）
+                if (!best) best = s.get();
+            }
+        }
+        return best;
+    };
+
+    // 文字排版宽度：libcdr 给的文本框常常比它所在的版块宽得多（例如 553pt 的框
+    // 实际排在 340pt 的海报里），按框宽排就整行冲出画面。这里找“包含文字起点、
+    // 比文本框窄、且够高”的填充形状当作版块，把排版宽度收到版块右边。
+    auto textWidthLimit = [&](const Fig& t) -> float {
+        float w = t.tw;
+        if (w <= 0) return w;
+        for (auto& s : painter.figs()) {
+            if (s->page != pageIndex || s->kind != Fig::Shape || s->st.fill == 0) continue;
+            if (s->st.opacity < 0.10f) continue;
+            RectF bb;
+            if (s->path.GetBounds(&bb) != Ok) continue;
+            if (bb.Width <= 0 || bb.Height <= 0) continue;
+            if (bb.X > t.tx || bb.Y > t.ty) continue;
+            if (bb.X + bb.Width <= t.tx || bb.Y + bb.Height <= t.ty) continue;
+            if (bb.Width >= w) continue;
+            if (bb.Height < t.th * 0.7f) continue;
+            float cand = bb.X + bb.Width - t.tx;
+            if (cand > w * 0.35f && cand < w) w = cand;
+        }
+        return w;
+    };
+
+    // 调试用：CDR_ONLY="9,10,11" 只画这几个图元；CDR_HIDE="12,13" 跳过这几个。
+    // 排查“某个形状到底是没画、还是被盖住”时很省事。
+    std::string onlyList = getenv("CDR_ONLY") ? getenv("CDR_ONLY") : "";
+    std::string hideList = getenv("CDR_HIDE") ? getenv("CDR_HIDE") : "";
+    auto idxInList = [](const std::string& list, int idx) {
+        if (list.empty()) return false;
+        size_t p = 0;
+        while (p < list.size()) {
+            size_t q = list.find(',', p);
+            if (q == std::string::npos) q = list.size();
+            std::string tok = list.substr(p, q - p);
+            if (!tok.empty() && atoi(tok.c_str()) == idx) return true;
+            p = q + 1;
+        }
+        return false;
+    };
+    int drawIdx = 0;
+
+    for (auto& f : painter.figs()) {
+        if (f->page != pageIndex) continue;
+        int myIdx = drawIdx++;
+        if (!onlyList.empty() && !idxInList(onlyList, myIdx)) continue;
+        if (idxInList(hideList, myIdx)) continue;
+        // 图片没带裁剪框、但页面上有与之完全重合的容器形状（CorelDRAW 里
+        // “把图片放进框”的老做法），按容器形状裁一刀，否则图片四角会糊出框外
+        RectF effectiveClip;
+        const Fig* clipShape = nullptr;
+        if (f->hasClip) {
+            effectiveClip = f->clip;
+            clipShape = findClipShape(f->clip);
+        } else if (f->kind == Fig::Image && f->iw > 0 && f->ih > 0) {
+            RectF ib(f->ix, f->iy, f->iw, f->ih);
+            clipShape = findClipShape(ib);
+            if (clipShape) effectiveClip = ib;
+        }
+        bool clipped = f->hasClip || clipShape != nullptr;
+        // PowerClip 内容：按落框结果先裁后缩放
+        bool inUnit = false;
+        RectF unitR;
+        float unitS = 1, unitDx = 0, unitDy = 0;
+        if (f->unit >= 0 && f->hasClip) {
+            // libcdr 已经给了准确的裁剪框（铰链板这类内容与页面同空间的
+            // PowerClip），按原逻辑画即可
+        } else if (f->unit >= 0 && unitAsIs[f->unit]) {
+            // 内容坐标已经对：只裁到容器框，不缩放
+            auto fi = unitFrame.find(f->unit);
+            if (fi != unitFrame.end()) {
+                unitR = fi->second;
+                inUnit = true;
+            }
+            clipped = false;
+        } else if (f->unit >= 0) {
+            auto fi = unitFrame.find(f->unit);
+            if (fi == unitFrame.end()) continue;   // 没找到合适的框，不画，免得更乱
+            const RectF& fb = fi->second;
+            const RectF& sb = unitSrc[f->unit];
+            unitS = std::max((float)fb.Width / (float)sb.Width,
+                             (float)fb.Height / (float)sb.Height);
+            unitDx = (float)fb.X - (float)sb.X * unitS;
+            unitDy = (float)fb.Y - (float)sb.Y * unitS;
+            unitR = fb;
+            inUnit = true;
+            clipped = false;
+        }
+        // PowerClip 裁剪：内容只在容器框内可见（SetClip 按当前世界变换
+        // 记录区域，Save/Restore 保证不影响后续图元）
+        GraphicsState gs = (clipped || f->hasXf || inUnit) ? g.Save() : GraphicsState();
+        if (inUnit) {
+            g.SetClip(unitR, CombineModeIntersect);
+        } else if (clipped) {
+            if (clipShape) {
+                GraphicsPath* cp = clipShape->path.Clone();
+                if (cp) {
+                    cp->SetFillMode(FillModeWinding);
+                    g.SetClip(cp, CombineModeIntersect);
+                    delete cp;
+                } else {
+                    g.SetClip(effectiveClip, CombineModeIntersect);
+                }
+            } else {
+                g.SetClip(effectiveClip, CombineModeIntersect);
+            }
+        }
+        // PowerClip 内容自成坐标时，先按页面坐标设好裁剪，再把内容缩放/平移
+        // 铺进容器框（裁剪在 SetClip 时已换算到设备空间，不受后续变换影响）
+        if (inUnit) {
+            Matrix xm(unitS, 0, 0, unitS, unitDx, unitDy);
+            g.MultiplyTransform(&xm);
+        } else if (f->hasXf) {
+            Matrix xm(f->xfS, 0, 0, f->xfS, f->xfDx, f->xfDy);
+            g.MultiplyTransform(&xm);
+        }
+        switch (f->kind) {
+            case Fig::Shape: DrawShapeFig(g, *f); break;
+            case Fig::Image:
+                // PowerClip 容器内的图片按容器框 cover 居中显示（否则只有原始尺寸
+                // 的左上角露在框里，看起来像没嵌入）
+                if (clipped && effectiveClip.Width > 0 && effectiveClip.Height > 0)
+                    DrawImageFigAt(g, *f, CoverIntoClip(f->ix, f->iy, f->iw, f->ih, effectiveClip));
+                else
+                    DrawImageFig(g, *f);
+                if (getenv("CDR_DEBUG_CLIP")) {
+                    RectF d = CoverIntoClip(f->ix, f->iy, f->iw, f->ih, effectiveClip);
+                    fprintf(stderr,
+                            "clip-img rect=(%.1f,%.1f %.1fx%.1f) clip=(%.1f,%.1f %.1fx%.1f) "
+                            "hasClip=%d shape=%d dest=(%.1f,%.1f %.1fx%.1f)\n",
+                            f->ix, f->iy, f->iw, f->ih, effectiveClip.X, effectiveClip.Y,
+                            effectiveClip.Width, effectiveClip.Height, f->hasClip ? 1 : 0,
+                            clipShape ? 1 : 0, d.X, d.Y, d.Width, d.Height);
+                }
+                break;
+            case Fig::Text: DrawTextFig(g, *f, textWidthLimit(*f)); break;
+        }
+        if (clipped || f->hasXf || inUnit) g.Restore(gs);
+    }
+    g.ResetTransform();
+
+    out.w = devW;
+    out.h = devH;
+    out.stride = devW * 4;
+    out.bits.assign((size_t)out.stride * devH, 0);
+
+    Rect lock(0, 0, devW, devH);
+    BitmapData bd;
+    bool ok = false;
+    if (bmp.LockBits(&lock, ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Ok) {
+        for (int y = 0; y < devH; ++y) {
+            const BYTE* src = (const BYTE*)bd.Scan0 + (size_t)y * bd.Stride;
+            memcpy(out.bits.data() + (size_t)y * out.stride, src, (size_t)devW * 4);
+        }
+        bmp.UnlockBits(&bd);
+        ok = true;
+    }
+    return ok;
+}
+
+// 调试：把一页的图元清单（类型/包围盒/裁剪框/图片尺寸/文本）追加到文本文件
+bool CdrDumpFigures(const std::wstring& path, int pageIndex, const std::wstring& outTxt)
+{
+    std::shared_ptr<CdrPainter> p;
+    if (!LoadCdrPainter(path, p)) return false;
+    if (!p || pageIndex < 0 || pageIndex >= p->pageCount()) return false;
+    FILE* df = _wfopen(outTxt.c_str(), L"ab");
+    if (!df) return false;
+    fprintf(df, "\n==== page %d  %.1fx%.1f pt\n", pageIndex + 1, p->pageW(pageIndex),
+            p->pageH(pageIndex));
+    int idx = 0;
+    for (auto& f : p->figs()) {
+        if (f->page != pageIndex) continue;
+        RectF fb;
+        if (f->kind == Fig::Shape) f->path.GetBounds(&fb);
+        else if (f->kind == Fig::Image) fb = RectF(f->ix, f->iy, f->iw, f->ih);
+        else fb = RectF(f->tx, f->ty, f->tw, f->th);
+        fprintf(df, "#%d %s bbox=(%.1f,%.1f %.1fx%.1f) fill=%d imgfill=%zu stroke=%d op=%.2f",
+                idx++, f->kind == Fig::Shape ? "shape" : f->kind == Fig::Image ? "image" : "text",
+                fb.X, fb.Y, fb.Width, fb.Height, f->st.fill, f->st.fillImg.size(), f->st.stroke,
+                f->st.opacity);
+        if (f->kind == Fig::Image)
+            fprintf(df, " rot=%.1f mx=%d my=%d bytes=%zu", f->rotate, f->mirrorX ? 1 : 0,
+                    f->mirrorY ? 1 : 0, f->img.size());
+        if (f->kind == Fig::Shape)
+            fprintf(df, " col=%lu,%lu,%lu stops=%zu",
+                    (unsigned long)f->st.fillColor.GetRed(),
+                    (unsigned long)f->st.fillColor.GetGreen(),
+                    (unsigned long)f->st.fillColor.GetBlue(), f->st.stops.size());
+        if (f->kind == Fig::Shape && !f->st.stops.empty()) {
+            fprintf(df, " g=");
+            for (auto& gs : f->st.stops)
+                fprintf(df, "(%.2f,%lu,%lu,%lu)", gs.off, (unsigned long)gs.col.GetRed(),
+                        (unsigned long)gs.col.GetGreen(), (unsigned long)gs.col.GetBlue());
+        }
+        if (f->hasClip)
+            fprintf(df, " clip=(%.1f,%.1f %.1fx%.1f)", f->clip.X, f->clip.Y, f->clip.Width,
+                    f->clip.Height);
+        if (f->kind == Fig::Text) {
+            fprintf(df, " lines=%zu align=%d runs=%zu rot=%.1f", f->lines.size(),
+                    f->lines.empty() ? 0 : f->lines[0].align,
+                    f->lines.empty() ? 0 : f->lines[0].runs.size(), f->trot);
+            std::wstring head;
+            if (!f->lines.empty())
+                for (auto& r : f->lines[0].runs) {
+                    head += r.text;
+                    if (head.size() > 24) break;
+                }
+            if (!f->lines.empty())
+                for (auto& r : f->lines[0].runs)
+                    fprintf(df, " [%.1fpt %s]", r.size, WideToUtf8(r.font).c_str());
+            fprintf(df, " text=\"%s\"", WideToUtf8(head).c_str());
+        }
+        fprintf(df, "\n");
+    }
+    fclose(df);
+    return true;
+}

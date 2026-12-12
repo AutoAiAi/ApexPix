@@ -1,0 +1,18 @@
+# 编译产物
+bin/
+*.exe
+*.dll
+*.o
+*.obj
+
+# 第三方库编译中间产物与静态库（由 third_party/build_deps.ps1 生成）
+third_party/lib/*.a
+third_party/lib/*.lib
+third_party/obj/
+
+# 测试素材：体积大（300MB+ 的 CDR/PSD 样本），不进版本库
+samples/
+
+# 临时文件
+*.tmp
+*.log

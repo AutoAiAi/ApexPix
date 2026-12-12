@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: 800px 1000px; margin: 0; }
+  body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  .page { width: 800px; height: 1000px; position: relative; background: #ffffff; }
+  .band { position: absolute; left: 0; top: 0; width: 800px; height: 160px;
+          background: linear-gradient(120deg, #123a6b, #2f80ed 60%, #56ccf2); }
+  h1 { position: absolute; left: 48px; top: 52px; margin: 0; color: #fff; font-size: 40px; font-weight: 700; }
+  .sub { position: absolute; left: 50px; top: 108px; color: #cfe4ff; font-size: 16px; }
+  .para { position: absolute; left: 48px; top: 200px; width: 420px; font-size: 15px; line-height: 1.7; color: #1f2937; }
+  .box { position: absolute; left: 48px; top: 400px; width: 200px; height: 120px; border-radius: 14px;
+         background: #fde68a; border: 2px solid #b45309; }
+  .circle { position: absolute; left: 300px; top: 400px; width: 140px; height: 140px; border-radius: 50%;
+            background: radial-gradient(circle at 35% 30%, #a7f3d0, #059669); }
+  .stroke { position: absolute; left: 500px; top: 380px; width: 240px; height: 180px; }
+  .list { position: absolute; left: 48px; top: 580px; font-size: 15px; color: #334155; line-height: 1.9; }
+  .foot { position: absolute; left: 48px; bottom: 40px; font-size: 12px; color: #94a3b8; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="band"></div>
+  <h1>PDF 完整预览</h1>
+  <div class="sub">矢量 · 文本 · 图像 · 裁剪 · 变换</div>
+  <div class="para">
+    这一页用于验证自研 PDF 渲染器：标题与正文是真实字体文本，色块与圆形是矢量填充，
+    曲线是贝塞尔描边，整页内容流经解析后逐条重绘成位图。
+  </div>
+  <div class="box"></div>
+  <div class="circle"></div>
+  <svg class="stroke" viewBox="0 0 240 180" xmlns="http://www.w3.org/2000/svg">
+    <path d="M10 150 C 60 20, 120 170, 230 40" fill="none" stroke="#ef4444" stroke-width="5"/>
+    <path d="M20 40 L 100 40 L 60 110 Z" fill="#6366f1" opacity="0.85"/>
+  </svg>
+  <div class="list">
+    ① 文本定位按字形宽度逐字推进<br>
+    ② 路径按 q / cm / re / c / f / S 解释<br>
+    ③ 图像走 DCTDecode 或 FlateDecode<br>
+    ④ 裁剪路径走 W n 并做区域求交
+  </div>
+  <div class="foot">Universal Image Viewer · PDF renderer self-test</div>
+</div>
+</body>
+</html>

@@ -1,0 +1,1920 @@
+#include "viewer_app.h"
+#include "updater.h"
+
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
+
+namespace {
+
+using namespace Gdiplus;
+
+GraphicsPath* MakeRR(const RectF& r, float rad) {
+    auto* p = new GraphicsPath();
+    float d = rad * 2.0f;
+    if (d > r.Width) d = r.Width;
+    if (d > r.Height) d = r.Height;
+    if (d <= 0.5f) {
+        p->AddRectangle(r);
+        return p;
+    }
+    p->AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
+    p->AddArc(r.X + r.Width - d, r.Y, d, d, 270.0f, 90.0f);
+    p->AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0.0f, 90.0f);
+    p->AddArc(r.X, r.Y + r.Height - d, d, d, 90.0f, 90.0f);
+    p->CloseFigure();
+    return p;
+}
+
+void FillRR(Graphics& g, const RectF& r, float rad, const Color& c) {
+    if (c.GetA() == 0) return;
+    GraphicsPath* p = MakeRR(r, rad);
+    SolidBrush b(c);
+    g.FillPath(&b, p);
+    delete p;
+}
+
+void StrokeRR(Graphics& g, const RectF& r, float rad, const Color& c, float width) {
+    GraphicsPath* p = MakeRR(r, rad);
+    Pen pen(c, width);
+    g.DrawPath(&pen, p);
+    delete p;
+}
+
+// 带透明像素的图（PNG 等）的底：浅灰棋盘格。Corel/PS 用户一眼就能看出是透明，
+// 而不是被软件强行铺了一层白底。
+void FillChecker(Graphics& g, const RectF& r, float cell) {
+    if (r.Width <= 0 || r.Height <= 0 || cell <= 0) return;
+    static Bitmap* tile = nullptr;  // 刻意泄漏：GdiplusShutdown 后不再析构
+    if (!tile) {
+        tile = new Bitmap(32, 32, PixelFormat32bppPARGB);
+        Graphics tg(tile);
+        tg.Clear(Color(255, 234, 236, 240));
+        SolidBrush sq(Color(255, 199, 202, 208));
+        tg.FillRectangle(&sq, 0, 0, 16, 16);
+        tg.FillRectangle(&sq, 16, 16, 16, 16);
+        tg.Flush();
+    }
+    TextureBrush tb(tile, WrapModeTile);
+    float k = cell / 16.0f;
+    tb.ScaleTransform(k, k);
+    g.FillRectangle(&tb, r);
+}
+
+void Text(Graphics& g, const std::wstring& s, Font* f, const RectF& r, const Color& c, int align,
+          bool ellipsis = true) {
+    if (!f || s.empty()) return;
+    StringFormat sf;
+    sf.SetAlignment(align == 1 ? StringAlignmentCenter
+                               : (align == 2 ? StringAlignmentFar : StringAlignmentNear));
+    sf.SetLineAlignment(StringAlignmentCenter);
+    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+    sf.SetTrimming(ellipsis ? StringTrimmingEllipsisCharacter : StringTrimmingNone);
+    SolidBrush b(c);
+    g.DrawString(s.c_str(), (INT)s.size(), f, r, &sf, &b);
+}
+
+std::wstring BaseNameOf(const std::wstring& p) {
+    size_t s = p.find_last_of(L"\\/");
+    return s == std::wstring::npos ? p : p.substr(s + 1);
+}
+
+SizeF MeasureText(Graphics& g, const std::wstring& s, Font* f) {
+    if (!f || s.empty()) return SizeF(0.0f, 0.0f);
+    StringFormat sf;
+    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+    sf.SetTrimming(StringTrimmingNone);
+    RectF layout(0.0f, 0.0f, 8000.0f, 200.0f);
+    RectF box(0.0f, 0.0f, 0.0f, 0.0f);
+    g.MeasureString(s.c_str(), (INT)s.size(), f, layout, &sf, &box, nullptr, nullptr);
+    return SizeF(box.Width, box.Height);
+}
+
+TextureBrush* Checker() {
+    static TextureBrush* brush = nullptr;
+    if (!brush) {
+        auto* bmp = new Bitmap(16, 16, PixelFormat32bppPARGB);
+        {
+            Graphics g(bmp);
+            SolidBrush a(UI::Col(UI::kCheckA));
+            SolidBrush c(UI::Col(UI::kCheckB));
+            g.FillRectangle(&a, 0, 0, 16, 16);
+            g.FillRectangle(&c, 0, 0, 8, 8);
+            g.FillRectangle(&c, 8, 8, 8, 8);
+        }
+        brush = new TextureBrush(bmp, WrapModeTile);
+    }
+    return brush;
+}
+
+}  // namespace
+
+void ViewerApp::DrawIcon(Graphics& g, int icon, const RectF& r, Color col, float sw) {
+    Pen pen(col, sw);
+    pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+    pen.SetLineJoin(LineJoinRound);
+    SolidBrush brush(col);
+
+    auto X = [&](float t) { return r.X + r.Width * t; };
+    auto Y = [&](float t) { return r.Y + r.Height * t; };
+    auto poly = [&](std::initializer_list<PointF> pts) {
+        std::vector<PointF> v(pts);
+        g.DrawLines(&pen, v.data(), (INT)v.size());
+    };
+
+    switch (icon) {
+        case IC_IMAGE: {
+            GraphicsPath* p = MakeRR(RectF(X(0.07f), Y(0.13f), r.Width * 0.86f, r.Height * 0.74f),
+                                     r.Width * 0.13f);
+            g.DrawPath(&pen, p);
+            delete p;
+            g.FillEllipse(&brush, X(0.24f), Y(0.28f), r.Width * 0.12f, r.Width * 0.12f);
+            poly({PointF(X(0.17f), Y(0.73f)), PointF(X(0.38f), Y(0.50f)), PointF(X(0.53f), Y(0.64f)),
+                  PointF(X(0.66f), Y(0.52f)), PointF(X(0.85f), Y(0.73f))});
+            break;
+        }
+        case IC_FOLDER: {
+            poly({PointF(X(0.10f), Y(0.32f)), PointF(X(0.10f), Y(0.20f)), PointF(X(0.42f), Y(0.20f)),
+                  PointF(X(0.53f), Y(0.32f))});
+            GraphicsPath* p = MakeRR(RectF(X(0.10f), Y(0.32f), r.Width * 0.80f, r.Height * 0.50f),
+                                     r.Width * 0.09f);
+            g.DrawPath(&pen, p);
+            delete p;
+            break;
+        }
+        case IC_CHEV_LEFT:
+            poly({PointF(X(0.62f), Y(0.20f)), PointF(X(0.34f), Y(0.50f)), PointF(X(0.62f), Y(0.80f))});
+            break;
+        case IC_CHEV_RIGHT:
+            poly({PointF(X(0.38f), Y(0.20f)), PointF(X(0.66f), Y(0.50f)), PointF(X(0.38f), Y(0.80f))});
+            break;
+        case IC_PLUS:
+            g.DrawLine(&pen, X(0.20f), Y(0.50f), X(0.80f), Y(0.50f));
+            g.DrawLine(&pen, X(0.50f), Y(0.20f), X(0.50f), Y(0.80f));
+            break;
+        case IC_MINUS:
+            g.DrawLine(&pen, X(0.20f), Y(0.50f), X(0.80f), Y(0.50f));
+            break;
+        case IC_FIT:
+            poly({PointF(X(0.36f), Y(0.12f)), PointF(X(0.12f), Y(0.12f)), PointF(X(0.12f), Y(0.36f))});
+            poly({PointF(X(0.64f), Y(0.12f)), PointF(X(0.88f), Y(0.12f)), PointF(X(0.88f), Y(0.36f))});
+            poly({PointF(X(0.88f), Y(0.64f)), PointF(X(0.88f), Y(0.88f)), PointF(X(0.64f), Y(0.88f))});
+            poly({PointF(X(0.12f), Y(0.64f)), PointF(X(0.12f), Y(0.88f)), PointF(X(0.36f), Y(0.88f))});
+            break;
+        case IC_ROTATE: {
+            float cx = X(0.5f), cy = Y(0.5f);
+            float rad = r.Width * 0.34f;
+            g.DrawArc(&pen, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, -50.0f, 290.0f);
+            float a = -50.0f * 3.14159265f / 180.0f;
+            float px = cx + rad * cosf(a), py = cy + rad * sinf(a);
+            poly({PointF(px - r.Width * 0.14f, py - r.Height * 0.02f), PointF(px, py),
+                  PointF(px + r.Width * 0.02f, py - r.Height * 0.15f)});
+            break;
+        }
+        case IC_PANEL: {
+            GraphicsPath* p = MakeRR(RectF(X(0.10f), Y(0.16f), r.Width * 0.80f, r.Height * 0.68f),
+                                     r.Width * 0.12f);
+            g.DrawPath(&pen, p);
+            delete p;
+            g.DrawLine(&pen, X(0.39f), Y(0.16f), X(0.39f), Y(0.84f));
+            break;
+        }
+        case IC_EXPAND: {
+            GraphicsPath* p = MakeRR(RectF(X(0.10f), Y(0.16f), r.Width * 0.80f, r.Height * 0.68f),
+                                     r.Width * 0.12f);
+            g.DrawPath(&pen, p);
+            delete p;
+            g.DrawLine(&pen, X(0.44f), Y(0.62f), X(0.74f), Y(0.36f));
+            poly({PointF(X(0.52f), Y(0.36f)), PointF(X(0.74f), Y(0.36f)), PointF(X(0.74f), Y(0.58f))});
+            break;
+        }
+        case IC_PLAY: {
+            GraphicsPath p;
+            p.AddPolygon(std::vector<PointF>{PointF(X(0.30f), Y(0.18f)), PointF(X(0.80f), Y(0.50f)),
+                                             PointF(X(0.30f), Y(0.82f))}
+                             .data(),
+                         3);
+            g.FillPath(&brush, &p);
+            break;
+        }
+        case IC_PAUSE: {
+            GraphicsPath a, bb;
+            a.AddRectangle(RectF(X(0.28f), Y(0.18f), r.Width * 0.16f, r.Height * 0.64f));
+            bb.AddRectangle(RectF(X(0.56f), Y(0.18f), r.Width * 0.16f, r.Height * 0.64f));
+            g.FillPath(&brush, &a);
+            g.FillPath(&brush, &bb);
+            break;
+        }
+        case IC_INFO: {
+            g.DrawEllipse(&pen, X(0.12f), Y(0.12f), r.Width * 0.76f, r.Height * 0.76f);
+            g.DrawLine(&pen, X(0.50f), Y(0.44f), X(0.50f), Y(0.72f));
+            g.FillEllipse(&brush, X(0.46f), Y(0.28f), r.Width * 0.09f, r.Width * 0.09f);
+            break;
+        }
+        case IC_CROP: {
+            poly({PointF(X(0.22f), Y(0.08f)), PointF(X(0.22f), Y(0.78f)), PointF(X(0.92f), Y(0.78f))});
+            poly({PointF(X(0.08f), Y(0.22f)), PointF(X(0.78f), Y(0.22f)), PointF(X(0.78f), Y(0.92f))});
+            break;
+        }
+        case IC_SAVE: {
+            poly({PointF(X(0.50f), Y(0.10f)), PointF(X(0.50f), Y(0.62f))});
+            poly({PointF(X(0.30f), Y(0.44f)), PointF(X(0.50f), Y(0.64f)), PointF(X(0.70f), Y(0.44f))});
+            poly({PointF(X(0.16f), Y(0.78f)), PointF(X(0.16f), Y(0.90f)), PointF(X(0.84f), Y(0.90f)),
+                  PointF(X(0.84f), Y(0.78f))});
+            break;
+        }
+        case IC_SORT: {
+            g.DrawLine(&pen, X(0.10f), Y(0.24f), X(0.62f), Y(0.24f));
+            g.DrawLine(&pen, X(0.10f), Y(0.50f), X(0.46f), Y(0.50f));
+            g.DrawLine(&pen, X(0.10f), Y(0.76f), X(0.30f), Y(0.76f));
+            poly({PointF(X(0.78f), Y(0.18f)), PointF(X(0.78f), Y(0.80f))});
+            poly({PointF(X(0.66f), Y(0.66f)), PointF(X(0.78f), Y(0.82f)), PointF(X(0.90f), Y(0.66f))});
+            break;
+        }
+        case IC_MORE: {
+            for (int i = 0; i < 3; ++i)
+                g.FillEllipse(&brush, X(0.40f), Y(0.18f + i * 0.30f), r.Width * 0.14f,
+                              r.Width * 0.14f);
+            break;
+        }
+        case IC_CHECK: {
+            poly({PointF(X(0.16f), Y(0.52f)), PointF(X(0.40f), Y(0.76f)), PointF(X(0.84f), Y(0.26f))});
+            break;
+        }
+        case IC_ZOOM_IN:
+        case IC_ZOOM_OUT: {
+            float cx = X(0.40f), cy = Y(0.38f), rad = r.Width * 0.23f;
+            g.DrawEllipse(&pen, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f);
+            g.DrawLine(&pen, cx + rad * 0.72f, cy + rad * 0.72f, X(0.88f), Y(0.86f));
+            g.DrawLine(&pen, cx - rad * 0.48f, cy, cx + rad * 0.48f, cy);
+            if (icon == IC_ZOOM_IN) g.DrawLine(&pen, cx, cy - rad * 0.48f, cx, cy + rad * 0.48f);
+            break;
+        }
+        case IC_PREV_CIRCLE: {
+            g.DrawEllipse(&pen, X(0.10f), Y(0.10f), r.Width * 0.80f, r.Height * 0.80f);
+            poly({PointF(X(0.56f), Y(0.30f)), PointF(X(0.40f), Y(0.50f)), PointF(X(0.56f), Y(0.70f))});
+            break;
+        }
+        case IC_NEXT_CIRCLE: {
+            g.DrawEllipse(&pen, X(0.10f), Y(0.10f), r.Width * 0.80f, r.Height * 0.80f);
+            poly({PointF(X(0.44f), Y(0.30f)), PointF(X(0.60f), Y(0.50f)), PointF(X(0.44f), Y(0.70f))});
+            break;
+        }
+        case IC_ROT_LEFT: {
+            // 与顺时针图标镜像
+            float cx = X(0.5f), cy = Y(0.5f);
+            float rad = r.Width * 0.34f;
+            GraphicsState st = g.Save();
+            g.TranslateTransform(cx, cy);
+            g.ScaleTransform(-1.0f, 1.0f);
+            g.TranslateTransform(-cx, -cy);
+            g.DrawArc(&pen, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, -50.0f, 290.0f);
+            float a = -50.0f * 3.14159265f / 180.0f;
+            float px = cx + rad * cosf(a), py = cy + rad * sinf(a);
+            poly({PointF(px - r.Width * 0.14f, py - r.Height * 0.02f), PointF(px, py),
+                  PointF(px + r.Width * 0.02f, py - r.Height * 0.15f)});
+            g.Restore(st);
+            break;
+        }
+        case IC_TRASH: {
+            g.DrawLine(&pen, X(0.20f), Y(0.30f), X(0.80f), Y(0.30f));
+            poly({PointF(X(0.38f), Y(0.30f)), PointF(X(0.40f), Y(0.17f)), PointF(X(0.60f), Y(0.17f)),
+                  PointF(X(0.62f), Y(0.30f))});
+            poly({PointF(X(0.28f), Y(0.30f)), PointF(X(0.32f), Y(0.86f)), PointF(X(0.68f), Y(0.86f)),
+                  PointF(X(0.72f), Y(0.30f))});
+            g.DrawLine(&pen, X(0.44f), Y(0.42f), X(0.45f), Y(0.74f));
+            g.DrawLine(&pen, X(0.56f), Y(0.42f), X(0.55f), Y(0.74f));
+            break;
+        }
+        case IC_COLLAPSE: {
+            g.DrawEllipse(&pen, X(0.10f), Y(0.10f), r.Width * 0.80f, r.Height * 0.80f);
+            poly({PointF(X(0.32f), Y(0.58f)), PointF(X(0.50f), Y(0.40f)), PointF(X(0.68f), Y(0.58f))});
+            break;
+        }
+        case IC_GEAR: {
+            // 外圈齿 + 内圆：8 个齿用短线段表现
+            float cx = X(0.5f), cy = Y(0.5f);
+            float r1 = r.Width * 0.30f, r2 = r.Width * 0.40f;
+            for (int i = 0; i < 8; ++i) {
+                float a = (float)i * 3.14159265f / 4.0f;
+                g.DrawLine(&pen, cx + r1 * cosf(a), cy + r1 * sinf(a), cx + r2 * cosf(a),
+                           cy + r2 * sinf(a));
+            }
+            g.DrawEllipse(&pen, cx - r1 * 0.86f, cy - r1 * 0.86f, r1 * 1.72f, r1 * 1.72f);
+            g.DrawEllipse(&pen, cx - r1 * 0.34f, cy - r1 * 0.34f, r1 * 0.68f, r1 * 0.68f);
+            break;
+        }
+        case IC_PIN: {
+            // 图钉
+            g.DrawLine(&pen, X(0.30f), Y(0.42f), X(0.70f), Y(0.42f));
+            poly({PointF(X(0.38f), Y(0.42f)), PointF(X(0.42f), Y(0.16f)), PointF(X(0.58f), Y(0.16f)),
+                  PointF(X(0.62f), Y(0.42f))});
+            g.DrawLine(&pen, X(0.50f), Y(0.42f), X(0.50f), Y(0.86f));
+            break;
+        }
+        case IC_HAMBURGER: {
+            for (int i = 0; i < 3; ++i)
+                g.DrawLine(&pen, X(0.14f), Y(0.26f + i * 0.24f), X(0.86f), Y(0.26f + i * 0.24f));
+            break;
+        }
+        case IC_SHARE: {
+            // 分享：方框 + 右上箭头
+            poly({PointF(X(0.56f), Y(0.14f)), PointF(X(0.56f), Y(0.56f))});
+            poly({PointF(X(0.36f), Y(0.34f)), PointF(X(0.56f), Y(0.14f)), PointF(X(0.76f), Y(0.34f))});
+            poly({PointF(X(0.20f), Y(0.36f)), PointF(X(0.20f), Y(0.86f)), PointF(X(0.80f), Y(0.86f)),
+                  PointF(X(0.80f), Y(0.36f))});
+            break;
+        }
+        case IC_CLOSE: {
+            g.DrawLine(&pen, X(0.22f), Y(0.22f), X(0.78f), Y(0.78f));
+            g.DrawLine(&pen, X(0.78f), Y(0.22f), X(0.22f), Y(0.78f));
+            break;
+        }
+        case IC_MAXIMIZE: {
+            g.DrawRectangle(&pen, X(0.22f), Y(0.22f), r.Width * 0.56f, r.Height * 0.56f);
+            break;
+        }
+        case IC_RESTORE: {
+            g.DrawRectangle(&pen, X(0.18f), Y(0.30f), r.Width * 0.50f, r.Height * 0.50f);
+            poly({PointF(X(0.34f), Y(0.30f)), PointF(X(0.34f), Y(0.18f)), PointF(X(0.82f), Y(0.18f)),
+                  PointF(X(0.82f), Y(0.66f)), PointF(X(0.68f), Y(0.66f))});
+            break;
+        }
+        case IC_HEART:
+        case IC_HEART_ON: {
+            GraphicsPath hp;
+            hp.AddBezier(X(0.50f), Y(0.84f), X(0.06f), Y(0.56f), X(0.10f), Y(0.20f), X(0.32f), Y(0.20f));
+            hp.AddBezier(X(0.32f), Y(0.20f), X(0.44f), Y(0.20f), X(0.50f), Y(0.32f), X(0.50f), Y(0.32f));
+            hp.AddBezier(X(0.50f), Y(0.32f), X(0.56f), Y(0.20f), X(0.68f), Y(0.20f), X(0.68f), Y(0.20f));
+            hp.AddBezier(X(0.68f), Y(0.20f), X(0.90f), Y(0.20f), X(0.94f), Y(0.56f), X(0.50f), Y(0.84f));
+            if (icon == IC_HEART_ON) {
+                g.FillPath(&brush, &hp);
+            } else {
+                g.DrawPath(&pen, &hp);
+            }
+            break;
+        }
+        case IC_PRINT: {
+            poly({PointF(X(0.30f), Y(0.30f)), PointF(X(0.30f), Y(0.12f)), PointF(X(0.70f), Y(0.12f)),
+                  PointF(X(0.70f), Y(0.30f))});
+            GraphicsPath* p = MakeRR(RectF(X(0.14f), Y(0.30f), r.Width * 0.72f, r.Height * 0.38f),
+                                     r.Width * 0.07f);
+            g.DrawPath(&pen, p);
+            delete p;
+            poly({PointF(X(0.30f), Y(0.66f)), PointF(X(0.30f), Y(0.88f)), PointF(X(0.70f), Y(0.88f)),
+                  PointF(X(0.70f), Y(0.66f))});
+            break;
+        }
+        case IC_SKIN: {
+            // 皮肤：T 恤轮廓（领口 + 两袖 + 衣身）
+            poly({PointF(X(0.36f), Y(0.16f)), PointF(X(0.64f), Y(0.16f)), PointF(X(0.80f), Y(0.28f)),
+                  PointF(X(0.68f), Y(0.44f)), PointF(X(0.68f), Y(0.86f)), PointF(X(0.32f), Y(0.86f)),
+                  PointF(X(0.32f), Y(0.44f)), PointF(X(0.20f), Y(0.28f))});
+            // 领口：一小段下凹的弧
+            GraphicsPath neck;
+            neck.AddBezier(X(0.36f), Y(0.16f), X(0.42f), Y(0.30f), X(0.58f), Y(0.30f), X(0.64f), Y(0.16f));
+            g.DrawPath(&pen, &neck);
+            break;
+        }
+        case IC_EDIT: {
+            // 铅笔：斜笔杆（描边）+ 实心笔尖（左下），笔尖小、笔杆长，15px 下也能认出来
+            poly({PointF(X(0.40f), Y(0.62f)), PointF(X(0.74f), Y(0.22f)), PointF(X(0.84f), Y(0.32f)),
+                  PointF(X(0.50f), Y(0.72f))});
+            g.DrawLine(&pen, X(0.40f), Y(0.62f), X(0.50f), Y(0.72f));  // 笔杆收口
+            GraphicsPath nib;
+            nib.AddPolygon(std::vector<PointF>{PointF(X(0.40f), Y(0.62f)), PointF(X(0.50f), Y(0.72f)),
+                                              PointF(X(0.13f), Y(0.87f))}
+                               .data(),
+                           3);
+            g.FillPath(&brush, &nib);
+            g.DrawLine(&pen, X(0.68f), Y(0.28f), X(0.78f), Y(0.38f));  // 笔杆接缝
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void ViewerApp::PaintButton(Graphics& g, const Button& b) {
+    RectF r((REAL)b.rc.left, (REAL)b.rc.top, (REAL)(b.rc.right - b.rc.left),
+            (REAL)(b.rc.bottom - b.rc.top));
+    bool hov = (b.id == hover_) && b.enabled;
+    bool prs = (b.id == press_) && b.enabled;
+
+    const bool isTitleBtn = (b.id == B_CLOSE || b.id == B_MIN || b.id == B_MAX ||
+                             b.id == B_SHARE || b.id == B_MENU || b.id == B_TOPMOST ||
+                             b.id == B_SKIN || b.id == B_EDIT);
+    const bool isClose = (b.id == B_CLOSE);
+
+    // 标题栏按钮：扁平，悬停浅灰底（关闭按钮悬停红底）
+    if (isTitleBtn) {
+        if (hov || prs) {
+            Color bg = isClose ? Color(255, 232, 66, 66) : UI::Col(prs ? UI::kPressed : UI::kHover);
+            SolidBrush hb(bg);
+            g.FillRectangle(&hb, r);
+        }
+        Color fg = isClose && hov ? Color(255, 255, 255, 255)
+                                  : (b.active ? UI::Col(UI::kAccent) : UI::Col(UI::kTextBtn));
+        if (!b.enabled) fg = UI::Col(UI::kTextFaint);
+        if (!b.text.empty()) {  // 图标 + 文字（如「编辑」）
+            float s = SF(15);
+            DrawIcon(g, b.icon, RectF(r.X + SF(11), r.Y + (r.Height - s) / 2.0f, s, s), fg, SF(1.4f));
+            Text(g, b.text, fSmall_, RectF(r.X + SF(31), r.Y, r.Width - SF(34), r.Height), fg, 0);
+            return;
+        }
+        float s = SF(15);
+        DrawIcon(g, b.icon, RectF(r.X + (r.Width - s) / 2.0f, r.Y + (r.Height - s) / 2.0f, s, s), fg,
+                 SF(1.4f));
+        return;
+    }
+
+    Color bg(0, 0, 0, 0);
+    if (b.primary) {
+        bg = prs ? UI::Col(UI::kAccentPress) : (hov ? UI::Col(UI::kAccentHover) : UI::Col(UI::kAccent));
+    } else if (!b.enabled) {
+        bg = Color(0, 0, 0, 0);
+    } else if (b.id == B_MORE) {
+        bg = prs ? UI::Col(UI::kAccentPress) : (hov ? UI::Col(UI::kAccentHover) : UI::Col(UI::kAccent));
+    } else if (prs) {
+        bg = UI::Col(UI::kPressed);
+    } else if (hov) {
+        bg = UI::Col(UI::kHover);
+    } else if (b.active) {
+        bg = UI::Col(UI::kActive);
+    }
+
+    float rad = b.round ? r.Height / 2.0f : SF(8);
+    FillRR(g, r, rad, bg);
+
+    if (!b.primary && b.active && !hov && b.id != B_MORE) {
+        StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), rad,
+                 UI::Col(UI::kAccent, 90), 1.0f);
+    }
+
+    Color fg;
+    if (b.primary || b.id == B_MORE)
+        fg = Color(255, 255, 255, 255);
+    else if (!b.enabled)
+        fg = UI::Col(UI::kTextFaint);
+    else if (b.active)
+        fg = UI::Col(UI::kAccent);
+    else
+        fg = hov ? UI::Col(UI::kText) : UI::Col(UI::kTextBtn);
+
+    bool hasText = !b.text.empty();
+    bool hasIcon = b.icon != IC_NONE;
+    float pad = SF(11);
+    float iconSize = SF(16);
+
+    if (hasIcon && hasText) {
+        RectF ir(r.X + pad, r.Y + (r.Height - iconSize) / 2.0f, iconSize, iconSize);
+        DrawIcon(g, b.icon, ir, fg, SF(1.5f));
+        RectF tr(ir.X + iconSize + SF(7), r.Y, r.X + r.Width - pad - (ir.X + iconSize + SF(7)),
+                 r.Height);
+        Text(g, b.text, fBody_, tr, fg, 0);
+    } else if (hasIcon) {
+        float s = SF(20);
+        RectF ir(r.X + (r.Width - s) / 2.0f, r.Y + (r.Height - s) / 2.0f, s, s);
+        DrawIcon(g, b.icon, ir, fg, SF(1.6f));
+    } else if (hasText) {
+        Text(g, b.text, fBody_, RectF(r.X, r.Y, r.Width, r.Height), fg, 1, false);
+    }
+}
+
+void ViewerApp::PaintToolbar(Graphics& g) {
+    if (fullscreen_) return;
+
+    // ---- 底色：标题栏 + 底部工具条（纯白，参照 2345 看图王） ----
+    SolidBrush white(UI::Col(UI::kBar));
+    g.FillRectangle(&white, 0.0f, 0.0f, (REAL)W_, (REAL)rcToolbar_.bottom);
+    g.FillRectangle(&white, 0.0f, (REAL)rcBar_.top, (REAL)W_, (REAL)(H_ - rcBar_.top));
+
+    SolidBrush line(UI::Col(UI::kBorder));
+    g.FillRectangle(&line, 0.0f, (REAL)(rcToolbar_.bottom - 1), (REAL)W_, 1.0f);
+    g.FillRectangle(&line, 0.0f, (REAL)rcBar_.top, (REAL)W_, 1.0f);
+
+    // ---- 标题栏左侧：应用图标 + 文件名 + 尺寸/大小 - 全能看图王 - 页码 缩放 ----
+    float cy = (float)rcToolbar_.bottom / 2.0f;
+    float ix = SF(14);
+    float is = SF(17);
+    DrawIcon(g, IC_IMAGE, RectF(ix, cy - is / 2.0f, is, is), UI::Col(UI::kAccent), SF(1.5f));
+    float x = ix + is + SF(9);
+
+    // 右侧按钮最左边界
+    float rightLimit = (float)W_ - SF(8);
+    for (const auto& b : buttons_) {
+        if (b.rc.top == 0 && b.rc.bottom <= rcToolbar_.bottom && (float)b.rc.left < rightLimit)
+            rightLimit = (float)b.rc.left;
+    }
+    rightLimit -= SF(12);
+    if (cont_ && rcPdfPill_.right > rcPdfPill_.left)
+        rightLimit = std::min(rightLimit, (float)rcPdfPill_.left - SF(12));
+
+    std::wstring name = doc_.Valid() ? BaseNameOf(doc_.path) : L"全能看图王";
+    std::wstring meta;
+    if (doc_.Valid()) {
+        wchar_t mb[96];
+        swprintf(mb, 96, L" (%d×%d像素, ", doc_.w, doc_.h);
+        meta = mb + FormatSize(doc_.bytes) + L") - 全能看图王";
+    }
+    std::wstring tail;
+    if (doc_.Valid()) {
+        if (doc_.pageCount > 1) {
+            tail = L" - 第" + std::to_wstring(doc_.pageIndex + 1) + L"/" +
+                   std::to_wstring(doc_.pageCount) + L"页";
+        } else if (files_.size() > 1 && sel_ >= 0) {
+            tail = L" - 第" + std::to_wstring(sel_ + 1) + L"/" +
+                   std::to_wstring((int)files_.size()) + L"张";
+        }
+        wchar_t zb[24];
+        swprintf(zb, 24, L" %d%%", (int)(zoom_ * 100.0f + 0.5f));
+        tail += zb;
+    }
+
+    float h = (float)rcToolbar_.bottom;
+    SizeF ns = MeasureText(g, name, fBody_);
+    float nameW = ns.Width;
+    float metaW = MeasureText(g, meta, fSmall_).Width;
+    float tailW = MeasureText(g, tail, fSmall_).Width;
+    float avail = rightLimit - x;
+    if (nameW + metaW + tailW > avail) {
+        // 先压缩文件名，保留右侧关键信息
+        float keep = std::max(SF(80), avail - metaW - tailW);
+        nameW = std::min(nameW, keep);
+    }
+    if (nameW > 0) {
+        Text(g, name, fBody_, RectF(x, 0, nameW, h), UI::Col(UI::kText), 0);
+        x += nameW;
+    }
+    if (x < rightLimit) {
+        float mw = std::min(metaW, rightLimit - x);
+        Text(g, meta, fSmall_, RectF(x, 0, mw, h), UI::Col(UI::kTextDim), 0);
+        x += mw;
+    }
+    if (x < rightLimit && !tail.empty()) {
+        Text(g, tail, fSmall_, RectF(x, 0, rightLimit - x, h), UI::Col(UI::kTextDim), 0);
+    }
+
+    // ---- 底部左侧：素材说明（原来状态栏里的提示） ----
+    if (!doc_.note.empty()) {
+        float nx = SF(18);
+        float nw = (float)rcBar_.left - nx - SF(16);
+        if (nw > SF(60))
+            Text(g, doc_.note, fTiny_, RectF(nx, (float)rcBar_.top, nw, (float)(H_ - rcBar_.top)),
+                 UI::Col(UI::kTextDim), 0);
+    }
+
+    for (const auto& b : buttons_) PaintButton(g, b);
+
+    // ---- 多页 PDF：标题栏中间「− 1 / 17 +」（参考 PDF 阅读器的顶部控件）----
+    if (cont_ && rcPdfPill_.right > rcPdfPill_.left) {
+        RectF pill((REAL)rcPdfPill_.left, (REAL)rcPdfPill_.top,
+                   (REAL)(rcPdfPill_.right - rcPdfPill_.left),
+                   (REAL)(rcPdfPill_.bottom - rcPdfPill_.top));
+        FillRR(g, pill, pill.Height / 2.0f, UI::Col(UI::kThumbBg));
+        StrokeRR(g, RectF(pill.X + 0.5f, pill.Y + 0.5f, pill.Width - 1.0f, pill.Height - 1.0f),
+                 pill.Height / 2.0f, UI::Col(UI::kBorder), 1.0f);
+        auto zone = [&](const RECT& rr) {
+            RectF z((REAL)rr.left, (REAL)rr.top, (REAL)(rr.right - rr.left),
+                    (REAL)(rr.bottom - rr.top));
+            FillRR(g, z, z.Height / 2.0f, UI::Col(UI::kHover));
+        };
+        if (hoverPdf_ == 1) zone(rcPdfMinus_);
+        if (hoverPdf_ == 2) zone(rcPdfPlus_);
+
+        float is = SF(13);
+        DrawIcon(g, IC_MINUS,
+                 RectF((REAL)rcPdfMinus_.left + ((REAL)(rcPdfMinus_.right - rcPdfMinus_.left) - is) / 2.0f,
+                       pill.Y + (pill.Height - is) / 2.0f, is, is),
+                 UI::Col(hoverPdf_ == 1 ? UI::kText : UI::kTextBtn), SF(1.6f));
+        DrawIcon(g, IC_PLUS,
+                 RectF((REAL)rcPdfPlus_.left + ((REAL)(rcPdfPlus_.right - rcPdfPlus_.left) - is) / 2.0f,
+                       pill.Y + (pill.Height - is) / 2.0f, is, is),
+                 UI::Col(hoverPdf_ == 2 ? UI::kText : UI::kTextBtn), SF(1.6f));
+
+        std::wstring pg = std::to_wstring(doc_.pageIndex + 1) + L" / " + std::to_wstring(doc_.pageCount);
+        Text(g, pg, fSmall_,
+             RectF((REAL)rcPdfMinus_.right, pill.Y, (REAL)(rcPdfPlus_.left - rcPdfMinus_.right),
+                   pill.Height),
+             UI::Col(UI::kText), 1, false);
+    }
+}
+
+void ViewerApp::PaintSidebar(Graphics& g) {
+    if (!sidebar_ || fullscreen_ || rcSide_.right <= 0) return;
+
+    SolidBrush panel(UI::Col(UI::kPanel));
+    g.FillRectangle(&panel, (REAL)rcSide_.left, (REAL)rcSide_.top, (REAL)(rcSide_.right - rcSide_.left),
+                    (REAL)(rcSide_.bottom - rcSide_.top));
+
+    SolidBrush line(UI::Col(UI::kBorder));
+    g.FillRectangle(&line, (REAL)(rcSide_.right - 1), (REAL)rcSide_.top, 1.0f,
+                    (REAL)(rcSide_.bottom - rcSide_.top));
+
+    // ---- 头部 ----
+    int headH = SideHeadH();
+    const bool pages = PagesMode();
+    const bool marks = MarksTab();
+    const int count = ListCount();
+    std::wstring title;
+    if (!pages && files_.size() > 1) {
+        title = folder_.empty() ? L"未打开文件夹" : BaseNameOf(folder_);
+    } else if (!files_.empty()) {
+        int i = (sel_ >= 0 && sel_ < (int)files_.size()) ? sel_ : 0;
+        title = files_[i].name;
+    } else {
+        title = L"未打开文件";
+    }
+    float titleW = (float)(rcSide_.right - rcSide_.left) - SF(16) - SF(44);
+    RectF titleR((REAL)rcSide_.left + SF(16), (REAL)rcSide_.top + SF(10), titleW, SF(22));
+    Text(g, title, fBold_, titleR, UI::Col(UI::kText), 0, true);
+
+    std::wstring sub;
+    if (marks) {
+        sub = L"共 " + std::to_wstring(count) + L" 条书签";
+    } else if (pages) {
+        sub = L"共 " + std::to_wstring(count) + L" 页";
+    } else if (files_.size() > 1) {
+        sub = L"共 " + std::to_wstring(count) + L" 张图片";
+    } else if (!files_.empty()) {
+        sub = FormatSize(files_[0].size);
+    }
+    RectF subR((REAL)rcSide_.left + SF(16), (REAL)rcSide_.top + SF(30),
+               (REAL)(rcSide_.right - rcSide_.left) - SF(32), SF(18));
+    Text(g, sub, fSmall_, subR, UI::Col(UI::kTextDim), 0);
+
+    // 关闭按钮
+    if (rcSideClose_.right > rcSideClose_.left) {
+        RectF cb((REAL)rcSideClose_.left, (REAL)rcSideClose_.top,
+                 (REAL)(rcSideClose_.right - rcSideClose_.left),
+                 (REAL)(rcSideClose_.bottom - rcSideClose_.top));
+        bool hov = (sideHover_ == 1);
+        if (hov) FillRR(g, cb, SF(6), UI::Col(UI::kHover));
+        Pen pen(UI::Col(hov ? UI::kText : UI::kTextDim), SF(1.5f));
+        float m = SF(7);
+        g.DrawLine(&pen, cb.X + m, cb.Y + m, cb.X + cb.Width - m, cb.Y + cb.Height - m);
+        g.DrawLine(&pen, cb.X + cb.Width - m, cb.Y + m, cb.X + m, cb.Y + cb.Height - m);
+    }
+
+    // 页面 / 书签 页签
+    if (!bookmarks_.empty() && rcSideTabA_.right > rcSideTabA_.left) {
+        auto tab = [&](const RECT& r, const wchar_t* label, int tabId, int hoverId) {
+            RectF tr((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
+            bool on = (sideTab_ == tabId);
+            bool hov = (sideHover_ == hoverId);
+            FillRR(g, tr, SF(6), UI::Col(on ? UI::kActive : (hov ? UI::kHover : UI::kThumbBg)));
+            if (on) StrokeRR(g, RectF(tr.X + 0.5f, tr.Y + 0.5f, tr.Width - 1, tr.Height - 1), SF(6),
+                             UI::Col(UI::kAccent, 150), SF(1.0f));
+            Text(g, label, on ? fBold_ : fSmall_, tr,
+                 UI::Col(on ? UI::kAccentHover : UI::kTextDim), 1, false);
+        };
+        tab(rcSideTabA_, L"页面", 0, 2);
+        tab(rcSideTabB_, L"书签", 1, 3);
+    }
+
+    // 排序按钮（只有文件列表才有）
+    if (rcSortBtn_.right > rcSortBtn_.left) {
+        RectF sb((REAL)rcSortBtn_.left, (REAL)rcSortBtn_.top, (REAL)(rcSortBtn_.right - rcSortBtn_.left),
+                 (REAL)(rcSortBtn_.bottom - rcSortBtn_.top));
+        bool hov = hoverSort_;
+        FillRR(g, sb, SF(6), UI::Col(hov ? UI::kHover : UI::kThumbBg));
+        DrawIcon(g, IC_SORT, RectF(sb.X + SF(7), sb.Y + SF(4), SF(12), SF(12)),
+                 UI::Col(hov ? UI::kText : UI::kTextDim), SF(1.3f));
+        RectF tr(sb.X + SF(23), sb.Y, sb.Width - SF(26), sb.Height);
+        const wchar_t* modeName = sortMode_ == 1 ? L"大小" : (sortMode_ == 2 ? L"时间" : L"名称");
+        Text(g, modeName, fSmall_, tr, UI::Col(hov ? UI::kText : UI::kTextDim), 0);
+    }
+
+    // ---- 列表 ----
+    int listTop = rcSide_.top + headH;
+    int listH = rcSide_.bottom - listTop;
+    if (listH <= 0) return;
+
+    GraphicsState st = g.Save();
+    g.SetClip(RectF((REAL)rcSide_.left, (REAL)listTop, (REAL)(rcSide_.right - rcSide_.left),
+                    (REAL)listH));
+
+    int rh = RowH();
+    int first = scroll_ / rh;
+    int visible = listH / rh + 2;
+    int last = std::min(count, first + visible);
+
+    for (int i = first; i < last; ++i) {
+        int top = listTop + i * rh - scroll_;
+        bool selected = marks ? (i < (int)bookmarks_.size() && bookmarks_[i].page == doc_.pageIndex)
+                              : (pages ? (i == doc_.pageIndex) : (i == sel_));
+        bool hovered = (i == hoverRow_) && !selected;
+
+        // ---- 书签：缩进文字行 ----
+        if (marks) {
+            RectF row((REAL)rcSide_.left + SF(8), (REAL)top + SF(2),
+                      (REAL)(rcSide_.right - rcSide_.left) - SF(18), (REAL)rh - SF(4));
+            if (selected) FillRR(g, row, SF(7), UI::Col(UI::kSelected));
+            else if (hovered) FillRR(g, row, SF(7), UI::Col(UI::kRowHover));
+            if (selected)
+                FillRR(g, RectF(row.X + SF(1), row.Y + SF(8), SF(3), row.Height - SF(16)), SF(1.5f),
+                       UI::Col(UI::kAccent));
+
+            float ind = SF(12) + bookmarks_[i].level * SF(14);
+            float lim = row.Width * 0.55f;
+            if (ind > lim) ind = lim;
+            Text(g, bookmarks_[i].title, selected ? fBold_ : fBody_,
+                 RectF(row.X + ind, row.Y, row.Width - ind - SF(10), row.Height),
+                 selected ? UI::Col(UI::kAccentHover) : UI::Col(UI::kTextBtn), 0);
+            continue;
+        }
+
+        // ---- 页码卡片：大缩略图 + 下方页码 ----
+        if (pages) {
+            if (!cfg_.pageCards) {
+                // 紧凑列表：小缩略图 + 第 n 页
+                RectF row((REAL)rcSide_.left + SF(8), (REAL)top + SF(2),
+                          (REAL)(rcSide_.right - rcSide_.left) - SF(18), (REAL)rh - SF(4));
+                if (selected) FillRR(g, row, SF(7), UI::Col(UI::kSelected));
+                else if (hovered) FillRR(g, row, SF(7), UI::Col(UI::kRowHover));
+                if (selected)
+                    FillRR(g, RectF(row.X + SF(1), row.Y + SF(8), SF(3), row.Height - SF(16)),
+                           SF(1.5f), UI::Col(UI::kAccent));
+
+                float bs = row.Height - SF(10);
+                RectF box(row.X + SF(8), row.Y + SF(5), bs, bs);
+                FillRR(g, box, SF(4), UI::Col(UI::kThumbBg));
+                ThumbInfo* t = GetPageThumb(i);
+                if (t && t->bmp) {
+                    float scale = std::min(box.Width / (float)t->w, box.Height / (float)t->h);
+                    float dw = t->w * scale, dh = t->h * scale;
+                    GraphicsState st2 = g.Save();
+                    GraphicsPath* clip = MakeRR(box, SF(4));
+                    g.SetClip(clip, CombineModeIntersect);
+                    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+                    g.DrawImage(t->bmp,
+                                RectF(box.X + (box.Width - dw) / 2.0f,
+                                      box.Y + (box.Height - dh) / 2.0f, dw, dh));
+                    g.Restore(st2);
+                    delete clip;
+                } else {
+                    RequestPageThumb(i);
+                }
+                wchar_t num[32];
+                swprintf(num, 32, L"第 %d 页", i + 1);
+                Text(g, num, selected ? fBold_ : fBody_,
+                     RectF(box.X + box.Width + SF(10), row.Y, row.Width - bs - SF(24),
+                           row.Height),
+                     selected ? UI::Col(UI::kAccentHover) : UI::Col(UI::kTextBtn), 0);
+                continue;
+            }
+            float cw2 = (float)(rcSide_.right - rcSide_.left) - SF(24);
+            RectF card((REAL)rcSide_.left + SF(12), (REAL)top + SF(5), cw2, (REAL)rh - SF(10));
+            if (selected) FillRR(g, card, SF(10), UI::Col(UI::kSelected));
+            else if (hovered) FillRR(g, card, SF(10), UI::Col(UI::kRowHover));
+            if (selected)
+                StrokeRR(g,
+                         RectF(card.X + 0.5f, card.Y + 0.5f, card.Width - 1.0f, card.Height - 1.0f),
+                         SF(10), UI::Col(UI::kAccent, 170), SF(1.3f));
+
+            float labelH = SF(24);
+            RectF box(card.X + SF(9), card.Y + SF(8), card.Width - SF(18),
+                      card.Height - SF(8) - labelH - SF(6));
+            FillRR(g, box, SF(6), UI::Col(UI::kThumbBg));
+
+            ThumbInfo* t = GetPageThumb(i);
+            if (t && t->bmp) {
+                float pad = SF(3);
+                float bw = box.Width - pad * 2.0f, bh = box.Height - pad * 2.0f;
+                float scale = std::min(bw / (float)t->w, bh / (float)t->h);
+                float dw = t->w * scale, dh = t->h * scale;
+                GraphicsState st2 = g.Save();
+                GraphicsPath* clip = MakeRR(box, SF(6));
+                g.SetClip(clip, CombineModeIntersect);
+                g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+                g.DrawImage(t->bmp,
+                            RectF(box.X + (box.Width - dw) / 2.0f, box.Y + (box.Height - dh) / 2.0f,
+                                  dw, dh));
+                g.Restore(st2);
+                delete clip;
+            } else {
+                RequestPageThumb(i);
+                float is = SF(22);
+                DrawIcon(g, IC_IMAGE,
+                         RectF(box.X + (box.Width - is) / 2.0f, box.Y + (box.Height - is) / 2.0f, is, is),
+                         UI::Col(UI::kTextFaint), SF(1.6f));
+            }
+
+            wchar_t num[16];
+            swprintf(num, 16, L"%d", i + 1);
+            RectF lab(card.X, card.Y + card.Height - labelH - SF(1), card.Width, labelH);
+            Text(g, num, selected ? fBold_ : fSmall_, lab,
+                 selected ? UI::Col(UI::kText) : UI::Col(UI::kTextDim), 1, false);
+            continue;
+        }
+
+        RectF row((REAL)rcSide_.left + SF(8), (REAL)top + SF(2),
+                  (REAL)(rcSide_.right - rcSide_.left) - SF(18), (REAL)rh - SF(4));
+
+        if (selected) FillRR(g, row, SF(9), UI::Col(UI::kSelected));
+        else if (hovered) FillRR(g, row, SF(9), UI::Col(UI::kRowHover));
+
+        if (selected) {
+            FillRR(g, RectF(row.X + SF(1), row.Y + SF(11), SF(3), row.Height - SF(22)), SF(1.5f),
+                   UI::Col(UI::kAccent));
+        }
+
+        // 缩略图
+        float ts = SF(38);
+        RectF thumb(row.X + SF(11), row.Y + (row.Height - ts) / 2.0f, ts, ts);
+        FillRR(g, thumb, SF(7), UI::Col(UI::kThumbBg));
+
+        ThumbInfo* t = GetThumb(i);
+        if (t && t->bmp) {
+            GraphicsState st2 = g.Save();
+            GraphicsPath* clip = MakeRR(thumb, SF(7));
+            g.SetClip(clip, CombineModeIntersect);
+            float scale = std::min(ts / (float)t->w, ts / (float)t->h);
+            float dw = t->w * scale, dh = t->h * scale;
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            g.DrawImage(t->bmp, RectF(thumb.X + (ts - dw) / 2.0f, thumb.Y + (ts - dh) / 2.0f, dw, dh));
+            g.Restore(st2);
+            delete clip;
+            // 缩略图格式角标
+            if (cfg_.badge) {
+                size_t d2 = files_[i].name.find_last_of(L'.');
+                if (d2 != std::wstring::npos) {
+                    std::wstring ext = files_[i].name.substr(d2 + 1);
+                    for (auto& c : ext) c = (wchar_t)towupper(c);
+                    if (ext.size() > 4) ext = ext.substr(0, 4);
+                    float bw2 = SF(24), bh2 = SF(13);
+                    RectF bad(thumb.X + thumb.Width - bw2 - SF(1), thumb.Y + thumb.Height - bh2 - SF(1),
+                              bw2, bh2);
+                    FillRR(g, bad, SF(3), Color(210, 10, 12, 16));
+                    Text(g, ext, fTiny_, bad, Color(235, 236, 242, 248), 1, false);
+                }
+            }
+        } else {
+            RequestThumb(i);
+            float is = SF(18);
+            DrawIcon(g, IC_IMAGE,
+                     RectF(thumb.X + (ts - is) / 2.0f, thumb.Y + (ts - is) / 2.0f, is, is),
+                     UI::Col(UI::kTextFaint), SF(1.4f));
+        }
+
+        // 文本
+        float tx = thumb.X + ts + SF(11);
+        float tw = row.X + row.Width - tx - SF(10);
+        Color nameCol = selected ? UI::Col(UI::kText) : UI::Col(RGB(210, 216, 226));
+        if (!selected && !hovered) nameCol = UI::Col(UI::kTextBtn);
+        Text(g, files_[i].name, fBody_, RectF(tx, row.Y + SF(9), tw, SF(19)), nameCol, 0);
+
+        std::wstring meta = FormatSize(files_[i].size);
+        Text(g, meta, fSmall_, RectF(tx, row.Y + SF(29), tw, SF(17)), UI::Col(UI::kTextFaint), 0);
+    }
+
+    g.Restore(st);
+
+    // ---- 滚动条 ----
+    int total = count * rh;
+    if (total > listH) {
+        float trackH = (float)listH - SF(8);
+        float thumbH = trackH * (float)listH / (float)total;
+        if (thumbH < SF(28)) thumbH = SF(28);
+        int maxScroll = total - listH;
+        float pos = maxScroll > 0 ? (float)scroll_ / (float)maxScroll : 0.0f;
+        float y = (float)listTop + SF(4) + pos * (trackH - thumbH);
+        FillRR(g,
+               RectF((REAL)(rcSide_.right - S(8)), y, SF(3), thumbH), SF(1.5f),
+               UI::Col(UI::kTextFaint, 150));
+    }
+
+    // 让主线程分帧解码可见缩略图
+    if ((!pendingThumbs_.empty() || !pendingPages_.empty()) && !thumbPosted_) {
+        thumbPosted_ = true;
+        PostMessageW(hwnd_, WM_APP_THUMB, 0, 0);
+    }
+}
+
+void ViewerApp::PaintEmptyState(Graphics& g) {
+    float cw = (float)(rcCanvas_.right - rcCanvas_.left);
+    float ch = (float)(rcCanvas_.bottom - rcCanvas_.top);
+    float boxW = SF(470), boxH = SF(312);
+    if (boxW > cw - SF(40)) boxW = cw - SF(40);
+    RectF box((float)rcCanvas_.left + (cw - boxW) / 2.0f, (float)rcCanvas_.top + (ch - boxH) / 2.0f,
+              boxW, boxH);
+
+    FillRR(g, box, SF(18), UI::Col(UI::kPanel));
+
+    // 虚线边框
+    {
+        GraphicsPath* p = MakeRR(box, SF(18));
+        Pen pen(UI::Col(UI::kBorder), SF(1.4f));
+        pen.SetDashStyle(DashStyleDash);
+        pen.SetDashPattern(std::vector<REAL>{4.0f, 4.0f}.data(), 2);
+        g.DrawPath(&pen, p);
+        delete p;
+    }
+
+    float iconS = SF(56);
+    DrawIcon(g, IC_IMAGE, RectF(box.X + (boxW - iconS) / 2.0f, box.Y + SF(52), iconS, iconS),
+             UI::Col(UI::kTextFaint, 220), SF(2.4f));
+
+    std::wstring line1 = errMsg_.empty() ? L"把图片拖到这里" : errMsg_;
+    Text(g, line1, fTitle_, RectF(box.X, box.Y + SF(120), boxW, SF(26)), UI::Col(UI::kText), 1);
+
+    std::wstring line2 = folder_.empty() ? L"按 Ctrl+O 打开、拖进来，或双击这里打开图片"
+                                         : L"也可以点击左侧列表切换图片";
+    Text(g, line2, fBody_, RectF(box.X, box.Y + SF(152), boxW, SF(22)), UI::Col(UI::kTextDim), 1);
+
+    // 支持的全部格式：四行排开
+    static const wchar_t* kFmtLines[] = {
+        L"JPG · JPEG · PNG · BMP · GIF · WebP · TIFF · TIF · ICO · CUR",
+        L"HEIC · HEIF · AVIF · JXR · QOI · DDS · EXR · PSD · PSB",
+        L"PDF · AI · EPS · PS · SVG · CDR · DXF · EMF · WMF",
+        L"RAW：CR2 · CR3 · NEF · ARW · DNG · RAF · ORF · RW2"};
+    for (int i = 0; i < 4; ++i) {
+        Text(g, kFmtLines[i], fSmall_, RectF(box.X + SF(20), box.Y + SF(188) + i * SF(20),
+                                            boxW - SF(40), SF(18)),
+             UI::Col(UI::kTextFaint), 1);
+    }
+}
+
+// 多页 PDF：整本竖排，按滚动位置只画可见页
+void ViewerApp::ContPaint(Graphics& g) {
+    if (!doc_.Valid() || doc_.pageCount <= 0) return;
+    int targetW = (int)ContPageW();
+    if (contRenderW_ != 0 && std::abs(contRenderW_ - targetW) > targetW / 12) ContClear();
+
+    float pw = ContPageW();
+    float ph = ContPageH();
+    float cx = (float)rcCanvas_.left + ((float)(rcCanvas_.right - rcCanvas_.left) - pw) / 2.0f +
+               contPanX_;
+
+    GraphicsState st = g.Save();
+    {
+        GraphicsPath clip;
+        clip.AddRectangle(RectF((REAL)rcCanvas_.left, (REAL)rcCanvas_.top,
+                                (REAL)(rcCanvas_.right - rcCanvas_.left),
+                                (REAL)(rcCanvas_.bottom - rcCanvas_.top)));
+        g.SetClip(&clip);
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+
+        for (int i = 0; i < doc_.pageCount; ++i) {
+            float y = (float)rcCanvas_.top + ContPageY(i);
+            if (y > (float)rcCanvas_.bottom) break;
+            if (y + ph < (float)rcCanvas_.top) continue;
+            RectF r(cx, y, pw, ph);
+
+            SolidBrush shadow(Color(26, 0, 0, 0));
+            g.FillRectangle(&shadow, RectF(r.X + SF(2), r.Y + SF(3), r.Width, r.Height));
+            SolidBrush paper(Color(255, 255, 255, 255));
+            g.FillRectangle(&paper, r);
+
+            auto it = contPages_.find(i);
+            if (it != contPages_.end() && it->second->bmp) {
+                g.DrawImage(it->second->bmp, r, 0.0f, 0.0f, (REAL)it->second->bmp->GetWidth(),
+                            (REAL)it->second->bmp->GetHeight(), UnitPixel);
+            } else {
+                ContRequest(i);
+                wchar_t buf[64];
+                swprintf(buf, 64, L"正在渲染第 %d / %d 页…", i + 1, doc_.pageCount);
+                Text(g, buf, fSmall_, RectF(r.X, r.Y + ph / 2.0f - SF(10), r.Width, SF(20)),
+                     UI::Col(UI::kTextDim), 1, false);
+            }
+
+            Pen edge(Color(24, 0, 0, 0), 1.0f);
+            g.DrawRectangle(&edge, r);
+
+            wchar_t tag[16];
+            swprintf(tag, 16, L"%d", i + 1);
+            Text(g, tag, fTiny_, RectF(r.X + SF(7), r.Y + SF(5), SF(46), SF(16)),
+                 UI::Col(UI::kTextDim), 0, false);
+        }
+    }
+    g.Restore(st);
+
+    // 右侧细滚动条：整本位置一览
+    float view = (float)(rcCanvas_.bottom - rcCanvas_.top);
+    float total = ContContentH();
+    if (total > view + 1.0f) {
+        float trackX = (float)rcCanvas_.right - SF(9);
+        float trackY = (float)rcCanvas_.top + SF(4);
+        float trackH = view - SF(8);
+        float thumbH = std::max(SF(30), trackH * view / total);
+        if (thumbH > trackH) thumbH = trackH;
+        float thumbY = trackY + (trackH - thumbH) * (contScroll_ / (total - view));
+        FillRR(g, RectF(trackX, trackY, SF(4), trackH), SF(2), Color(20, 0, 0, 0));
+        FillRR(g, RectF(trackX, thumbY, SF(4), thumbH), SF(2), Color(105, 108, 112, 118));
+    }
+}
+
+void ViewerApp::PaintCanvas(Graphics& g) {
+    // 全屏时按设置取底色：透明=显示桌面壁纸；不透明=纯黑
+    Color canvasCol = UI::Col(UI::kCanvas);
+    if (fullscreen_) {
+        if (slideOn_) {
+            canvasCol = (cfg_.slideBg == 1) ? Color(255, 40, 43, 48)
+                                            : (cfg_.slideBg == 2 ? Color(255, 246, 246, 248) : Color(255, 0, 0, 0));
+        } else {
+            canvasCol = (cfg_.fsBg == 1) ? Color(255, 0, 0, 0) : Color(255, 18, 20, 24);
+        }
+    }
+    SolidBrush bg(canvasCol);
+    g.FillRectangle(&bg, (REAL)rcCanvas_.left, (REAL)rcCanvas_.top,
+                    (REAL)(rcCanvas_.right - rcCanvas_.left),
+                    (REAL)(rcCanvas_.bottom - rcCanvas_.top));
+    if (fullscreen_ && !slideOn_ && cfg_.fsBg == 0) {
+        Gdiplus::Bitmap* wp = Wallpaper();
+        if (wp) {
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            g.DrawImage(wp, RectF((REAL)rcCanvas_.left, (REAL)rcCanvas_.top,
+                                  (REAL)(rcCanvas_.right - rcCanvas_.left),
+                                  (REAL)(rcCanvas_.bottom - rcCanvas_.top)));
+        }
+    }
+
+    if (!doc_.Valid()) {
+        PaintEmptyState(g);
+        return;
+    }
+
+    if (cont_) {  // 多页 PDF：整本竖排连续阅读
+        ContPaint(g);
+        return;
+    }
+
+    RectF r = ImageRect();
+
+    GraphicsState st = g.Save();
+    {
+        GraphicsPath clip;
+        clip.AddRectangle(RectF((REAL)rcCanvas_.left, (REAL)rcCanvas_.top,
+                                (REAL)(rcCanvas_.right - rcCanvas_.left),
+                                (REAL)(rcCanvas_.bottom - rcCanvas_.top)));
+        g.SetClip(&clip);
+
+        // 白底只给真正不透明的图（扫描稿、照片）；带 alpha 的 PNG 铺棋盘格，
+        // 透明区域如实透出，不再被白底“洗”掉。
+        if (doc_.hasAlpha) {
+            FillChecker(g, r, SF(10));
+        } else {
+            SolidBrush whiteBg(Color(255, 255, 255, 255));
+            g.FillRectangle(&whiteBg, r);
+        }
+
+        g.TranslateTransform(r.X + r.Width / 2.0f, r.Y + r.Height / 2.0f);
+        if (doc_.rotation) g.RotateTransform((REAL)doc_.rotation);
+
+        float dw = (float)doc_.w * zoom_;
+        float dh = (float)doc_.h * zoom_;
+        g.SetInterpolationMode((!cfg_.zoomHq || zoom_ > 2.0f) ? InterpolationModeNearestNeighbor
+                                                              : InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        g.DrawImage(doc_.bmp, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f, (REAL)doc_.w,
+                    (REAL)doc_.h, UnitPixel);
+    }
+    g.Restore(st);
+
+    // 画布边框一两像素的描边，让图片与背景分界更清楚
+    Pen edge(Color(26, 0, 0, 0), 1.0f);
+    g.DrawRectangle(&edge, r.X, r.Y, r.Width, r.Height);
+
+    // 幻灯片淡入淡出：上一张压在当前张上逐渐消失
+    if (slidePrev_ && slideFade_ < 100) {
+        BYTE a = (BYTE)(255 * (100 - slideFade_) / 100);
+        Gdiplus::ImageAttributes ia;
+        Gdiplus::ColorMatrix cm = {};
+        cm.m[0][0] = 1; cm.m[1][1] = 1; cm.m[2][2] = 1; cm.m[3][3] = 1;
+        cm.m[3][0] = 0; cm.m[3][1] = 0; cm.m[3][2] = 0;
+        float al = a / 255.0f;
+        cm.m[3][3] = al;
+        ia.SetColorMatrix(&cm);
+        GraphicsState st2 = g.Save();
+        GraphicsPath clip;
+        clip.AddRectangle(RectF((REAL)rcCanvas_.left, (REAL)rcCanvas_.top,
+                                (REAL)(rcCanvas_.right - rcCanvas_.left),
+                                (REAL)(rcCanvas_.bottom - rcCanvas_.top)));
+        g.SetClip(&clip);
+        g.DrawImage(slidePrev_, RectF(r.X, r.Y, r.Width, r.Height), 0.0f, 0.0f,
+                    (REAL)slidePrev_->GetWidth(), (REAL)slidePrev_->GetHeight(), UnitPixel, &ia);
+        g.Restore(st2);
+    }
+
+    // ---- 左右悬浮翻页箭头（参照 2345 看图王：半透明白圆 + 灰色箭头） ----
+    if (!cropOn_ && (files_.size() > 1 || PagesMode())) {
+        auto arrow = [&](const RECT& rr, bool left, bool hov) {
+            RectF a((REAL)rr.left, (REAL)rr.top, (REAL)(rr.right - rr.left),
+                    (REAL)(rr.bottom - rr.top));
+            float rad = a.Height / 2.0f;
+            FillRR(g, RectF(a.X + SF(0.5f), a.Y + SF(2.0f), a.Width, a.Height), rad,
+                   Color(16, 0, 0, 0));
+            FillRR(g, a, rad, Color(hov ? 240 : 210, 255, 255, 255));
+            StrokeRR(g, RectF(a.X + 0.5f, a.Y + 0.5f, a.Width - 1.0f, a.Height - 1.0f), rad,
+                     Color(hov ? 190 : 105, 150, 155, 162), 1.0f);
+            float s = a.Width * 0.32f;
+            DrawIcon(g, left ? IC_CHEV_LEFT : IC_CHEV_RIGHT,
+                     RectF(a.X + (a.Width - s) / 2.0f, a.Y + (a.Height - s) / 2.0f, s, s),
+                     hov ? UI::Col(UI::kAccent) : Color(255, 122, 126, 134), SF(2.0f));
+        };
+        // 窗口模式与全屏一致：平时隐藏，鼠标靠到画面左侧/右侧或压在箭头上才浮出
+        bool showL = fsNearL_ || hover_ == B_PREV;
+        bool showR = fsNearR_ || hover_ == B_NEXT;
+        if (showL) arrow(rcArrowL_, true, hover_ == B_PREV);
+        if (showR) arrow(rcArrowR_, false, hover_ == B_NEXT);
+    }
+}
+
+Gdiplus::Bitmap* ViewerApp::Wallpaper() {
+    wchar_t path[MAX_PATH]{};
+    if (!SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, path, 0)) return nullptr;
+    if (!path[0]) return nullptr;
+    if (wallpaper_ && wallpaperPath_ == path) return wallpaper_;
+    delete wallpaper_;
+    wallpaper_ = nullptr;
+    wallpaperPath_ = path;
+    Gdiplus::Bitmap* b = Gdiplus::Bitmap::FromFile(path);
+    if (b && b->GetLastStatus() == Gdiplus::Ok) {
+        wallpaper_ = b;
+    } else {
+        delete b;
+    }
+    return wallpaper_;
+}
+
+void ViewerApp::PaintStatus(Graphics& g) {
+    // 状态栏信息已并入标题栏（文件名 / 尺寸 / 大小 / 页码 / 缩放），这里不再单独绘制
+    (void)g;
+}
+
+void ViewerApp::PaintFrame(Graphics& g, int w, int h) {
+    SolidBrush bg(UI::Col(UI::kBg));
+    g.FillRectangle(&bg, 0.0f, 0.0f, (REAL)w, (REAL)h);
+    PaintCanvas(g);
+    PaintCropOverlay(g);
+    PaintInfoPanel(g);
+    PaintSidebar(g);
+    PaintToolbar(g);
+    PaintStatus(g);
+    PaintFsBar(g);
+    PaintSettings(g);
+    PaintUpdateCard(g);
+    PaintPrintPreview(g);
+}
+
+void ViewerApp::PaintFsBar(Graphics& g) {
+    if (!fullscreen_ || !fsShow_ || fsButtons_.empty()) return;
+
+    RectF bar((REAL)rcFsBar_.left, (REAL)rcFsBar_.top, (REAL)(rcFsBar_.right - rcFsBar_.left),
+              (REAL)(rcFsBar_.bottom - rcFsBar_.top));
+
+    // 投影
+    for (int i = 4; i >= 1; --i)
+        FillRR(g, RectF(bar.X - i * 2.0f, bar.Y - i * 2.0f + SF(4), bar.Width + i * 4.0f,
+                        bar.Height + i * 4.0f),
+               SF(14), Color((BYTE)(10 + i * 5), 0, 0, 0));
+
+    FillRR(g, bar, SF(14), Color(238, 20, 22, 28));
+    StrokeRR(g, RectF(bar.X + 0.5f, bar.Y + 0.5f, bar.Width - 1.0f, bar.Height - 1.0f), SF(14),
+             Color(52, 255, 255, 255), 1.0f);
+
+    for (const auto& b : fsButtons_) {
+        RectF r((REAL)b.rc.left, (REAL)b.rc.top, (REAL)(b.rc.right - b.rc.left),
+                (REAL)(b.rc.bottom - b.rc.top));
+        if (b.id == B_NONE) {
+            // 分隔线
+            SolidBrush ln(Color(38, 255, 255, 255));
+            g.FillRectangle(&ln, r.X + r.Width / 2.0f - 0.5f, r.Y + SF(4), 1.0f, r.Height - SF(8));
+            continue;
+        }
+        bool hov = (b.id == hover_) && b.enabled;
+        if (hov) FillRR(g, r, SF(20), Color(38, 255, 255, 255));
+
+        Color fg = !b.enabled ? Color(90, 255, 255, 255)
+                              : (hov ? Color(255, 255, 255, 255) : Color(206, 255, 255, 255));
+        if (b.active && !hov) fg = UI::Col(UI::kAccent);
+
+        if (!b.text.empty()) {
+            Text(g, b.text, fSmall_, r, fg, 1, false);
+        } else {
+            float s = SF(19);
+            RectF ir(r.X + (r.Width - s) / 2.0f, r.Y + (r.Height - s) / 2.0f, s, s);
+            DrawIcon(g, b.icon, ir, fg, SF(1.5f));
+        }
+    }
+}
+
+void ViewerApp::PaintCropOverlay(Graphics& g) {
+    if (!cropOn_ || !doc_.Valid()) return;
+    RECT c = rcCanvas_;
+    {
+        GraphicsPath clip;
+        clip.AddRectangle(RectF((REAL)c.left, (REAL)c.top, (REAL)(c.right - c.left),
+                                (REAL)(c.bottom - c.top)));
+        GraphicsState st = g.Save();
+        g.SetClip(&clip);
+        g.Restore(st);
+    }
+
+    if (!cropHasSel_) {
+        // 顶部提示条
+        std::wstring hint = L"拖动鼠标框选裁剪区域 · Enter 保存 · Esc 取消";
+        RectF box((REAL)c.left + SF(16), (REAL)c.top + SF(14), SF(400), SF(34));
+        FillRR(g, box, SF(8), Color(190, 20, 23, 30));
+        Text(g, hint, fSmall_, RectF(box.X + SF(12), box.Y, box.Width - SF(24), box.Height),
+             UI::Col(UI::kTextDim), 0);
+        return;
+    }
+
+    RECT s = CropSelClient();
+    RectF r((REAL)s.left, (REAL)s.top, (REAL)(s.right - s.left), (REAL)(s.bottom - s.top));
+
+    // 选区外压暗
+    SolidBrush dim(Color(150, 0, 0, 0));
+    g.FillRectangle(&dim, (REAL)c.left, (REAL)c.top, (REAL)(c.right - c.left), (REAL)(s.top - c.top));
+    g.FillRectangle(&dim, (REAL)c.left, (REAL)s.bottom, (REAL)(c.right - c.left),
+                    (REAL)(c.bottom - s.bottom));
+    g.FillRectangle(&dim, (REAL)c.left, (REAL)s.top, (REAL)(s.left - c.left), (REAL)(s.bottom - s.top));
+    g.FillRectangle(&dim, (REAL)s.right, (REAL)s.top, (REAL)(c.right - s.right),
+                    (REAL)(s.bottom - s.top));
+
+    Pen border(UI::Col(UI::kAccent), SF(1.6f));
+    g.DrawRectangle(&border, r.X, r.Y, r.Width, r.Height);
+
+    // 三分构图线
+    Pen thin(Color(90, 255, 255, 255), 1.0f);
+    for (int i = 1; i <= 2; ++i) {
+        float x = r.X + r.Width * i / 3.0f;
+        float y = r.Y + r.Height * i / 3.0f;
+        g.DrawLine(&thin, x, r.Y, x, r.Y + r.Height);
+        g.DrawLine(&thin, r.X, y, r.X + r.Width, y);
+    }
+
+    // 四角手柄
+    float hs = SF(8), seg = SF(16);
+    Pen hp(UI::Col(UI::kAccent), SF(2.4f));
+    auto corner = [&](float x, float y, float dx, float dy) {
+        g.DrawLine(&hp, x, y, x + dx, y);
+        g.DrawLine(&hp, x, y, x, y + dy);
+    };
+    corner(r.X, r.Y, seg, seg);
+    corner(r.X + r.Width, r.Y, -seg, seg);
+    corner(r.X, r.Y + r.Height, seg, -seg);
+    corner(r.X + r.Width, r.Y + r.Height, -seg, -seg);
+    (void)hs;
+
+    // 尺寸标签（按与图片实际相交的区域换算）
+    Gdiplus::RectF ir = ImageRect();
+    float il = std::max(r.X, ir.X);
+    float it = std::max(r.Y, ir.Y);
+    float irr = std::min(r.X + r.Width, ir.X + ir.Width);
+    float ibb = std::min(r.Y + r.Height, ir.Y + ir.Height);
+    int pw = irr > il ? (int)((irr - il) / ir.Width * doc_.w + 0.5f) : 0;
+    int ph = ibb > it ? (int)((ibb - it) / ir.Height * doc_.h + 0.5f) : 0;
+    std::wstring size = std::to_wstring(pw) + L" × " + std::to_wstring(ph);
+    float tw = SF(96), th = SF(22);
+    float tx = r.X;
+    float ty = (r.Y - th - SF(6) < (float)c.top) ? r.Y + SF(6) : r.Y - th - SF(6);
+    FillRR(g, RectF(tx, ty, tw, th), SF(5), Color(220, 15, 17, 22));
+    Text(g, size, fTiny_, RectF(tx, ty, tw, th), UI::Col(UI::kText), 1);
+}
+
+void ViewerApp::PaintInfoPanel(Graphics& g) {
+    if (!infoOn_ || !doc_.Valid() || fullscreen_) return;
+    if (rcInfo_.right - rcInfo_.left < S(120)) return;
+
+    float x = (float)rcInfo_.left;
+    float y = (float)rcInfo_.top;
+    float w = (float)(rcInfo_.right - rcInfo_.left);
+    float maxH = (float)(rcInfo_.bottom - rcInfo_.top);
+
+    // 组装行：基础信息 + EXIF
+    struct Row {
+        std::wstring k, v;
+    };
+    std::vector<Row> rows;
+    rows.push_back({L"尺寸", std::to_wstring(doc_.w) + L" × " + std::to_wstring(doc_.h)});
+    rows.push_back({L"格式", doc_.format});
+    rows.push_back({L"体积", FormatSize(doc_.bytes)});
+    if (isAnim_)
+        rows.push_back({L"帧数", std::to_wstring(anim_.FrameCount()) + L" 帧"});
+    if (doc_.rotation != 0)
+        rows.push_back({L"方向", L"旋转 " + std::to_wstring(doc_.rotation) + L"°"});
+    bool hasExif = !exif_.empty();
+    for (auto& e : exif_) rows.push_back({e.label, e.value});
+
+    float headerH = SF(52);
+    float rowH = SF(27);
+    float footerH = hasExif ? 0.0f : SF(46);
+    float h = headerH + rowH * rows.size() + footerH + SF(12);
+    if (h > maxH) h = maxH;
+
+    RectF card(x, y, w, h);
+    // 阴影 + 卡片
+    for (int i = 3; i >= 1; --i)
+        FillRR(g, RectF(card.X - i * 2.0f, card.Y - i * 2.0f + SF(3), card.Width + i * 4.0f,
+                        card.Height + i * 4.0f),
+               SF(14), Color((BYTE)(10 + i * 6), 0, 0, 0));
+    FillRR(g, card, SF(14), UI::Col(UI::kPanel));
+    StrokeRR(g, RectF(card.X + 0.5f, card.Y + 0.5f, card.Width - 1.0f, card.Height - 1.0f), SF(14),
+             UI::Col(UI::kBorder), 1.0f);
+
+    GraphicsState st = g.Save();
+    GraphicsPath* clip = MakeRR(card, SF(14));
+    g.SetClip(clip, CombineModeIntersect);
+    delete clip;
+
+    // 标题
+    Text(g, L"图像信息", fBold_, RectF(card.X + SF(16), card.Y + SF(10), card.Width - SF(32), SF(22)),
+         UI::Col(UI::kText), 0);
+    Text(g, BaseNameOf(doc_.path), fTiny_,
+         RectF(card.X + SF(16), card.Y + SF(31), card.Width - SF(32), SF(16)),
+         UI::Col(UI::kTextFaint), 0);
+
+    float ry = card.Y + headerH;
+    float labelW = SF(80);
+    float valX = card.X + SF(16) + labelW;
+    float valW = card.Width - (valX - card.X) - SF(16);
+    for (auto& row : rows) {
+        if (ry + rowH > card.Y + card.Height) break;
+        Text(g, row.k, fSmall_, RectF(card.X + SF(16), ry, labelW - SF(6), rowH),
+             UI::Col(UI::kTextFaint), 0);
+        Text(g, row.v, fSmall_, RectF(valX, ry, valW, rowH), UI::Col(UI::kText), 0);
+        ry += rowH;
+    }
+
+    if (!hasExif)
+        Text(g, L"该文件不含拍摄元数据（EXIF）", fTiny_,
+             RectF(card.X + SF(16), ry + SF(4), card.Width - SF(32), SF(34)),
+             UI::Col(UI::kTextDim), 0, false);
+
+    g.Restore(st);
+}
+
+// ---------------- 设置面板（模态，参照 2345 看图王的设置窗口） ----------------
+
+void ViewerApp::PaintSettings(Graphics& g) {
+    if (!setOpen_) return;
+
+    // 背景压暗
+    SolidBrush dim(Color(148, 6, 8, 11));
+    g.FillRectangle(&dim, 0.0f, 0.0f, (REAL)W_, (REAL)H_);
+
+    RectF card((REAL)rcSetCard_.left, (REAL)rcSetCard_.top, (REAL)(rcSetCard_.right - rcSetCard_.left),
+               (REAL)(rcSetCard_.bottom - rcSetCard_.top));
+    for (int i = 6; i >= 1; --i)
+        FillRR(g, RectF(card.X - i * 2.0f, card.Y - i * 2.0f + SF(6), card.Width + i * 4.0f,
+                        card.Height + i * 4.0f),
+               SF(12), Color((BYTE)(8 + i * 6), 0, 0, 0));
+    FillRR(g, card, SF(10), UI::Col(UI::kPanel));
+    StrokeRR(g, RectF(card.X + 0.5f, card.Y + 0.5f, card.Width - 1.0f, card.Height - 1.0f), SF(10),
+             UI::Col(UI::kBorder), 1.0f);
+
+    // 标题栏
+    SolidBrush tb(UI::Col(UI::kBar));
+    g.FillRectangle(&tb, card.X, card.Y, card.Width, (REAL)S(40));
+    Pen titleLine(UI::Col(UI::kBorder), 1.0f);
+    g.DrawLine(&titleLine, card.X, card.Y + S(40), card.X + card.Width, card.Y + S(40));
+    Text(g, L"设置", fBold_, RectF(card.X + SF(18), card.Y, SF(120), (REAL)S(40)),
+         UI::Col(UI::kText), 0);
+    Text(g, L"全能看图王", fSmall_,
+         RectF(card.X + SF(58), card.Y, SF(220), (REAL)S(40)), UI::Col(UI::kTextFaint), 0);
+
+    // 关闭按钮
+    bool closeHover = setHover_ == SETID_CLOSE;
+    RectF cr((REAL)rcSetClose_.left, (REAL)rcSetClose_.top,
+             (REAL)(rcSetClose_.right - rcSetClose_.left),
+             (REAL)(rcSetClose_.bottom - rcSetClose_.top));
+    if (closeHover) FillRR(g, cr, SF(6), Color(70, 255, 90, 90));
+    Pen xp(closeHover ? Color(255, 255, 255, 255) : UI::Col(UI::kTextDim), SF(1.4f));
+    xp.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+    g.DrawLine(&xp, cr.X + cr.Width * 0.32f, cr.Y + cr.Height * 0.32f, cr.X + cr.Width * 0.68f,
+               cr.Y + cr.Height * 0.68f);
+    g.DrawLine(&xp, cr.X + cr.Width * 0.68f, cr.Y + cr.Height * 0.32f, cr.X + cr.Width * 0.32f,
+               cr.Y + cr.Height * 0.68f);
+
+    // 左侧分类栏
+    RectF nav((REAL)rcSetNav_[0].left - SF(6), (REAL)rcSetNav_[0].top - SF(4),
+              (REAL)(rcSetNav_[0].right - rcSetNav_[0].left) + SF(12),
+              (REAL)(rcSetNav_[4].bottom - rcSetNav_[0].top) + SF(8));
+    FillRR(g, nav, SF(8), UI::Col(UI::kThumbBg));
+    const wchar_t* navText[5] = {L"常规设置", L"习惯设置", L"文件关联", L"幻灯片", L"关于"};
+    for (int i = 0; i < 5; ++i) {
+        RectF r((REAL)rcSetNav_[i].left, (REAL)rcSetNav_[i].top,
+                (REAL)(rcSetNav_[i].right - rcSetNav_[i].left),
+                (REAL)(rcSetNav_[i].bottom - rcSetNav_[i].top));
+        bool sel = (setTab_ == i);
+        bool hov = (setHover_ == SETID_TAB0 + i);
+        if (sel) FillRR(g, r, SF(6), UI::Col(UI::kActive));
+        else if (hov) FillRR(g, r, SF(6), UI::Col(UI::kHover));
+        if (sel) FillRR(g, RectF(r.X, r.Y + SF(9), SF(3), r.Height - SF(18)), SF(1.5f),
+                        UI::Col(UI::kAccent));
+        Text(g, navText[i], sel ? fBold_ : fBody_,
+             RectF(r.X + SF(14), r.Y, r.Width - SF(20), r.Height),
+             sel ? UI::Col(UI::kText) : UI::Col(UI::kTextDim), 0);
+    }
+
+    // 选项状态
+    auto onOf = [&](int opt) -> bool {
+        switch (opt) {
+            case OPT_SIDEBAR_AUTO: return cfg_.sidebarAuto;
+            case OPT_PAGE_CARDS: return cfg_.pageCards;
+            case OPT_MULTIFRAME: return cfg_.multiframe;
+            case OPT_POINTER_PAGE: return cfg_.pointerPaging;
+            case OPT_RAW_FULL: return cfg_.rawFull;
+            case OPT_SMART_ROTATE: return cfg_.smartRotate;
+            case OPT_FS_TRANS: return cfg_.fsBg == 0;
+            case OPT_FS_OPAQUE: return cfg_.fsBg == 1;
+            case OPT_SCALE_FIT: return cfg_.imageScale == 0;
+            case OPT_SCALE_FULL: return cfg_.imageScale == 1;
+            case OPT_FOLDER_REMEMBER: return cfg_.folderRemember;
+            case OPT_FOLDER_NEXT: return cfg_.folderFlow == 1;
+            case OPT_FOLDER_LOOP: return cfg_.folderFlow == 2;
+            case OPT_TOPMOST: return cfg_.alwaysOnTop;
+            case OPT_MULTI_WINDOW: return cfg_.multiWindow;
+            case OPT_ROT_ORIGINAL: return cfg_.rotateMode == 0;
+            case OPT_ROT_VIEW: return cfg_.rotateMode == 1;
+            case OPT_PSD_DEFAULT: return cfg_.psdMode == 0;
+            case OPT_PSD_FAST: return cfg_.psdMode == 1;
+            case OPT_PSD_COMPAT: return cfg_.psdMode == 2;
+            case OPT_AUTO_RENAME: return cfg_.autoRename;
+            case OPT_DBL_FULL: return cfg_.dblAction == 0;
+            case OPT_DBL_MANAGE: return cfg_.dblAction == 1;
+            case OPT_WHEEL_ON: return cfg_.wheelOn;
+            case OPT_WHEEL_PAGE: return cfg_.wheelMode == 1;
+            case OPT_WHEEL_ZOOM: return cfg_.wheelMode == 0;
+            case OPT_WHEEL_MOVE: return cfg_.wheelMode == 2;
+            case OPT_SHOT_KEY: return cfg_.shotKey;
+            case OPT_ASSOC_HINT: return cfg_.assocHint;
+            case OPT_ASSOC_PROTECT: return cfg_.assocProtect;
+            case OPT_ASSOC_REMEMBER: return cfg_.assocRemember;
+            case OPT_BADGE: return cfg_.badge;
+            case OPT_SLIDE_SEQ: return cfg_.slideOrder == 0;
+            case OPT_SLIDE_RAND: return cfg_.slideOrder == 1;
+            case OPT_SLIDE_LOOP: return cfg_.slideLoop;
+            case OPT_SLIDE_REVERSE: return cfg_.slideReverse;
+            default: break;
+        }
+        if (opt >= OPT_ASSOC_ROW0 && opt < OPT_ASSOC_ROW0 + kAssocCount) return cfg_.assocPick[opt - OPT_ASSOC_ROW0];
+        if (opt >= OPT_THUMB_PREV0 && opt < OPT_THUMB_PREV0 + 8) return cfg_.thumbPrev[opt - OPT_THUMB_PREV0];
+        return false;
+    };
+
+    auto box = [&](RectF r, bool on, bool radio) {
+        float bs = SF(16);
+        float bx = r.X + SF(4);
+        float by = r.Y + (r.Height - bs) / 2.0f;
+        if (!radio) {
+            RectF b(bx, by, bs, bs);
+            FillRR(g, b, SF(3), on ? UI::Col(UI::kAccent) : UI::Col(UI::kBg));
+            StrokeRR(g, RectF(b.X + 0.5f, b.Y + 0.5f, b.Width - 1.0f, b.Height - 1.0f), SF(3),
+                     on ? UI::Col(UI::kAccent) : UI::Col(UI::kBorder), 1.0f);
+            if (on) {
+                Pen cp(Color(255, 255, 255, 255), SF(1.8f));
+                cp.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+                g.DrawLine(&cp, b.X + b.Width * 0.24f, b.Y + b.Height * 0.52f,
+                           b.X + b.Width * 0.44f, b.Y + b.Height * 0.72f);
+                g.DrawLine(&cp, b.X + b.Width * 0.44f, b.Y + b.Height * 0.72f,
+                           b.X + b.Width * 0.78f, b.Y + b.Height * 0.30f);
+            }
+        } else {
+            float cx = bx + bs / 2.0f, cy = by + bs / 2.0f;
+            Pen ring(on ? UI::Col(UI::kAccent) : UI::Col(UI::kTextDim), SF(1.4f));
+            g.DrawEllipse(&ring, cx - bs / 2.0f, cy - bs / 2.0f, bs, bs);
+            if (on) {
+                SolidBrush dot(UI::Col(UI::kAccent));
+                float d2 = bs * 0.44f;
+                g.FillEllipse(&dot, cx - d2 / 2.0f, cy - d2 / 2.0f, d2, d2);
+            }
+        }
+    };
+
+    const wchar_t* kThumbNamesPaint[8] = {L"AI", L"PSD", L"PSB", L"PDF",
+                                          L"TBI", L"TIF", L"RAW", L"WEBP"};
+    GraphicsState stSet = g.Save();
+    {
+        GraphicsPath bodyPath;
+        bodyPath.AddRectangle(RectF((REAL)rcSetBody_.left, (REAL)rcSetBody_.top,
+                                    (REAL)(rcSetBody_.right - rcSetBody_.left),
+                                    (REAL)(rcSetBody_.bottom - rcSetBody_.top)));
+        g.SetClip(&bodyPath);
+    }
+    for (const auto& it : setItems_) {
+        if (it.rc.top >= rcSetBody_.bottom) continue;  // 底部按钮单独画，不随内容滚动
+        if (it.rc.bottom <= rcSetBody_.top) continue;  // 滚出可视区
+        RectF r((REAL)it.rc.left, (REAL)it.rc.top, (REAL)(it.rc.right - it.rc.left),
+                (REAL)(it.rc.bottom - it.rc.top));
+        int opt = it.id - SETID_OPT_BASE;
+        bool hov = (setHover_ == it.id);
+
+        if (it.kind == 1) {
+            Text(g, it.text, fBold_, RectF(r.X, r.Y, r.Width, r.Height - SF(4)),
+                 UI::Col(UI::kTextBtn), 0, false);
+            Pen secLine(UI::Col(UI::kBorder), 1.0f);
+            g.DrawLine(&secLine, r.X, r.Y + r.Height - 1.0f, r.X + r.Width, r.Y + r.Height - 1.0f);
+            continue;
+        }
+        if (it.kind == 5) {
+            Text(g, it.text, fTiny_, RectF(r.X + SF(4), r.Y, r.Width - SF(8), r.Height),
+                 UI::Col(UI::kTextFaint), 0, false);
+            continue;
+        }
+        if (it.kind == 0) {
+            Text(g, it.text, fSmall_, RectF(r.X + SF(2), r.Y, r.Width - SF(4), r.Height),
+                 UI::Col(UI::kTextFaint), 0, false);
+            continue;
+        }
+        if (it.kind == 2 || it.kind == 3) {
+            if (hov) FillRR(g, r, SF(5), UI::Col(UI::kHover));
+            box(r, onOf(opt), it.kind == 3);
+            Text(g, it.text, fBody_, RectF(r.X + SF(28), r.Y, r.Width - SF(32), r.Height),
+                 hov ? UI::Col(UI::kText) : UI::Col(UI::kTextBtn), 0);
+            continue;
+        }
+        if (it.kind == 15) {  // 小下拉（快捷键字母）
+            FillRR(g, r, SF(4), UI::Col(UI::kBg));
+            StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(4),
+                     UI::Col(UI::kBorder), 1.0f);
+            Text(g, it.text2, fSmall_, RectF(r.X + SF(8), r.Y, r.Width - SF(22), r.Height),
+                 UI::Col(UI::kText), 0);
+            Pen ch(Color(255, 130, 135, 142), SF(1.4f));
+            ch.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+            float cx = r.X + r.Width - SF(12), cy = r.Y + r.Height / 2.0f;
+            g.DrawLine(&ch, cx - SF(3), cy - SF(2), cx, cy + SF(2));
+            g.DrawLine(&ch, cx, cy + SF(2), cx + SF(3), cy - SF(2));
+            continue;
+        }
+        if (it.kind == 4) {
+            bool primary = (it.id == SETID_OK);
+            bool pressed = setPress_ == it.id;
+            Color fillC;
+            if (it.id == SETID_APPLY) fillC = UI::Col(UI::kPanel);
+            else fillC = UI::Col(UI::kHover);
+            if (primary) fillC = pressed ? UI::Col(UI::kAccentPress)
+                                         : (hov ? UI::Col(UI::kAccentHover) : UI::Col(UI::kAccent));
+            else if (hov) fillC = UI::Col(UI::kPressed);
+            FillRR(g, r, SF(6), fillC);
+            if (!primary)
+                StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f),
+                         SF(6), UI::Col(UI::kBorder), 1.0f);
+            Text(g, it.text, fSmall_, r,
+                 primary ? Color(255, 255, 255, 255) : UI::Col(UI::kText), 1);
+            continue;
+        }
+        if (it.kind == 9) {  // 下拉：标签 + 右侧下拉框
+            Text(g, it.text, fBody_, RectF(r.X, r.Y, r.Width - SF(160), r.Height),
+                 UI::Col(UI::kTextBtn), 0);
+            RectF dd(r.X + r.Width - SF(150), r.Y + SF(2), SF(150), r.Height - SF(4));
+            FillRR(g, dd, SF(4), UI::Col(UI::kBg));
+            StrokeRR(g, RectF(dd.X + 0.5f, dd.Y + 0.5f, dd.Width - 1.0f, dd.Height - 1.0f), SF(4),
+                     UI::Col(UI::kBorder), 1.0f);
+            Text(g, it.text2, fSmall_, RectF(dd.X + SF(10), dd.Y, dd.Width - SF(28), dd.Height),
+                 UI::Col(UI::kText), 0);
+            Pen ch(Color(255, 130, 135, 142), SF(1.4f));
+            ch.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+            float cx = dd.X + dd.Width - SF(15), cy = dd.Y + dd.Height / 2.0f;
+            g.DrawLine(&ch, cx - SF(4), cy - SF(2), cx, cy + SF(2));
+            g.DrawLine(&ch, cx, cy + SF(2), cx + SF(4), cy - SF(2));
+            continue;
+        }
+        if (it.kind == 10) {  // 关联表格行：勾选 + 类型 + 默认应用
+            bool on = onOf(opt);
+            box(RectF(r.X, r.Y, r.Width, r.Height), on, false);
+            Text(g, it.text, fSmall_, RectF(r.X + SF(28), r.Y, SF(150), r.Height),
+                 UI::Col(UI::kTextBtn), 0);
+            Text(g, it.text2, fTiny_, RectF(r.X + SF(150), r.Y, SF(60), r.Height),
+                 UI::Col(UI::kTextFaint), 0);
+            std::wstring app = DefaultAppForExt(it.text2.c_str());
+            Text(g, app, fTiny_, RectF(r.X + SF(210), r.Y, r.Width - SF(214), r.Height),
+                 UI::Col(UI::kAccent), 2);
+            continue;
+        }
+        if (it.kind == 12) {  // 表头
+            bool all = true;
+            for (int i = 0; i < kAssocCount; i++) all = all && cfg_.assocPick[i];
+            box(RectF(r.X, r.Y, r.Width, r.Height), all, false);
+            Text(g, L"全选", fSmall_, RectF(r.X + SF(28), r.Y, SF(80), r.Height),
+                 UI::Col(UI::kText), 0);
+            Text(g, L"格式", fTiny_, RectF(r.X + SF(150), r.Y, SF(80), r.Height),
+                 UI::Col(UI::kTextFaint), 0);
+            Text(g, L"默认应用", fTiny_, RectF(r.X + SF(210), r.Y, SF(120), r.Height),
+                 UI::Col(UI::kTextFaint), 0);
+            Pen l(UI::Col(UI::kBorder), 1.0f);
+            g.DrawLine(&l, r.X, r.Y + r.Height - 1.0f, r.X + r.Width, r.Y + r.Height - 1.0f);
+            continue;
+        }
+        if (it.kind == 13) {  // 缩略图预览 8 个格式
+            float cw = (r.Width - SF(8)) / 8.0f;
+            for (int i = 0; i < 8; i++) {
+                RectF cell(r.X + i * cw, r.Y, cw, r.Height);
+                box(RectF(cell.X, cell.Y, cell.Width, cell.Height), cfg_.thumbPrev[i], false);
+                Text(g, kThumbNamesPaint[i], fTiny_,
+                     RectF(cell.X + SF(24), cell.Y, cell.Width - SF(24), cell.Height),
+                     UI::Col(UI::kTextBtn), 0);
+            }
+            continue;
+        }
+        if (it.kind == 14) {  // 间隔秒数
+            Text(g, it.text, fBody_, RectF(r.X, r.Y, SF(60), r.Height), UI::Col(UI::kTextBtn), 0);
+            wchar_t buf[32];
+            wsprintfW(buf, L"%d 秒", cfg_.slideInterval);
+            Text(g, buf, fBody_, RectF(r.X + SF(64), r.Y, SF(70), r.Height),
+                 UI::Col(UI::kText), 0);
+            // − / +
+            RectF minus(r.X + SF(150), r.Y + SF(4), SF(22), SF(22));
+            RectF plus(r.X + SF(178), r.Y + SF(4), SF(22), SF(22));
+            FillRR(g, minus, SF(4), UI::Col(UI::kPanel));
+            FillRR(g, plus, SF(4), UI::Col(UI::kPanel));
+            Pen pm(UI::Col(UI::kTextBtn), SF(1.4f));
+            g.DrawLine(&pm, minus.X + SF(6), minus.Y + SF(11), minus.X + SF(16), minus.Y + SF(11));
+            g.DrawLine(&pm, plus.X + SF(6), plus.Y + SF(11), plus.X + SF(16), plus.Y + SF(11));
+            g.DrawLine(&pm, plus.X + SF(11), plus.Y + SF(6), plus.X + SF(11), plus.Y + SF(16));
+            continue;
+        }
+        if (it.kind == 11 && !it.text.empty()) {  // “预览：”标签
+            Text(g, it.text, fSmall_, RectF(r.X, r.Y, r.Width, r.Height),
+                 UI::Col(UI::kTextDim), 0, false);
+            continue;
+        }
+    }
+
+    g.Restore(stSet);
+
+    // 预览框（黑底 + 图片占位）
+    if (setTab_ == 3) {
+        RectF pv((REAL)rcSetPreview_.left, (REAL)rcSetPreview_.top,
+                 (REAL)(rcSetPreview_.right - rcSetPreview_.left),
+                 (REAL)(rcSetPreview_.bottom - rcSetPreview_.top));
+        Color bgc = (cfg_.slideBg == 1) ? Color(255, 40, 43, 48)
+                                        : (cfg_.slideBg == 2 ? Color(255, 246, 246, 248) : Color(255, 6, 6, 8));
+        FillRR(g, pv, SF(4), bgc);
+        StrokeRR(g, RectF(pv.X + 0.5f, pv.Y + 0.5f, pv.Width - 1.0f, pv.Height - 1.0f), SF(4),
+                 Color(255, 208, 211, 216), 1.0f);
+        // 中间画一张“图片”的示意图
+        RectF ph(pv.X + pv.Width / 2 - SF(38), pv.Y + pv.Height / 2 - SF(28), SF(76), SF(56));
+        FillRR(g, ph, SF(3), Color(255, 30, 60, 96));
+        Pen sun(Color(255, 240, 200, 90), SF(1.6f));
+        g.DrawEllipse(&sun, ph.X + SF(12), ph.Y + SF(8), SF(12), SF(12));
+        Pen hill(Color(255, 120, 190, 160), SF(1.6f));
+        hill.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+        g.DrawLine(&hill, ph.X + SF(8), ph.Y + ph.Height - SF(10), ph.X + SF(30), ph.Y + SF(24));
+        g.DrawLine(&hill, ph.X + SF(30), ph.Y + SF(24), ph.X + SF(50), ph.Y + ph.Height - SF(10));
+        g.DrawLine(&hill, ph.X + SF(50), ph.Y + ph.Height - SF(10), ph.X + SF(62), ph.Y + SF(30));
+        g.DrawLine(&hill, ph.X + SF(62), ph.Y + SF(30), ph.X + SF(70), ph.Y + ph.Height - SF(10));
+    }
+
+    // 正文滚动条
+    int bodyH = rcSetBody_.bottom - rcSetBody_.top;
+    if (setContentH_ > bodyH) {
+        float trackH = (float)bodyH - SF(8);
+        float thumbH = trackH * (float)bodyH / (float)setContentH_;
+        if (thumbH < SF(30)) thumbH = SF(30);
+        int maxS = setContentH_ - bodyH;
+        float pos = maxS > 0 ? (float)setScroll_ / (float)maxS : 0.0f;
+        float y = (float)rcSetBody_.top + SF(4) + pos * (trackH - thumbH);
+        FillRR(g, RectF((REAL)(rcSetBody_.right - SF(6)), y, SF(4), thumbH), SF(2),
+               UI::Col(UI::kTextFaint, 150));
+    }
+
+    // 底部按钮（固定，不随内容滚动）
+    for (const auto& it : setItems_) {
+        if (it.kind != 4 || it.rc.top < rcSetBody_.bottom) continue;  // 只画卡片底部的按钮
+        RectF r((REAL)it.rc.left, (REAL)it.rc.top, (REAL)(it.rc.right - it.rc.left),
+                (REAL)(it.rc.bottom - it.rc.top));
+        bool hov = (setHover_ == it.id);
+        bool primary = (it.id == SETID_OK);
+        bool pressed = setPress_ == it.id;
+        Color fillC;
+        if (it.id == SETID_APPLY) fillC = UI::Col(UI::kPanel);
+        else fillC = UI::Col(UI::kHover);
+        if (primary) fillC = pressed ? UI::Col(UI::kAccentPress)
+                                     : (hov ? UI::Col(UI::kAccentHover) : UI::Col(UI::kAccent));
+        else if (hov) fillC = UI::Col(UI::kPressed);
+        FillRR(g, r, SF(6), fillC);
+        if (!primary)
+            StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(6),
+                     UI::Col(UI::kBorder), 1.0f);
+        Text(g, it.text, fSmall_, r, primary ? Color(255, 255, 255, 255) : UI::Col(UI::kText), 1);
+    }
+}
+
+
+// ---------------- 自动更新提示卡片 ----------------
+// 底部居中的小浮层：检查中 / 发现新版本 / 下载进度 / 已就绪 / 已是最新 / 出错
+void ViewerApp::PaintUpdateCard(Graphics& g) {
+    UpdLayout();  // 按当前窗口尺寸重算，缩放窗口后点击区域才和画面一致
+    if (updState_ == 0 || rcUpdCard_.right <= rcUpdCard_.left) return;
+
+    RectF card((REAL)rcUpdCard_.left, (REAL)rcUpdCard_.top,
+               (REAL)(rcUpdCard_.right - rcUpdCard_.left),
+               (REAL)(rcUpdCard_.bottom - rcUpdCard_.top));
+
+    // 投影
+    for (int i = 6; i >= 1; --i)
+        FillRR(g, RectF(card.X - i * 1.5f, card.Y - i * 1.5f + SF(6), card.Width + i * 3.0f,
+                        card.Height + i * 3.0f),
+               SF(14), Color((BYTE)(6 + i * 4), 0, 0, 0));
+    FillRR(g, card, SF(12), UI::Col(UI::kBar));
+    StrokeRR(g, RectF(card.X + 0.5f, card.Y + 0.5f, card.Width - 1.0f, card.Height - 1.0f), SF(12),
+             UI::Col(UI::kBorder), 1.0f);
+
+    // 左侧图标：圆圈 + 上箭头（下载/更新）
+    float ic = SF(38);
+    RectF icr(card.X + SF(16), card.Y + SF(18), ic, ic);
+    Color accent = UI::Col(UI::kAccent);
+    {
+        SolidBrush bgc(Color(30, accent.GetR(), accent.GetG(), accent.GetB()));
+        g.FillEllipse(&bgc, icr);
+        Pen pen(accent, SF(2.0f));
+        pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+        float cx = icr.X + icr.Width / 2.0f, cy = icr.Y + icr.Height / 2.0f;
+        if (updState_ == 5) {  // 对勾
+            g.DrawLine(&pen, cx - SF(7), cy, cx - SF(2), cy + SF(5));
+            g.DrawLine(&pen, cx - SF(2), cy + SF(5), cx + SF(8), cy - SF(6));
+        } else if (updState_ == 6) {  // 感叹号
+            g.DrawLine(&pen, cx, cy - SF(8), cx, cy + SF(1));
+            SolidBrush dot(accent);
+            g.FillEllipse(&dot, cx - SF(1.4f), cy + SF(5), SF(2.8f), SF(2.8f));
+        } else {  // 上箭头 + 底座
+            g.DrawLine(&pen, cx, cy + SF(8), cx, cy - SF(7));
+            g.DrawLine(&pen, cx - SF(6), cy - SF(2), cx, cy - SF(8));
+            g.DrawLine(&pen, cx + SF(6), cy - SF(2), cx, cy - SF(8));
+        }
+    }
+
+    // 标题 / 说明
+    std::wstring title, sub;
+    switch (updState_) {
+        case 1:
+            title = L"正在检查更新…";
+            sub = std::wstring(L"当前版本 v") + XPIC_VERSION;
+            break;
+        case 2:
+            title = L"发现新版本 v" + updVersion_;
+            sub = updNotes_.empty() ? (std::wstring(L"当前版本 v") + XPIC_VERSION +
+                                       L"，更新后自动重启")
+                                    : updNotes_;
+            break;
+        case 3: {
+            wchar_t b[96];
+            wsprintfW(b, L"正在下载 v%ls … %d%%", updVersion_.c_str(), (int)updPct_);
+            title = b;
+            sub = L"下载完成后会提示重启安装";
+            break;
+        }
+        case 4:
+            title = L"新版本 v" + updVersion_ + L" 已就绪";
+            sub = L"点击「立即重启」完成更新，下次启动也会自动装";
+            break;
+        case 5:
+            title = L"已是最新版本";
+            sub = std::wstring(L"当前 v") + XPIC_VERSION;
+            break;
+        default:
+            title = L"更新失败";
+            sub = updError_;
+            break;
+    }
+
+    float tx = card.X + SF(66);
+    float tw = card.Width - SF(66) - SF(16);
+    float ty = card.Y + SF(16);
+    float subY = (updState_ == 2 && !updNotes_.empty()) ? card.Y + SF(40) : card.Y + SF(40);
+
+    if (updState_ == 2 && !updNotes_.empty()) {
+        // 说明文字两行
+        StringFormat sf2;
+        sf2.SetFormatFlags(StringFormatFlagsLineLimit);
+        sf2.SetTrimming(StringTrimmingEllipsisCharacter);
+        SolidBrush dim(UI::Col(UI::kTextDim));
+        RectF box(tx, subY, tw, SF(34));
+        g.DrawString(sub.c_str(), (INT)sub.size(), fSmall_, box, &sf2, &dim);
+    } else {
+        Text(g, sub, fSmall_, RectF(tx, subY, tw, SF(18)), UI::Col(UI::kTextDim), 0);
+    }
+    Text(g, title, fBold_, RectF(tx, ty, tw, SF(22)), UI::Col(UI::kText), 0, false);
+
+    // 下载进度条
+    if (updState_ == 3) {
+        RectF bar(card.X + SF(66), card.Y + SF(66), card.Width - SF(66) - SF(16), SF(6));
+        FillRR(g, bar, SF(3), UI::Col(UI::kHover));
+        int pct = (int)updPct_;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        if (pct > 0) FillRR(g, RectF(bar.X, bar.Y, bar.Width * pct / 100.0f, bar.Height), SF(3), accent);
+    }
+
+    // 按钮
+    auto paintBtn = [&](const RECT& rc, const wchar_t* label, bool primary, bool hot) {
+        if (rc.right <= rc.left) return;
+        RectF r((REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left), (REAL)(rc.bottom - rc.top));
+        Color fill = primary ? (hot ? UI::Col(UI::kAccentHover) : accent) : UI::Col(UI::kHover);
+        if (!primary && hot) fill = UI::Col(UI::kPressed);
+        FillRR(g, r, SF(6), fill);
+        if (!primary)
+            StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(6),
+                     UI::Col(UI::kBorder), 1.0f);
+        Text(g, label, fSmall_, r, primary ? Color(255, 255, 255, 255) : UI::Col(UI::kText), 1);
+    };
+
+    const wchar_t* b1 = L"确定";
+    if (updState_ == 2) b1 = L"立即更新";
+    else if (updState_ == 3) b1 = L"后台下载";
+    else if (updState_ == 4) b1 = L"立即重启";
+    else if (updState_ == 5) b1 = L"好";
+    else if (updState_ == 6) b1 = L"重试";
+    paintBtn(rcUpdB1_, b1, true, updHover_ == 1);
+    if (rcUpdB2_.right > rcUpdB2_.left)
+        paintBtn(rcUpdB2_, updState_ == 6 ? L"关闭" : L"稍后", false, updHover_ == 2);
+}
+
+int ViewerApp::PrintHitTest(int x, int y) const {
+    if (!printOpen_) return 0;
+    POINT p{x, y};
+    if (PtInRect(&rcPrintB1_, p)) return 1;
+    if (PtInRect(&rcPrintB2_, p)) return 2;
+    if (rcPrintPrev_.right > rcPrintPrev_.left) {
+        if (PtInRect(&rcPrintPrev_, p)) return 3;
+        if (PtInRect(&rcPrintNext_, p)) return 4;
+    }
+    return 0;
+}
+
+void ViewerApp::PaintPrintPreview(Graphics& g) {
+    if (!printOpen_) return;
+    PrintPreviewLayout();  // 窗口尺寸变了也重新对位
+
+    // 背景压暗
+    SolidBrush dim(Color(255, 12, 13, 16));
+    g.FillRectangle(&dim, 0.0f, 0.0f, (REAL)W_, (REAL)H_);
+
+    RectF paper((REAL)rcPrintPaper_.left, (REAL)rcPrintPaper_.top,
+                (REAL)(rcPrintPaper_.right - rcPrintPaper_.left),
+                (REAL)(rcPrintPaper_.bottom - rcPrintPaper_.top));
+
+    // 投影
+    for (int i = 10; i >= 1; --i) {
+        SolidBrush sh(Color((BYTE)(6 + i * 4), 0, 0, 0));
+        g.FillRectangle(&sh, paper.X - i * 1.6f, paper.Y - i * 1.6f + SF(10),
+                        paper.Width + i * 3.2f, paper.Height + i * 3.2f);
+    }
+
+    // 纸面（白纸 + 按可打印区缩放的图）
+    if (printSheet_) {
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        g.DrawImage(printSheet_, paper,
+                    0.0f, 0.0f, (REAL)printSheet_->GetWidth(), (REAL)printSheet_->GetHeight(),
+                    UnitPixel);
+    } else {
+        SolidBrush white(Color(255, 255, 255, 255));
+        g.FillRectangle(&white, paper);
+    }
+    Pen edge(Color(58, 0, 0, 0), 1.0f);
+    g.DrawRectangle(&edge, paper.X, paper.Y, paper.Width, paper.Height);
+
+    // 标题 / 页码（顶部条，压在纸面上方）
+    Text(g, L"打印预览", fBold_, RectF(SF(24), SF(16), SF(220), SF(26)), UI::Col(UI::kText), 0);
+    if (printPages_ > 1) {
+        wchar_t pg[64];
+        wsprintfW(pg, L"第 %d / %d 页", printPage_ + 1, printPages_);
+        Text(g, pg, fSmall_, RectF((REAL)W_ - SF(224), SF(20), SF(200), SF(22)),
+             UI::Col(UI::kTextDim), 2);
+    }
+
+    auto paintBtn = [&](const RECT& rc, const std::wstring& label, bool primary, bool hot,
+                        bool enabled) {
+        if (rc.right <= rc.left) return;
+        RectF r((REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left),
+                (REAL)(rc.bottom - rc.top));
+        Color accent = UI::Col(UI::kAccent);
+        Color fill = primary ? (hot ? UI::Col(UI::kAccentHover) : accent) : UI::Col(UI::kHover);
+        if (!primary && hot) fill = UI::Col(UI::kPressed);
+        if (!enabled) fill = Color(56, fill.GetR(), fill.GetG(), fill.GetB());
+        FillRR(g, r, SF(7), fill);
+        if (!primary)
+            StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(7),
+                     Color(70, 255, 255, 255), 1.0f);
+        Color fg = primary ? Color(255, 255, 255, 255)
+                           : (enabled ? UI::Col(UI::kText) : Color(120, 255, 255, 255));
+        Text(g, label, fSmall_, r, fg, 1);
+    };
+
+    if (rcPrintPrev_.right > rcPrintPrev_.left) {
+        // 上一页 / 当前页 / 下一页
+        auto paintNav = [&](const RECT& rc, const wchar_t* glyph, bool hot, bool enabled) {
+            RectF r((REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left),
+                    (REAL)(rc.bottom - rc.top));
+            if (hot && enabled) FillRR(g, r, SF(7), UI::Col(UI::kHover));
+            Color c = enabled ? Color(228, 255, 255, 255) : Color(96, 255, 255, 255);
+            Text(g, glyph, fBody_, r, c, 1, false);
+        };
+        paintNav(rcPrintPrev_, L"‹", printHover_ == 3, printPage_ > 0);
+        paintNav(rcPrintNext_, L"›", printHover_ == 4, printPage_ < printPages_ - 1);
+        RectF mid((REAL)(rcPrintPrev_.right), (REAL)rcPrintPrev_.top,
+                  (REAL)(rcPrintNext_.left - rcPrintPrev_.right),
+                  (REAL)(rcPrintPrev_.bottom - rcPrintPrev_.top));
+        wchar_t pg[64];
+        wsprintfW(pg, L"%d / %d", printPage_ + 1, printPages_);
+        Text(g, pg, fSmall_, mid, UI::Col(UI::kTextDim), 1);
+    }
+
+    paintBtn(rcPrintB1_, L"打印", true, printHover_ == 1, true);
+    paintBtn(rcPrintB2_, L"关闭", false, printHover_ == 2, true);
+}
