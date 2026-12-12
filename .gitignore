@@ -16,3 +16,6 @@ samples/
 # 临时文件
 *.tmp
 *.log
+
+# 助手工作区记忆
+.workbuddy/

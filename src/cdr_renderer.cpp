@@ -743,14 +743,15 @@ public:
             clipStack_.push_back(RectF());
         }
         Xf xf;
+        // 普通组标记要继承外层的段落号与变换，否则 PowerClip 内容里再套一层
+        // 组，里面的图片就丢了 cdr:unit 标记，不会被裁到容器框里
+        if (!xfStack_.empty()) xf = xfStack_.back();
         if (Has(p, "cdr:unit")) xf.unit = (int)Num(p, "cdr:unit", -1.0);
-        else if (Has(p, "cdr:xf-scale")) {
+        if (Has(p, "cdr:xf-scale")) {
             xf.has = true;
             xf.s = (float)Num(p, "cdr:xf-scale", 1.0);
             xf.dx = (float)Num(p, "cdr:xf-dx", 0.0);
             xf.dy = (float)Num(p, "cdr:xf-dy", 0.0);
-        } else if (!xfStack_.empty()) {
-            xf = xfStack_.back();
         }
         xfStack_.push_back(xf);
     }
@@ -2532,6 +2533,11 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
         // PowerClip 裁剪：内容只在容器框内可见（SetClip 按当前世界变换
         // 记录区域，Save/Restore 保证不影响后续图元）
+        if (getenv("CDR_DEBUG_CLIP") && f->unit >= 0)
+            fprintf(stderr, "draw unit=%d kind=%c hasClip=%d asIs=%d inUnit=%d clip=(%.1f,%.1f %.1fx%.1f)\n",
+                    f->unit, f->kind == Fig::Shape ? 's' : f->kind == Fig::Image ? 'i' : 't',
+                    f->hasClip ? 1 : 0, unitAsIs[f->unit] ? 1 : 0, inUnit ? 1 : 0,
+                    unitR.X, unitR.Y, unitR.Width, unitR.Height);
         GraphicsState gs = (clipped || f->hasXf || inUnit) ? g.Save() : GraphicsState();
         if (inUnit) {
             g.SetClip(unitR, CombineModeIntersect);
