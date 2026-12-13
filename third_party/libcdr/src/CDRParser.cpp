@@ -293,9 +293,24 @@ static int parseColourString(const char *colourString, libcdr::CDRColor &colour,
   if (colourPalette)
     colour.m_colorPalette = (unsigned short)(*colourPalette);
 
+  if (getenv("CDR_DEBUG_COLOUR"))
+  {
+    static int sColourN = 0;
+    if (sColourN < 40)
+    {
+      ++sColourN;
+      fprintf(stderr, "[colour] model=%u pal=%u size=%zu text=%s\n",
+              colourModel ? *colourModel : 0, colourPalette ? *colourPalette : 0, val.size(),
+              text.c_str());
+    }
+  }
   if (val.size() >= 5)
   {
     colour.m_colorValue = val[0] | (val[1] << 8) | (val[2] << 16) | (val[3] << 24);
+    if (getenv("CDR_DEBUG_COLOUR"))
+      fprintf(stderr, "[colour] model=%u pal=%u val=%u,%u,%u,%u tint=%u text=%s\n",
+              colourModel ? *colourModel : 0, colourPalette ? *colourPalette : 0, val[0], val[1],
+              val[2], val[3], val[4], text.c_str());
     opacity = 1.0;  // 颜色串末位是「色调百分比」不是透明度，交给下面按白色混合，别当 alpha
   }
   else if (val.size() >= 4)
@@ -3617,8 +3632,45 @@ void libcdr::CDRParser::_resolveColorPalette(libcdr::CDRColor &color)
   unsigned char y = 0;
   unsigned char k = 100;
 
+  // 直接 CMYK（模型 0x02）的颜色也带色调百分比：高 16 位是 tint*256（5120=20%、
+  // 25600=100%）。以前这条路径完全忽略 tint，把小蚁雄兵的 10%~20% 淡青六边形
+  // 画成满色青绿。这里按「向白色混合」还原：各通道 × tint%。
+  if (false && color.m_colorModel == 0x02)
+  {
+  }
+
   unsigned short ix = color.m_colorValue & 0xffff;
   unsigned short tint = (unsigned short)((color.m_colorValue >> 16) & 0xffff);
+  // 直接 CMYK（模型 0x02）的颜色也带色调百分比：高 16 位是 tint*256（5120=20%、
+  // 25600=100%）。以前这条路径完全忽略 tint，把小蚁雄兵的 10%~20% 淡青六边形
+  // 画成满色青绿。这里按「向白色混合」还原：各通道 × tint%。
+  if (getenv("CDR_TINT") && color.m_colorModel == 0x02 && tint > 0 && tint < 25600 &&
+      (tint >> 8) > 0)
+  {
+    const unsigned pct = tint >> 8;
+    // 打包顺序：最高字节是 C，然后是 M、Y，最低是 K
+    unsigned cc = (color.m_colorValue >> 24) & 0xff;
+    unsigned mm = (color.m_colorValue >> 16) & 0xff;
+    unsigned yy = (color.m_colorValue >> 8) & 0xff;
+    unsigned kk = color.m_colorValue & 0xff;
+    cc = cc * pct / 100;
+    mm = mm * pct / 100;
+    yy = yy * pct / 100;
+    kk = kk * pct / 100;
+    color.m_colorValue = (cc << 24) | (mm << 16) | (yy << 8) | kk;
+    if (getenv("CDR_DEBUG_COLOUR"))
+      fprintf(stderr, "[tint] cmyk tint=%u%% -> %u,%u,%u,%u\n", pct, cc, mm, yy, kk);
+  }
+  if (getenv("CDR_DEBUG_COLOUR"))
+  {
+    static int sPalN = 0;
+    if (sPalN < 400)
+    {
+      ++sPalN;
+      fprintf(stderr, "[palette] model=0x%x pal=0x%x ix=%u tint=%u val=0x%x\n",
+              color.m_colorModel, color.m_colorPalette, ix, tint, color.m_colorValue);
+    }
+  }
 
   if (color.m_colorModel == 0x19)
   {
@@ -4032,4 +4084,5 @@ void libcdr::CDRParser::_resolveColorPalette(libcdr::CDRColor &color)
 }
 
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */
+
 
