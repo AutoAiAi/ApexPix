@@ -605,6 +605,10 @@ struct Style
     Color fillColor = Color(255, 0, 0, 0);
     std::vector<GradStop> stops;
     std::vector<BYTE> fillImg;
+    double fillTileW = 0;   // 图案瓦片在文档里的实际尺寸（pt），0 = 用 SVG 的 viewBox
+    double fillTileH = 0;
+    double fillOffX = 0;    // 平铺相位（占瓦片宽/高的比例，0..1）
+    double fillOffY = 0;
     float angle = 0;   // 度
     bool radial = false;
     int stroke = 0;    // 0 无，1 实线，2 虚线
@@ -1140,6 +1144,12 @@ private:
             st.fillImg = DecodeBinaryProp(p, "draw:fill-image");
             ++dbgFillImages;
             dbgFillBytes += (unsigned long)st.fillImg.size();
+            // 图案瓦片的实际尺寸与平铺相位：libcdr 把 Corel 的 tile 尺寸和
+            // fill transform 翻译成 svg:width/height 与 ref-point-x/y
+            if (Has(p, "svg:width")) st.fillTileW = Len(p, "svg:width");
+            if (Has(p, "svg:height")) st.fillTileH = Len(p, "svg:height");
+            if (Has(p, "draw:fill-image-ref-point-x")) st.fillOffX = Len(p, "draw:fill-image-ref-point-x");
+            if (Has(p, "draw:fill-image-ref-point-y")) st.fillOffY = Len(p, "draw:fill-image-ref-point-y");
         }
         if (Has(p, "draw:fill-color")) st.fillColor = ParseColor(Str(p, "draw:fill-color"));
         if (Has(p, "draw:style")) {
@@ -2058,7 +2068,16 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 // Save/Restore 而不是 ResetClip：外层可能还有 PowerClip 裁剪
                 GraphicsState gs = g.Save();
                 g.SetClip(&f.path);
-                if (tileW > 0 && tileH > 0) {
+                if (st.fillTileW > 0 && st.fillTileH > 0) {
+                    // libcdr 给了瓦片的实际尺寸和相位，按它平铺；缺了就退回 viewBox 尺寸
+                    TextureBrush tb(bmp, WrapModeTile);
+                    Matrix m((REAL)(st.fillTileW / (double)bmp->GetWidth()), 0, 0,
+                             (REAL)(st.fillTileH / (double)bmp->GetHeight()),
+                             (REAL)(-st.fillOffX * st.fillTileW),
+                             (REAL)(-st.fillOffY * st.fillTileH));
+                    tb.SetTransform(&m);
+                    g.FillPath(&tb, &f.path);
+                } else if (tileW > 0 && tileH > 0) {
                     // 矢量图案填充：按 viewBox 尺寸当瓷砖平铺，原点对齐到形状外框
                     TextureBrush tb(bmp, WrapModeTile);
                     Matrix m((REAL)(tileW / (double)bmp->GetWidth()), 0, 0,
