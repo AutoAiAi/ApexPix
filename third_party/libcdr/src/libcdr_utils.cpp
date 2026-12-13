@@ -495,13 +495,30 @@ void libcdr::appendCharacters(librevenge::RVNGString &text, std::vector<unsigned
     }
     if (dbcs && pairs > 0)
     {
-      std::vector<uint32_t> ucs4;
-      decodeCodePage(ucs4, &characters[0], characters.size(), 936);
-      if (!ucs4.empty())
+      // 字节顺序不固定：同一份文件里可能是 D6 D0（正序）也可能是 D0 D6（按 UTF-16
+      // 小端写反的）。两种都解一次，挑「解出来的汉字更多」的那个。
+      std::vector<unsigned char> swapped(characters);
+      for (size_t i = 0; i + 1 < swapped.size(); i += 2)
+        std::swap(swapped[i], swapped[i + 1]);
+      unsigned bestScore = 0;
+      std::vector<uint32_t> best;
+      const unsigned char* probes[2] = {&characters[0], &swapped[0]};
+      for (int k = 0; k < 2; ++k)
       {
-        if (getenv("CDR_DEBUG_TEXT"))
-          fprintf(stderr, "[text] dbcs->cp936 chars=%lu\n", (unsigned long)ucs4.size());
-        for (std::vector<uint32_t>::const_iterator iter = ucs4.begin(); iter != ucs4.end(); ++iter)
+        std::vector<uint32_t> ucs4;
+        decodeCodePage(ucs4, probes[k], characters.size(), 936);
+        unsigned cjk = 0;
+        for (size_t i = 0; i < ucs4.size(); ++i)
+          if (ucs4[i] >= 0x4E00 && ucs4[i] <= 0x9FFF) ++cjk;
+        if (cjk > bestScore)
+        {
+          bestScore = cjk;
+          best = ucs4;
+        }
+      }
+      if (!best.empty() && bestScore > 0)
+      {
+        for (std::vector<uint32_t>::const_iterator iter = best.begin(); iter != best.end(); ++iter)
           _appendUCS4(text, *iter);
         return;
       }
