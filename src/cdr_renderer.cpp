@@ -545,8 +545,70 @@ Bitmap* KeyFlatSurround(Bitmap* src)
 }
 
 // CDR 里的位图：先解出来，再尽量还原 Corel 的位图透明
+// libcdr 把位图写成 32 位 BI_RGB 的 BMP（alpha 在第四字节里），而 GDI+ 对
+// BI_RGB 的 32 位 BMP 一律按不透明处理，软边位图就变成一块实色（中国画荷花的
+// 花瓣：607×939 带渐变 alpha，画出来是硬边红块）。这里自己按字节解一遍：
+// 只有「确实存在大比例半透明像素」时才接管，alpha 全 0 / 全 255 的仍走原路径。
+static Bitmap* DecodeDib32Alpha(const std::vector<BYTE>& b)
+{
+    if (_wgetenv(L"CDR_DIB_ALPHA_NO")) return nullptr;
+    if (b.size() < 54 || b[0] != 'B' || b[1] != 'M') return nullptr;
+    if (Rd32(&b[14]) != 40) return nullptr;
+    const int w = (int)(int32_t)Rd32(&b[18]);
+    const int hRaw = (int)(int32_t)Rd32(&b[22]);
+    if (w <= 0 || hRaw == 0 || Rd16(&b[28]) != 32) return nullptr;
+    if (Rd32(&b[30]) != 0) return nullptr;  // 只要 BI_RGB
+    const int h = hRaw < 0 ? -hRaw : hRaw;
+    if ((unsigned long long)w * h > 40ull * 1000 * 1000) return nullptr;
+    const size_t stride = (size_t)w * 4;
+    if (b.size() < 54 + stride * (size_t)h) return nullptr;
+
+    const BYTE* px = &b[54];
+    const size_t n = (size_t)w * (size_t)h;
+    const size_t step = n / 8192 ? n / 8192 : 1;
+    size_t sample = 0, soft = 0, zero = 0, full = 0;
+    for (size_t i = 0; i < n; i += step) {
+        BYTE a = px[i * 4 + 3];
+        ++sample;
+        if (a == 0) ++zero;
+        else if (a >= 250) ++full;
+        else ++soft;
+    }
+    if (sample == 0) return nullptr;
+    const double softFrac = (double)soft / (double)sample;
+    const double zeroFrac = (double)zero / (double)sample;
+    if (_wgetenv(L"CDR_DEBUG_DIB"))
+        fprintf(stderr, "dib32 %dx%d soft=%.1f%% zero=%.1f%% full=%.1f%%\n", w, h,
+                softFrac * 100, zeroFrac * 100, (double)full / (double)sample * 100);
+    // 软边要够多；全 0 的交给下面的「全零 alpha」分支（那种 alpha 是垃圾，不是透明）
+    if (softFrac < 0.02 || zeroFrac > 0.98) return nullptr;
+
+    Bitmap* out = new Bitmap(w, h, PixelFormat32bppPARGB);
+    if (!out || out->GetLastStatus() != Ok) { delete out; return nullptr; }
+    BitmapData od;
+    Rect lock(0, 0, w, h);
+    if (out->LockBits(&lock, ImageLockModeWrite, PixelFormat32bppPARGB, &od) != Ok) {
+        delete out;
+        return nullptr;
+    }
+    for (int y = 0; y < h; ++y) {
+        const BYTE* s = px + (size_t)(hRaw > 0 ? (h - 1 - y) : y) * stride;
+        BYTE* d = (BYTE*)od.Scan0 + (size_t)y * od.Stride;
+        for (int x = 0; x < w; ++x) {
+            const BYTE a = s[x * 4 + 3];
+            d[x * 4 + 0] = (BYTE)((s[x * 4 + 0] * a + 127) / 255);
+            d[x * 4 + 1] = (BYTE)((s[x * 4 + 1] * a + 127) / 255);
+            d[x * 4 + 2] = (BYTE)((s[x * 4 + 2] * a + 127) / 255);
+            d[x * 4 + 3] = a;
+        }
+    }
+    out->UnlockBits(&od);
+    return out;
+}
+
 Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
 {
+    if (Bitmap* dib = DecodeDib32Alpha(b)) return dib;
     Bitmap* img = DecodeImageBytes(b);
     if (!img) return nullptr;
     UINT w = img->GetWidth(), h = img->GetHeight();
@@ -2207,7 +2269,20 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 pgb.SetSurroundColors(surround.data(), &n);
                 g.FillPath(&pgb, &f.path);
             } else {
-                float ang = st.angle * (float)(kPi / 180.0);
+                // GDI+ 的 LinearGradientBrush 角度参数是「度」，不是弧度。
+                // 以前按弧度传（179° 变成 3.12°），所有渐变都退化成近水平方向
+                // （荷花.cdr 的蓝底天幕本该自上而下，画出来成了左右向）。
+                // 另外 CDR 的角度基准与 GDI+ 差 90°：Corel 里 0° 指向正上，
+                // GDI+ 里 0° 指向正右，所以要取 90 - angle（CDR_ANG_OLD=1 可回退）。
+                float ang;
+                if (_wgetenv(L"CDR_ANG_OLD")) {
+                    ang = st.angle;
+                } else {
+                    double a2 = 90.0 - st.angle;
+                    while (a2 < 0) a2 += 360.0;
+                    while (a2 >= 360.0) a2 -= 360.0;
+                    ang = (float)a2;
+                }
                 LinearGradientBrush lgb(bb, cols.front(), cols.back(), ang, TRUE);
                 lgb.SetInterpolationColors(cols.data(), pos.data(), (INT)cols.size());
                 g.FillPath(&lgb, &f.path);
@@ -3450,7 +3525,7 @@ bool CdrDumpFigures(const std::wstring& path, int pageIndex, const std::wstring&
                     (unsigned long)f->st.fillColor.GetGreen(),
                     (unsigned long)f->st.fillColor.GetBlue(), f->st.stops.size());
         if (f->kind == Fig::Shape && !f->st.stops.empty()) {
-            fprintf(df, " g=");
+            fprintf(df, " ang=%.0f rad=%d g=", f->st.angle, f->st.radial ? 1 : 0);
             for (auto& gs : f->st.stops)
                 fprintf(df, "(%.2f,%lu,%lu,%lu)", gs.off, (unsigned long)gs.col.GetRed(),
                         (unsigned long)gs.col.GetGreen(), (unsigned long)gs.col.GetBlue());
