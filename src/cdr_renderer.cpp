@@ -1292,6 +1292,21 @@ private:
             }
         }
         if (Has(p, "svg:fill-rule")) st.evenOdd = (Str(p, "svg:fill-rule") != "nonzero");
+        static int dbgPropsN = 0;
+        if ((getenv("CDR_DUMP_TR") && Has(p, "cdr:tr-start")) ||
+            (getenv("CDR_DUMP_ALL") && dbgPropsN < 10 && Has(p, "draw:fill"))) {
+            if (getenv("CDR_DUMP_ALL")) ++dbgPropsN;
+            RVNGPropertyList::Iter it(p);
+            fprintf(stderr, "[props] ");
+            for (; it.next();) {
+                const char* k = it.key();
+                const RVNGProperty* v = it();
+                if (!k || !v) continue;
+                if (strstr(k, "binary")) { fprintf(stderr, "%s=<bin> ", k); continue; }
+                fprintf(stderr, "%s=%s ", k, v->getStr().cstr());
+            }
+            fprintf(stderr, "\n");
+        }
         if (getenv("CDR_DUMP_PROPS2") && st.fill == 2) {
             RVNGPropertyList::Iter it(p);
             for (; it.next();)
