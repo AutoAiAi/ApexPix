@@ -58,6 +58,10 @@ public:
   //   canvas 和页面对象框对不上，得靠容器框来认领页面
   std::map<unsigned, CDRBox> m_dryClptFrames;
   std::map<unsigned, std::vector<CDRBox> > m_dryPageObjectBoxes;
+  // - clpt spnd -> 容器对象的 spnd（页面对象），用于直接查它的框
+  std::map<unsigned, unsigned> m_dryClptOwnerSpnd;
+  // - page -> (对象 spnd -> 框)，页面对象的框按 spnd 索引
+  std::map<unsigned, std::map<unsigned, CDRBox> > m_dryPageObjBySpnd;
 
   // collector functions
   void collectPage(unsigned level) override;
@@ -125,6 +129,7 @@ private:
   CDRFillStyle m_currentFillStyle;
   CDRLineStyle m_currentLineStyle;
   unsigned m_spnd;
+  unsigned m_lastPlainSpnd; // 最近一个页面对象（非 clpt 内容）的 spnd
   unsigned m_currentObjectLevel, m_currentGroupLevel, m_currentVectLevel, m_currentPageLevel, m_currentStyleId;
   CDRImage m_currentImage;
   const std::vector<CDRTextLine> *m_currentText;

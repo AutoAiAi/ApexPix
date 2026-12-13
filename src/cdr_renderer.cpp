@@ -2018,6 +2018,55 @@ void DrawImageFigAt(Graphics& g, const Fig& f, const RectF& dest)
     delete img;
 }
 
+// PowerClip 里的图片：按容器框 cover 之后，手工把超出的部分裁掉——直接依赖
+// Graphics::SetClip 在这类文件上会被后面的变换带偏（照片糊出框、压到正文上），
+// 所以这里只画「框与目标矩形的交集」，源图按比例取对应那一块。
+void DrawImageCoverClipped(Graphics& g, const Fig& f, const RectF& clip)
+{
+    RectF dest = CoverIntoClip(f.ix, f.iy, f.iw, f.ih, clip);
+    RectF vis;
+    RectF::Intersect(vis, dest, clip);
+    if (vis.Width <= 0 || vis.Height <= 0 || dest.Width <= 0 || dest.Height <= 0)
+        return;
+    Bitmap* img = DecodeCdrImage(f.img);
+    if (!img) return;
+    const REAL iw = (REAL)img->GetWidth();
+    const REAL ih = (REAL)img->GetHeight();
+    if (iw <= 0 || ih <= 0) { delete img; return; }
+    const REAL sx = (vis.X - dest.X) / dest.Width * iw;
+    const REAL sy = (vis.Y - dest.Y) / dest.Height * ih;
+    const REAL sw = vis.Width / dest.Width * iw;
+    const REAL sh = vis.Height / dest.Height * ih;
+    if (getenv("CDR_DEBUG_CLIP"))
+        fprintf(stderr,
+                "imgclip dest=(%.1f,%.1f %.1fx%.1f) clip=(%.1f,%.1f %.1fx%.1f) "
+                "vis=(%.1f,%.1f %.1fx%.1f)\n",
+                dest.X, dest.Y, dest.Width, dest.Height, clip.X, clip.Y, clip.Width, clip.Height,
+                vis.X, vis.Y, vis.Width, vis.Height);
+    g.DrawImage(img, vis, sx, sy, sw, sh, UnitPixel);
+    delete img;
+}
+
+// 已经是目标矩形（内容已按容器框缩放/平移）的图片，再裁到容器框范围内
+void DrawImageClippedAt(Graphics& g, const Fig& f, const RectF& dest, const RectF& clip)
+{
+    if (dest.Width <= 0 || dest.Height <= 0) return;
+    RectF vis;
+    RectF::Intersect(vis, dest, clip);
+    if (vis.Width <= 0 || vis.Height <= 0) return;
+    Bitmap* img = DecodeCdrImage(f.img);
+    if (!img) return;
+    const REAL iw = (REAL)img->GetWidth();
+    const REAL ih = (REAL)img->GetHeight();
+    if (iw <= 0 || ih <= 0) { delete img; return; }
+    const REAL sx = (vis.X - dest.X) / dest.Width * iw;
+    const REAL sy = (vis.Y - dest.Y) / dest.Height * ih;
+    const REAL sw = vis.Width / dest.Width * iw;
+    const REAL sh = vis.Height / dest.Height * ih;
+    g.DrawImage(img, vis, sx, sy, sw, sh, UnitPixel);
+    delete img;
+}
+
 bool ReadAll(const std::wstring& path, std::vector<unsigned char>& out)
 {
     FILE* f = _wfopen(path.c_str(), L"rb");
@@ -2249,6 +2298,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     std::map<int, RectF> unitSrc;     // 段号 → 内容包围盒
     std::map<int, bool> unitAsIs;     // 内容坐标本就落在页面里，按原坐标画
     std::map<int, bool> unitSkip;
+    // 配到内容的容器形状本身不再绘制：Corel 里 PowerClip 的容器只显示内容，
+    // 容器自己的填充（这里是一块白底）不能盖在照片上面。
+    std::set<const Fig*> containerFigs;
     if (!unitBox.empty()) {
         // 页面在“内容坐标”里的范围：这个文件一页里并排放着两块展架底板，
         // 所以先把所有“页面底色块”收集起来，再按每段内容的中心判断它属于
@@ -2276,7 +2328,12 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         double minArea = (double)view.Width * view.Height * 0.012;
         for (auto& f : painter.figs()) {
             if (f->page != pageIndex || f->unit >= 0) continue;
-            if (f->kind != Fig::Shape || f->hasClip || f->st.fill != 0) continue;
+            if (f->kind != Fig::Shape || f->hasClip) continue;
+            // 容器是矩形框（Corel 的 PowerClip 框/占位框）。字形、图标这些
+            // 复杂路径不是容器：这里要求顶点数很少，避免把大号数字的白色
+            // 字腔当成框，把照片塞到文字区上面。
+            if (f->path.GetPointCount() > 8) continue;
+            if (f->st.stroke != 0) continue;
             if (f->st.opacity < 0.10f) continue;
             RectF b;
             if (f->path.GetBounds(&b) != Ok) continue;
@@ -2320,15 +2377,25 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             unitFrame[pr.uid] = fb;
             unitSrc[pr.uid] = unitBox[pr.uid];
             unitAsIs[pr.uid] = true;
+            if (cands[pr.fi]->st.fill != 0)
+                containerFigs.insert(cands[pr.fi]);
             if (getenv("CDR_DEBUG_CLIP"))
                 fprintf(stderr, "unit %d -> frame=(%.0f,%.0f %.0fx%.0f) overlap=%.2f\n", pr.uid, fb.X,
                         fb.Y, fb.Width, fb.Height, pr.r);
         }
         // 没有空框可配的（整页通栏那张，Corel 里是直接裁到版心），
-        // 退一步裁到它所在的那块展架底板，至少不糊出页面
+        // 退一步裁到它所在的那块展架底板，至少不糊出页面。
+        // 只有“大面积内容”（通栏照片这种，占页面三成以上）才走这条兜底；
+        // 小块内容找不到容器时宁可不画，也不要糊到正文上面。
         for (auto& kv : unitBox) {
             if (doneUnit[kv.first]) continue;
             RectF sb = kv.second;
+            if (pageCSArea > 0 && (double)sb.Width * sb.Height < pageCSArea * 0.28) {
+                if (getenv("CDR_DEBUG_CLIP"))
+                    fprintf(stderr, "unit %d skipped (no container, area %.0f)\n", kv.first,
+                            (double)sb.Width * sb.Height);
+                continue;
+            }
             // 挑包含内容中心且重叠最多的那块底板
             const RectF* bestPg = nullptr;
             double bestA = 0;
@@ -2499,6 +2566,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         int myIdx = d.idx;
         if (!onlyList.empty() && !idxInList(onlyList, myIdx)) continue;
         if (idxInList(hideList, myIdx)) continue;
+        if (containerFigs.count(f)) continue; // 容器形状让位给照片
         // 图片没带裁剪框、但页面上有与之完全重合的容器形状（CorelDRAW 里
         // “把图片放进框”的老做法），按容器形状裁一刀，否则图片四角会糊出框外
         RectF effectiveClip;
@@ -2516,29 +2584,40 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         bool inUnit = false;
         RectF unitR;
         float unitS = 1, unitDx = 0, unitDy = 0;
-        if (f->unit >= 0 && f->hasClip) {
-            // libcdr 已经给了准确的裁剪框（铰链板这类内容与页面同空间的
-            // PowerClip），按原逻辑画即可
-        } else if (f->unit >= 0 && unitAsIs[f->unit]) {
-            // 内容坐标已经对：只裁到容器框，不缩放
+        if (f->unit >= 0) {
+            // PowerClip 内容：一律按容器框「cover 缩放 + 裁到框内」来画。
+            // 框优先用 libcdr 给的裁剪框；没有就用渲染侧配出来的容器框。
+            RectF fb;
+            bool haveFb = false;
             auto fi = unitFrame.find(f->unit);
-            if (fi != unitFrame.end()) {
-                unitR = fi->second;
-                inUnit = true;
+            if (fi != unitFrame.end() && fi->second.Width > 0 && fi->second.Height > 0) {
+                fb = fi->second;
+                haveFb = true;
             }
-            clipped = false;
-        } else if (f->unit >= 0) {
-            auto fi = unitFrame.find(f->unit);
-            if (fi == unitFrame.end()) continue;   // 没找到合适的框，不画，免得更乱
-            const RectF& fb = fi->second;
-            const RectF& sb = unitSrc[f->unit];
-            unitS = std::max((float)fb.Width / (float)sb.Width,
-                             (float)fb.Height / (float)sb.Height);
-            unitDx = (float)fb.X - (float)sb.X * unitS;
-            unitDy = (float)fb.Y - (float)sb.Y * unitS;
+            // 渲染侧没配到框时，才用 libcdr 给的裁剪框；而且要求它不比这段
+            // 内容大太多——这个文件里 libcdr 会把上一段内容的画布当成下一段
+            // 的容器框，直接信它会把小图放大到正文上。
+            if (!haveFb && f->hasClip && f->clip.Width > 0 && f->clip.Height > 0) {
+                auto si0 = unitBox.find(f->unit);
+                const double ca = si0 != unitBox.end()
+                                      ? (double)si0->second.Width * si0->second.Height : 0.0;
+                const double fa = (double)f->clip.Width * f->clip.Height;
+                if (ca <= 0.0 || fa <= ca * 3.0) {
+                    fb = f->clip;
+                    haveFb = true;
+                }
+            }
+            if (!haveFb) continue;   // 没框不画，免得更乱
+            auto si = unitBox.find(f->unit);
+            if (si != unitBox.end() && si->second.Width > 0 && si->second.Height > 0) {
+                unitS = std::max((float)fb.Width / si->second.Width,
+                                 (float)fb.Height / si->second.Height);
+                unitDx = (float)fb.X - (float)si->second.X * unitS;
+                unitDy = (float)fb.Y - (float)si->second.Y * unitS;
+            }
             unitR = fb;
             inUnit = true;
-            clipped = false;
+            clipped = false;   // 内容用 DrawImageClippedAt/变换自己裁
         }
         // PowerClip 裁剪：内容只在容器框内可见（SetClip 按当前世界变换
         // 记录区域，Save/Restore 保证不影响后续图元）
@@ -2548,9 +2627,10 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                     f->hasClip ? 1 : 0, unitAsIs[f->unit] ? 1 : 0, inUnit ? 1 : 0,
                     unitR.X, unitR.Y, unitR.Width, unitR.Height);
         GraphicsState gs = (clipped || f->hasXf || inUnit) ? g.Save() : GraphicsState();
-        if (inUnit) {
+        const bool unitImage = (inUnit && f->kind == Fig::Image);
+        if (inUnit && !unitImage) {
             g.SetClip(unitR, CombineModeIntersect);
-        } else if (clipped) {
+        } else if (!inUnit && clipped) {
             if (clipShape) {
                 GraphicsPath* cp = clipShape->path.Clone();
                 if (cp) {
@@ -2564,12 +2644,12 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 g.SetClip(effectiveClip, CombineModeIntersect);
             }
         }
-        // PowerClip 内容自成坐标时，先按页面坐标设好裁剪，再把内容缩放/平移
-        // 铺进容器框（裁剪在 SetClip 时已换算到设备空间，不受后续变换影响）
-        if (inUnit) {
+        // PowerClip 内容自成坐标时，把内容整体缩放/平移铺进容器框。图片不参与
+        // 这一步（它自己按目标矩形画），形状和文字则靠变换 + 上面的裁剪落位。
+        if (inUnit && !unitImage) {
             Matrix xm(unitS, 0, 0, unitS, unitDx, unitDy);
             g.MultiplyTransform(&xm);
-        } else if (f->hasXf) {
+        } else if (!inUnit && f->hasXf) {
             Matrix xm(f->xfS, 0, 0, f->xfS, f->xfDx, f->xfDy);
             g.MultiplyTransform(&xm);
         }
@@ -2579,8 +2659,12 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             case Fig::Image:
                 // PowerClip 容器内的图片按容器框 cover 居中显示（否则只有原始尺寸
                 // 的左上角露在框里，看起来像没嵌入）
-                if (clipped && effectiveClip.Width > 0 && effectiveClip.Height > 0)
-                    DrawImageFigAt(g, *f, CoverIntoClip(f->ix, f->iy, f->iw, f->ih, effectiveClip));
+                if (unitImage) {
+                    RectF dest((float)f->ix * unitS + unitDx, (float)f->iy * unitS + unitDy,
+                               (float)f->iw * unitS, (float)f->ih * unitS);
+                    DrawImageClippedAt(g, *f, dest, unitR);
+                } else if (clipped && effectiveClip.Width > 0 && effectiveClip.Height > 0)
+                    DrawImageCoverClipped(g, *f, effectiveClip);
                 else
                     DrawImageFig(g, *f);
                 if (getenv("CDR_DEBUG_CLIP")) {

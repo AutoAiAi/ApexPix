@@ -92,12 +92,61 @@ static double clptContainerScore(const CDRBox &canvas, const CDRBox &box)
 static void computeClptPageAssignment(CDRParserState &ps,
                                       const std::map<unsigned, CDRBox> &canvases,
                                       const std::map<unsigned, CDRBox> &owners,
-                                      const std::map<unsigned, std::vector<CDRBox> > &pageObjectBoxes)
+                                      const std::map<unsigned, std::vector<CDRBox> > &pageObjectBoxes,
+                                      const std::map<unsigned, unsigned> &ownerSpnds,
+                                      const std::map<unsigned, std::map<unsigned, CDRBox> > &pageObjBySpnd)
 {
   unsigned lastPage = 0;
   for (const auto &canvasIter : canvases)
   {
     const CDRBox &canvas = canvasIter.second;
+    // 最可靠的一条：clpt 的容器对象 spnd 已经记下来了，它在某页的框就是
+    // 裁剪区（Corel 里图片正好裁在这个框内）。有就直接用，不做几何猜。
+    auto osIter = ownerSpnds.find(canvasIter.first);
+    if (osIter != ownerSpnds.end() && osIter->second)
+    {
+      int hitPage = -1;
+      CDRBox hitBox;
+      double hitAspect = 1e9;
+      const double canvasAspect0 =
+          canvas.getHeight() > 0.0 ? canvas.getWidth() / canvas.getHeight() : 0.0;
+      for (const auto &spIter : pageObjBySpnd)
+      {
+        auto boxIter = spIter.second.find(osIter->second);
+        if (boxIter == spIter.second.end())
+          continue;
+        const CDRBox &box = boxIter->second;
+        if (box.getWidth() <= 0.0 || box.getHeight() <= 0.0)
+          continue;
+        if (spIter.first >= ps.m_pages.size())
+          continue;
+        const CDRPage &page3 = ps.m_pages[spIter.first];
+        const double pageArea3 = page3.width * page3.height;
+        if (pageArea3 > 0.0 && box.getWidth() * box.getHeight() > 0.6 * pageArea3)
+          continue; // 页面底板，不是容器
+        const double aspect3 = box.getWidth() / box.getHeight();
+        const double d3 = canvasAspect0 > 0.0 ? fabs(log(aspect3 / canvasAspect0)) : 0.0;
+        if (hitPage < 0 || d3 < hitAspect)
+        {
+          hitPage = (int)spIter.first;
+          hitBox = box;
+          hitAspect = d3;
+        }
+      }
+      if (hitPage >= 0)
+      {
+        ps.m_clptPage[canvasIter.first] = (unsigned)hitPage;
+        ps.m_clptFrame[canvasIter.first] = hitBox;
+        lastPage = (unsigned)hitPage;
+        if (getenv("CDR_DEBUG_VECT"))
+          fprintf(stderr,
+                  "[clpt] owner-spnd spnd=%u owner=%u page=%u frame=(%.3f,%.3f)-(%.3f,%.3f)\n",
+                  canvasIter.first, osIter->second, (unsigned)hitPage, hitBox.getMinX(),
+                  hitBox.getMinY(), hitBox.getMinX() + hitBox.getWidth(),
+                  hitBox.getMinY() + hitBox.getHeight());
+        continue;
+      }
+    }
     // 内容画布和页面对象常常不在同一个坐标系（有的文件 clpt 内容是一套
     // 小数值），先按画布试；对不上再用容器对象框（页面坐标）认领。
     auto ownerIter = owners.find(canvasIter.first);
@@ -453,7 +502,9 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
           dryParser.parseRecords(input.get());
           computeClptPageAssignment(ps, dryCollector.m_dryClptCanvases,
                                     dryCollector.m_dryClptFrames,
-                                    dryCollector.m_dryPageObjectBoxes);
+                                    dryCollector.m_dryPageObjectBoxes,
+                                    dryCollector.m_dryClptOwnerSpnd,
+                                    dryCollector.m_dryPageObjBySpnd);
           if (ps.m_clptPage.empty() && getenv("CDR_CLPT_FORCE"))
           {
             // 实验开关：对不上页面时也强行挂到第 1 页，看看 clpt 里到底有什么

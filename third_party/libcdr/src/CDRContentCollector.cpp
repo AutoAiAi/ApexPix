@@ -118,7 +118,7 @@ libcdr::CDRContentCollector::CDRContentCollector(libcdr::CDRParserState &ps, lib
                                                  bool reverseOrder)
   : m_painter(painter), m_isDocumentStarted(false), m_isPageProperties(false), m_isPageStarted(false),
     m_ignorePage(false), m_page(ps.m_pages[0]), m_pageIndex(0), m_currentFillStyle(), m_currentLineStyle(),
-    m_spnd(0), m_currentObjectLevel(0), m_currentGroupLevel(0), m_currentVectLevel(0), m_currentPageLevel(0),
+    m_spnd(0), m_lastPlainSpnd(0), m_currentObjectLevel(0), m_currentGroupLevel(0), m_currentVectLevel(0), m_currentPageLevel(0),
     m_currentStyleId(0), m_currentImage(), m_currentText(nullptr), m_currentBBox(), m_currentTextBox(), m_currentPath(),
     m_currentTransforms(), m_fillTransforms(), m_polygon(), m_isInPolygon(false), m_isInSpline(false),
     m_outputElementsStack(nullptr), m_contentOutputElementsStack(), m_fillOutputElementsStack(),
@@ -1517,7 +1517,11 @@ void libcdr::CDRContentCollector::collectBBox(double x0, double y0, double x1, d
   {
     // Dry run: remember the bounding boxes of the page objects; they are
     // used to assign each PowerClip canvas to its page.
-    m_dryPageObjectBoxes[m_pageIndex ? m_pageIndex - 1 : 0].push_back(bBox);
+    const unsigned pageKey = m_pageIndex ? m_pageIndex - 1 : 0;
+    m_dryPageObjectBoxes[pageKey].push_back(bBox);
+    // 同时按对象 spnd 索引：clpt 的容器对象就是它，直接把框取出来最准
+    if (m_lastPlainSpnd)
+      m_dryPageObjBySpnd[pageKey][m_lastPlainSpnd] = bBox;
   }
   m_currentBBox = bBox;
 }
@@ -1528,6 +1532,8 @@ void libcdr::CDRContentCollector::collectSpnd(unsigned spnd)
     fprintf(stderr, "[vect] spnd=%u vectLevel=%u obj=%u grp=%zu page=%u\n", spnd,
             m_currentVectLevel, m_currentObjectLevel, m_groupLevels.size(),
             m_currentPageLevel);
+  if (!m_currentVectLevel)
+    m_lastPlainSpnd = spnd; // 页面对象，clpt 内容的容器就在这类对象里
   if (m_currentVectLevel && !m_spnd)
   {
     m_spnd = spnd;
@@ -1535,6 +1541,7 @@ void libcdr::CDRContentCollector::collectSpnd(unsigned spnd)
     {
       // 记下容器对象的框（页面坐标），用来认领页面/裁剪区
       m_dryClptFrames[spnd] = m_currentBBox;
+      m_dryClptOwnerSpnd[spnd] = m_lastPlainSpnd;
       if (getenv("CDR_DEBUG_VECT"))
         fprintf(stderr, "[clpt] owner id=%u box=(%.3f,%.3f)-(%.3f,%.3f)\n", spnd,
                 m_currentBBox.getMinX(), m_currentBBox.getMinY(),
@@ -1656,7 +1663,12 @@ void libcdr::CDRContentCollector::collectVectorPattern(unsigned id, const librev
 void libcdr::CDRContentCollector::collectArtisticText(double x, double y)
 {
   m_currentTextBox = CDRBox(x, y, x, y);
-  m_currentBBox.m_w *= 2.0;
+  // 美术字（单行文字）的宽度曾经被乘 2 —— 那是早期为了不让文字被裁而加的
+  // 经验补偿，结果文本框宽度正好是 CorelDRAW 的两倍（实测：“产品齐全”
+  // 本程序 521.7 单位 vs Corel 260.9）。默认按文件里的真实宽度走，
+  // 需要旧行为时置 CDR_ARTTEXT_KEEP2=1。
+  if (getenv("CDR_ARTTEXT_KEEP2"))
+    m_currentBBox.m_w *= 2.0;
   std::map<unsigned, std::vector<CDRTextLine> >::const_iterator iter = m_ps.m_texts.find(m_spnd);
   if (iter != m_ps.m_texts.end())
     m_currentText = &(iter->second);
