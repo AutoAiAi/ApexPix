@@ -2639,9 +2639,13 @@ bool CdrDumpFigures(const std::wstring& path, int pageIndex, const std::wstring&
                 idx++, f->kind == Fig::Shape ? "shape" : f->kind == Fig::Image ? "image" : "text",
                 fb.X, fb.Y, fb.Width, fb.Height, f->st.fill, f->st.fillImg.size(), f->st.stroke,
                 f->st.opacity);
+        fprintf(df, " xf=%d s=%.4f dx=%.1f dy=%.1f unit=%d", f->hasXf ? 1 : 0, f->xfS, f->xfDx,
+                f->xfDy, f->unit);
         if (f->kind == Fig::Image)
             fprintf(df, " rot=%.1f mx=%d my=%d bytes=%zu", f->rotate, f->mirrorX ? 1 : 0,
                     f->mirrorY ? 1 : 0, f->img.size());
+        if (f->kind == Fig::Shape)
+            fprintf(df, " pts=%d", f->path.GetPointCount());
         if (f->kind == Fig::Shape)
             fprintf(df, " col=%lu,%lu,%lu stops=%zu",
                     (unsigned long)f->st.fillColor.GetRed(),
