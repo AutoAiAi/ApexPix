@@ -440,6 +440,14 @@ void libcdr::appendCharacters(librevenge::RVNGString &text, std::vector<unsigned
   if (!charset && !characters.empty())
     charset = getEncoding(&characters[0], characters.size());
 
+  if (getenv("CDR_DEBUG_TEXT"))
+  {
+    fprintf(stderr, "[text] charset=0x%02x len=%lu bytes=", charset, (unsigned long)characters.size());
+    for (size_t i = 0; i < characters.size() && i < 12; ++i)
+      fprintf(stderr, "%02x ", characters[i]);
+    fprintf(stderr, "\n");
+  }
+
   if (charset == 0x02) // SYMBOL
   {
     uint32_t ucs4Character = 0;
@@ -466,6 +474,39 @@ void libcdr::appendCharacters(librevenge::RVNGString &text, std::vector<unsigned
 {
   if (characters.empty())
     return;
+
+  // CDR 5/6 里部分远东文字是按双字节代码页（GBK/Big5）原样存的，若当 UTF-16
+  // 解就会把「D6 D0」读成一个码点 U+D6D0，显示成韩文般的乱码（区徽.cdr 的
+  // 「中华人民共和国」就是这样）。这里先按双字节特征判断：一对字节都落在
+  // DBCS 的合法区间时才走代码页解码。
+  {
+    size_t pairs = 0;
+    bool dbcs = true;
+    for (size_t i = 0; i + 1 < characters.size(); i += 2)
+    {
+      const unsigned char b0 = characters[i];
+      const unsigned char b1 = characters[i + 1];
+      if (b0 < 0x81 || b0 > 0xFE || b1 < 0x40 || b1 > 0xFE)
+      {
+        dbcs = false;
+        break;
+      }
+      ++pairs;
+    }
+    if (dbcs && pairs > 0)
+    {
+      std::vector<uint32_t> ucs4;
+      decodeCodePage(ucs4, &characters[0], characters.size(), 936);
+      if (!ucs4.empty())
+      {
+        if (getenv("CDR_DEBUG_TEXT"))
+          fprintf(stderr, "[text] dbcs->cp936 chars=%lu\n", (unsigned long)ucs4.size());
+        for (std::vector<uint32_t>::const_iterator iter = ucs4.begin(); iter != ucs4.end(); ++iter)
+          _appendUCS4(text, *iter);
+        return;
+      }
+    }
+  }
 
   std::vector<uint32_t> ucs4;
   decodeUtf16Le(ucs4, &characters[0], characters.size());

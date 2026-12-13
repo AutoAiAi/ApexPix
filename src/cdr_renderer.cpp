@@ -568,6 +568,48 @@ std::wstring Utf8ToWide(const char* s){    if (!s || !*s) return std::wstring();
     return w;
 }
 
+// 老版 CDR 里有些中文是按 GBK 双字节原样存的，libcdr 若把它当 UTF-16 读，
+// 就变成「每个字节对成一个码点」的乱码：GBK 的 D6 D0（中）→ U+D6D0（훐），
+// 整句显示成韩文。这里按同样的规则反推回字节，用 936 代码页重解一次。
+// 只在「非 ASCII 字符全部落在韩文音节区」时动手，避免误伤真正的中文。
+static std::wstring RepairDbcsMojibake(const std::wstring& w)
+{
+    if (w.empty()) return w;
+    bool anyHangul = false;
+    for (size_t i = 0; i < w.size(); ++i)
+    {
+        const unsigned cp = (unsigned)w[i];
+        if (cp < 0x80) continue;
+        if (cp >= 0xAC00 && cp <= 0xD7A3) { anyHangul = true; continue; }
+        return w;                       // 有别的非 ASCII 字符，不像这种乱码
+    }
+    if (!anyHangul) return w;
+
+    std::string bytes;
+    bytes.reserve(w.size() * 2);
+    for (size_t i = 0; i < w.size(); ++i)
+    {
+        const unsigned cp = (unsigned)w[i];
+        if (cp < 0x80) { bytes.push_back((char)cp); continue; }
+        const unsigned char lead = (unsigned char)(cp >> 8);
+        const unsigned char trail = (unsigned char)(cp & 0xFF);
+        if (lead < 0x81 || lead > 0xFE || trail < 0x40 || trail > 0xFE)
+            return w;
+        bytes.push_back((char)lead);
+        bytes.push_back((char)trail);
+    }
+    const int n = MultiByteToWideChar(936, 0, bytes.c_str(), (int)bytes.size(), nullptr, 0);
+    if (n <= 0) return w;
+    std::wstring out((size_t)n, L'\0');
+    if (MultiByteToWideChar(936, 0, bytes.c_str(), (int)bytes.size(), &out[0], n) <= 0)
+        return w;
+    for (size_t i = 0; i < out.size(); ++i)
+        if (out[i] == 0xFFFD) return w;  // 解不出来就别换
+    if (getenv("CDR_DEBUG_TEXT"))
+        fwprintf(stderr, L"[text] repair dbcs: %ls -> %ls\n", w.c_str(), out.c_str());
+    return out;
+}
+
 std::string WideToUtf8(const std::wstring& w)
 {
     if (w.empty()) return std::string();
@@ -1083,7 +1125,7 @@ public:
     {
         if (!active_) return;
         TextRun r = span_;
-        r.text = Utf8ToWide(t.cstr());
+        r.text = RepairDbcsMojibake(Utf8ToWide(t.cstr()));
         if (!r.text.empty()) cur_.runs.push_back(r);
     }
     void insertSpace() override
@@ -2547,6 +2589,30 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
 
     // ---- 取景范围：页面框优先；内容完全跑到页面外时退回内容包围盒 ----
     RectF pageR(0, 0, (REAL)painter.pageW(pageIndex), (REAL)painter.pageH(pageIndex));
+
+    // 整页位图当背景：老版 CDR 的位图常被 libcdr 排到最后、画在最上层，把整幅
+    // 设计盖掉（聆听.cdr 的水面照片盖住了大提琴与紫色底）。面积 ≥ 85% 页面的
+    // 位图挪到最底层，跟 Corel 里「背景图在下、图形在上」的常规叠放一致。
+    if (!getenv("CDR_NO_BG_FIRST")) {
+        auto& v = painter.figs();
+        std::vector<std::unique_ptr<Fig>> bg, rest;
+        const double pageArea = (double)pageR.Width * pageR.Height;
+        for (auto& fp : v) {
+            if (fp->page == pageIndex && fp->kind == Fig::Image && fp->iw > 0 && fp->ih > 0 &&
+                (double)fp->iw * fp->ih >= pageArea * 0.85)
+                bg.push_back(std::move(fp));
+            else
+                rest.push_back(std::move(fp));
+        }
+        if (!bg.empty()) {
+            v.clear();
+            for (auto& b : bg) v.push_back(std::move(b));
+            for (auto& r : rest) v.push_back(std::move(r));
+            if (getenv("CDR_DEBUG"))
+                fprintf(stderr, "cdr-bg: moved %lu page-covering image(s) to back\n",
+                        (unsigned long)bg.size());
+        }
+    }
 
     // 实体内容（非文本）的包围盒。文本框 libcdr 常给得比实际文字大得多
     // （一个 553pt 的框实际文字只占面板宽），先把实体内容框出来，
