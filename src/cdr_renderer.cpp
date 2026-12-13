@@ -1157,6 +1157,9 @@ private:
             if (Has(p, "svg:height")) st.fillTileH = Len(p, "svg:height");
             if (Has(p, "draw:fill-image-ref-point-x")) st.fillOffX = Len(p, "draw:fill-image-ref-point-x");
             if (Has(p, "draw:fill-image-ref-point-y")) st.fillOffY = Len(p, "draw:fill-image-ref-point-y");
+            // 有些「位图填充」libcdr 只给出 draw:fill=solid + 一张图（球体的
+            // 红色渐变瓦片就是这种），按图填而不是平涂近黑色
+            if (st.fill == 1 && !st.fillImg.empty()) st.fill = 3;
         }
         if (Has(p, "draw:fill-color")) st.fillColor = ParseColor(Str(p, "draw:fill-color"));
         if (Has(p, "draw:style")) {
@@ -1997,7 +2000,7 @@ void DrawShapeFig(Graphics& g, Fig& f)
         return st.trA + (st.trB - st.trA) * p;
     };
 
-    if (st.fill == 1) {
+    if (st.fill == 1 && st.fillImg.empty()) {
         Color c = st.fillColor;
         float a = ramp ? rampAlpha(0.5f) : st.opacity;
         if (a < 1.0f)
@@ -2046,8 +2049,9 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 g.FillPath(&lgb, &f.path);
             }
         }
-    } else if (st.fill == 3 && !st.fillImg.empty()) {
-        // 框内图片 / PowerClip：位图作为形状填充，裁到路径范围内绘制。
+    } else if (!st.fillImg.empty()) {
+        // 位图填充。libcdr 有时只给 draw:fill=solid + 一张图（球体的红色渐变
+        // 瓦片就是这样），也有只给位图不给 fill 类型的，凡是有图就按图填。
         // CDR_FILLIMG_DUMP=<目录> 时把原始字节落盘，便于查为什么解不出来
         if (const wchar_t* dd = _wgetenv(L"CDR_FILLIMG_DUMP")) {
             static int dumpN = 0;
