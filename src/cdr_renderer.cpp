@@ -3386,6 +3386,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
         if (clipped || f->hasXf || inUnit) g.Restore(gs);
     }
+    // 白色相框「整页快照逐框贴」试过：Corel 的每个格子是同一幅画的不同取景/缩放，
+    // 逐框贴同一张整页快照会把 16 格贴成一模一样的小图（暗恋天使 26.5 -> 32.4），
+    // 而每格的取景参数 libcdr 并不导出。所以这里不做复制，只保留上面「不画框」的处理。
     g.ResetTransform();
 
     out.w = devW;
