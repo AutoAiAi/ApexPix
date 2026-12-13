@@ -484,7 +484,10 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
     retVal = stylesParser.parseRecords(input.get());
     if (ps.m_pages.empty())
       retVal = false;
-    if (retVal && contentVersion >= 1600)
+    // 老版（裸 RIFF，无 content/ 目录）同样可能有 clpt 内容没人消费：北国风情画
+    // 的 13 段底纹/照片就是这种。dry-run 通路本来只对 X6+ 开，这里对老版也开
+    // （CDR_CLPT_OLD_OFF=1 可关）。
+    if (retVal && (contentVersion >= 1600 || !getenv("CDR_CLPT_OLD_OFF")))
     {
       // CDR X6+ files can store PowerClip (clpt) content that is never
       // referenced by a fill style of type 10; libcdr would silently drop
@@ -513,6 +516,12 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
           CDRContentCollector dryCollector(ps, nullptr);
           CDRParser dryParser(dataStreams, &dryCollector);
           dryParser.parseRecords(input.get());
+          if (getenv("CDR_DEBUG_VECT"))
+            fprintf(stderr, "[clpt] dry canvases=%lu frames=%lu ownerSpnds=%lu pageObjs=%lu\n",
+                    (unsigned long)dryCollector.m_dryClptCanvases.size(),
+                    (unsigned long)dryCollector.m_dryClptFrames.size(),
+                    (unsigned long)dryCollector.m_dryClptOwnerSpnd.size(),
+                    (unsigned long)dryCollector.m_dryPageObjBySpnd.size());
           computeClptPageAssignment(ps, dryCollector.m_dryClptCanvases,
                                     dryCollector.m_dryClptFrames,
                                     dryCollector.m_dryPageObjectBoxes,
@@ -529,6 +538,8 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
         }
         catch (...)
         {
+          if (getenv("CDR_DEBUG_VECT"))
+            fprintf(stderr, "[clpt] dry-run threw, canvases dropped\n");
           ps.m_clptPage.clear();
         }
         ps.m_clptDryRun = false;
@@ -558,3 +569,5 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
 }
 
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */
+
+

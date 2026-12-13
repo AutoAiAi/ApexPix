@@ -63,6 +63,24 @@ libcdr 在非 direct 模式下遇到「在 vect 里、但没挂到 clpt」的图
 效果：暗恋天使 46.9 → 26.5（矢量画完整露出来）；全量 avg 19.61 → 19.33，其余 72 张分数完全不变。
 仍差的 26 分来自「Corel 每个格子里都是一份完整的画」——我们只画了一份、按页大小铺开，缺 12 次重复。
 
+## PowerClip（clpt）在老版文件里的真实结构（本轮调查结论）
+
+北国风情画.cdr 是裸 RIFF 老格式，走的是 CDRDocument::parse 的 ersion 分支（不是 X6+ 那条带 dry-run 的分支），所以针对 X6 的「dry-run 算 canvas → 分配到页 → 直绘」通路对它根本不生效。
+
+打开 CDR_DEBUG_TRAFO + CDR_DEBUG_VECT 看到的事实：
+
+- 整个文件只有 **一个** LIST clpt（level=3，长 144KB），不是「每个容器一个」；
+- 里面依次是 13 个带 spnd 的对象，各自被 libcdr 转成内联 SVG（174–5648 字节）存进 m_vects，canvasSet=0；
+- 这 13 段的坐标是容器局部空间（-4.56,-5.18)-(5.17,4.23 这种，约合厘米），而容器对象本身的框（页面坐标）在这个大 list 开头拿不到——m_currentBBox 此刻是空的。
+
+也就是说：**内容有、坐标是相对的、容器框缺**。三样里缺最后一样，所以要么打通「对象 → 自己的框」的采集（在 clpt 内每个对象收尾时记一次 bbox），要么让 libcdr 直接输出 clpt 的容器 spnd。两条都要动 collectObject/collectSpnd 的生命周期，风险不小，本轮先把脚手架做好并默认关闭：
+
+- CDRCollector::m_pendingClpt（解析器在 LIST clpt 前置位）+ CDRContentCollector::m_vectIsClpt / m_clptFrameGuess；
+- CDR_CLPT_FRAME=1 时按 m_clptFrame（容器框，页面坐标）把未被 10 号填充引用的 vect 内容贴回页面；
+- CDR_CLPT_IMG=1 保留旧的「按 canvas 贴」行为，供对照。
+
+**本轮实测：73 张分数不变（avg 16.87）**，说明这些通路在当前语料上既没有收益也没有破坏；真正的修复需要下一步在 clpt 内按对象采集 bbox。
+
 ## 渐变方向修正（本轮，最大单项收益）
 
 `LinearGradientBrush` 的角度参数是**度**，代码一直按弧度传（179° 变成 3.12°），并且 CDR 的角度基准是「0° 指向正上」、GDI+ 是「0° 指向正右」，少了一次 90° 换算。两条叠加的结果：**所有渐变填充都被画成近水平**。改成本次 `ang = 90 - angle`（度）后：透明圆按钮 44.0 -> 10.9、水晶球 35.3 -> 9.5、瓶 26.8 -> 7.8、荷花 25.6 -> 6.6、金黄色的滋味 27.6 -> 15.2、包装盒 6.3 -> 3.0；全量 avg 18.58 -> 16.87。代价是三张小幅回退（eye 11.3 -> 13.2、妈妈说 10.2 -> 10.9、花语寄情 8.4 -> 9.0），净收益远大于，暂不做个案特判。`CDR_ANG_OLD=1` 可回退旧行为。
@@ -129,6 +147,7 @@ libcdr 在非 direct 模式下遇到「在 vect 里、但没挂到 clpt」的图
 - 落框：`CDR_CLPT_FORCE` `CDR_CLPT_IMG` `CDR_CLPT_SVG` `CDR_UNIT_FIT` `CDR_UNIT_RAW`
   `CDR_UNIT_SHAPES`（允许纯矢量段落框）`CDR_UNIT_INSIDE`（允许页内段落框）`CDR_ORPHAN_OFF`（关孤立段机制）`CDR_WHITEBOX_ON`（关白色相框抑制）
 - 兜底：`CDR_NO_DISP_FALLBACK` `CDR_DISP_ONLY`（强制用内嵌缩略图铺满整页）`CDR_NO_BG_FIRST`
+
 
 
 

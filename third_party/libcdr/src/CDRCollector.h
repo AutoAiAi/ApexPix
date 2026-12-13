@@ -91,6 +91,8 @@ public:
   virtual void collectObject(unsigned level) = 0;
   virtual void collectGroup(unsigned level) = 0;
   virtual void collectVect(unsigned level) = 0;
+  // 解析器在进入 clpt 列表前置位，收集器据此知道这段内容属于 PowerClip
+  bool m_pendingClpt = false;
   virtual void collectOtherList() = 0;
   virtual void collectPath(const CDRPath &path) = 0;
   virtual void collectLevel(unsigned level) = 0;
@@ -132,3 +134,4 @@ public:
 
 #endif /* __CDRCOLLECTOR_H__ */
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */
+

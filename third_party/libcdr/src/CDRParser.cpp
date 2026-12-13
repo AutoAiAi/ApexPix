@@ -759,6 +759,7 @@ bool libcdr::CDRParser::parseRecord(librevenge::RVNGInputStream *input, const st
       }
       else if (listType == CDR_FOURCC_vect || listType == CDR_FOURCC_clpt)
       {
+        m_collector->m_pendingClpt = (listType == CDR_FOURCC_clpt);
         m_collector->collectVect(level);
         if (getenv("CDR_DEBUG_TRAFO"))
           fprintf(stderr, "[list] %s level=%u len=%u\n",
@@ -4031,3 +4032,4 @@ void libcdr::CDRParser::_resolveColorPalette(libcdr::CDRColor &color)
 }
 
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */
+

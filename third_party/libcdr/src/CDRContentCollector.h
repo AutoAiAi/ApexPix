@@ -160,6 +160,9 @@ private:
   bool m_vectCanvasSet;
   CDRBox m_vectCanvas;
   unsigned m_clptAssignedPage;
+  bool m_vectIsClpt;
+  CDRBox m_clptFrameGuess;
+  bool m_clptFrameGuessSet;
   bool m_clptHasClip;
   double m_clptClipX, m_clptClipY, m_clptClipW, m_clptClipH;
   // 内容画布 → 容器框 的缩放/平移（有些文件的 clpt 内容自成一套小坐标）
@@ -175,3 +178,4 @@ private:
 
 #endif /* __CDRCOLLECTOR_H__ */
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */
+

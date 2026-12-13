@@ -125,7 +125,7 @@ libcdr::CDRContentCollector::CDRContentCollector(libcdr::CDRParserState &ps, lib
     m_outputElementsQueue(nullptr), m_contentOutputElementsQueue(), m_fillOutputElementsQueue(),
     m_groupLevels(), m_groupTransforms(), m_splineData(), m_fillOpacity(1.0), m_fillTrStart(1.0), m_fillTrEnd(1.0), m_reverseOrder(reverseOrder),
     m_vectCanvasSet(false), m_vectCanvas(), m_clptAssignedPage((unsigned)-1),
-    m_clptHasClip(false), m_clptClipX(0.0), m_clptClipY(0.0), m_clptClipW(0.0), m_clptClipH(0.0),
+    m_vectIsClpt(false), m_clptFrameGuess(), m_clptFrameGuessSet(false), m_clptHasClip(false), m_clptClipX(0.0), m_clptClipY(0.0), m_clptClipW(0.0), m_clptClipH(0.0),
     m_clptDeferred(),
     m_ps(ps)
 {
@@ -246,20 +246,36 @@ void libcdr::CDRContentCollector::_endPage()
     }
     m_orphanUnits.clear();
   }
-  if (m_painter && getenv("CDR_CLPT_IMG"))
+  if (m_painter && getenv("CDR_CLPT_FRAME"))
   {
     // PowerClip（以及其它没有被 10 号填充引用的 vect 内容）：libcdr 已经把它
-    // 转成一份内联 SVG 存在 m_vects 里，但页面没有任何消费者。这里按它的画布框
-    // 当作一张图片贴回页面，至少把内容画出来。
+    // 转成一份内联 SVG 存在 m_vects 里，但页面没有任何消费者。这里按容器框
+    // （m_clptFrame，页面坐标）把它当一张图片贴回页面——老版文件没有 canvas
+    // 记录，以前按 canvas 贴会落到页面左上、尺寸也不对。
+    // CDR_CLPT_IMG=1 时连没有容器框的也按原 canvas 贴（旧行为，供对照）。
+    const bool paintAll = getenv("CDR_CLPT_IMG") != nullptr;
     for (auto &vectIter : m_ps.m_vects)
     {
       if (m_ps.m_usedVectIds.count(vectIter.first))
         continue;
-      auto boxIter = m_ps.m_vectBoxes.find(vectIter.first);
-      if (boxIter == m_ps.m_vectBoxes.end())
-        continue;
-      const CDRBox &box = boxIter->second;
-      if (box.getWidth() <= 0 || box.getHeight() <= 0)
+      CDRBox box;
+      bool haveBox = false;
+      auto frameIter = m_ps.m_clptFrame.find(vectIter.first);
+      if (frameIter != m_ps.m_clptFrame.end() && frameIter->second.getWidth() > 0.0 &&
+          frameIter->second.getHeight() > 0.0)
+      {
+        box = frameIter->second;
+        haveBox = true;
+      }
+      else if (paintAll)
+      {
+        auto boxIter = m_ps.m_vectBoxes.find(vectIter.first);
+        if (boxIter == m_ps.m_vectBoxes.end())
+          continue;
+        box = boxIter->second;
+        haveBox = box.getWidth() > 0 && box.getHeight() > 0;
+      }
+      if (!haveBox)
         continue;
       librevenge::RVNGPropertyList props;
       props.insert("svg:x", box.getMinX());
@@ -325,6 +341,20 @@ void libcdr::CDRContentCollector::collectVect(unsigned level)
   if (getenv("CDR_DEBUG_VECT"))
     fprintf(stderr, "[vect] start level=%u obj=%u grp=%zu page=%u\n", level,
             m_currentObjectLevel, m_groupLevels.size(), m_currentPageLevel);
+  // clpt 列表紧跟在它的容器对象后面，此刻 m_currentBBox 就是容器框（页面坐标）。
+  // 记下来当作这段内容的落框位置——老版文件没有 canvas 记录，全靠它。
+  m_vectIsClpt = m_pendingClpt;
+  m_pendingClpt = false;
+  m_clptFrameGuessSet = false;
+  if (m_vectIsClpt && m_currentBBox.getWidth() > 0.0 && m_currentBBox.getHeight() > 0.0)
+  {
+    m_clptFrameGuess = m_currentBBox;
+    m_clptFrameGuessSet = true;
+    if (getenv("CDR_DEBUG_VECT"))
+      fprintf(stderr, "[clpt] guess frame=(%.1f,%.1f %.1fx%.1f)\n", m_clptFrameGuess.getMinX(),
+              m_clptFrameGuess.getMinY(), m_clptFrameGuess.getWidth(),
+              m_clptFrameGuess.getHeight());
+  }
   m_currentVectLevel = level;
   m_outputElementsStack = &m_fillOutputElementsStack;
   m_outputElementsQueue = &m_fillOutputElementsQueue;
@@ -877,6 +907,10 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
         librevenge::RVNGBinaryData output((const unsigned char *)header, strlen(header));
         output.append((const unsigned char *)svgOutput[0].cstr(), strlen(svgOutput[0].cstr()));
         m_ps.m_vects[m_spnd] = output;
+        // 老版文件没有 canvas 记录，用容器框兜底，页面收尾时按这个框把内容贴回去
+        if (m_clptFrameGuessSet && getenv("CDR_CLPT_FRAME") &&
+            m_ps.m_clptFrame.find(m_spnd) == m_ps.m_clptFrame.end())
+          m_ps.m_clptFrame[m_spnd] = m_clptFrameGuess;
         // 记下这份内容的画布框（页面/画布坐标），页面收尾时用来把「没有任何
         // 10 号填充引用过」的 PowerClip 内容当图片贴回页面
         m_ps.m_vectBoxes[m_spnd] = CDRBox(m_page.offsetX, m_page.offsetY,
@@ -1799,4 +1833,6 @@ void libcdr::CDRContentCollector::collectStyleId(unsigned styleId)
 }
 
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */
+
+
 
