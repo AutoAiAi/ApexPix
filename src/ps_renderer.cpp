@@ -8,6 +8,7 @@
 
 #include <windows.h>
 #include <gdiplus.h>
+#include <zlib.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -1466,6 +1467,150 @@ bool FindBoundingBox(const std::string& src, double bb[4]) {
 
 }  // namespace
 
+// ---------------- 预处理：把内联图像数据变成普通字符串 ----------------
+// Illustrator/Corel 导出的 EPS 把位图放进 %%BeginBinary…%%EndBinary（二进制）或
+// <~ … ~>（ASCII85），再由 image 的 datasrc 过程用 currentfile 一边读一边喂。
+// 本解释器没有文件流对象，所以先把这些数据段解码成十六进制串就地内联，
+// 再把 "w h bits { … currentfile … } image" 里的过程换成这个字符串——
+// 栈顺序天然正确，后面的 image 就能像读普通字符串一样拿到位图。
+
+static bool A85Decode(const std::string& in, std::vector<uint8_t>& out) {
+    unsigned int acc = 0;
+    int cnt = 0;
+    out.clear();
+    for (size_t i = 0; i < in.size(); ++i) {
+        char c = in[i];
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f') continue;
+        if (c == '~') break;
+        if (c == 'z') {
+            if (cnt) return false;
+            out.insert(out.end(), 4, 0);
+            continue;
+        }
+        if (c < '!' || c > 'u') return false;
+        acc = acc * 85u + (unsigned int)(c - '!');
+        if (++cnt == 5) {
+            out.push_back((uint8_t)(acc >> 24));
+            out.push_back((uint8_t)(acc >> 16));
+            out.push_back((uint8_t)(acc >> 8));
+            out.push_back((uint8_t)acc);
+            acc = 0;
+            cnt = 0;
+        }
+    }
+    if (cnt) {
+        if (cnt == 1) return false;
+        for (int k = cnt; k < 5; ++k) acc = acc * 85u + 84u;
+        for (int k = 0; k < cnt - 1; ++k) out.push_back((uint8_t)(acc >> (24 - 8 * k)));
+    }
+    return !out.empty();
+}
+
+static std::string HexOf(const std::vector<uint8_t>& d) {
+    std::string s;
+    s.reserve(d.size() * 2 + 2);
+    s.push_back('<');
+    for (size_t i = 0; i < d.size(); ++i) {
+        static const char* kHex = "0123456789abcdef";
+        s.push_back(kHex[d[i] >> 4]);
+        s.push_back(kHex[d[i] & 15]);
+    }
+    s.push_back('>');
+    return s;
+}
+
+static size_t MatchBrace(const std::string& s, size_t open) {
+    int depth = 0;
+    for (size_t i = open; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '{') {
+            ++depth;
+        } else if (c == '}') {
+            if (--depth == 0) return i;
+        } else if (c == '%') {
+            while (i < s.size() && s[i] != '\n') ++i;
+        } else if (c == '(') {  // 跳过字符串，避免里面的括号干扰
+            int d = 1;
+            ++i;
+            while (i < s.size() && d > 0) {
+                if (s[i] == '\\') {
+                    ++i;
+                } else if (s[i] == '(') {
+                    ++d;
+                } else if (s[i] == ')') {
+                    --d;
+                }
+                ++i;
+            }
+            --i;
+        }
+    }
+    return std::string::npos;
+}
+
+static void InlinePsImageData(std::string& src) {
+    // 1) %%BeginBinary … %%EndBinary → 十六进制串（原来是整体拒绝，位图会缺）
+    size_t p = 0;
+    while ((p = src.find("%%BeginBinary", p)) != std::string::npos) {
+        size_t ls = src.find('\n', p);
+        if (ls == std::string::npos) break;
+        size_t ds = ls + 1;
+        size_t de = src.find("%%EndBinary", ds);
+        if (de == std::string::npos) break;
+        std::vector<uint8_t> bytes(src.begin() + ds, src.begin() + de);
+        while (!bytes.empty() && (bytes.back() == '\r' || bytes.back() == '\n')) bytes.pop_back();
+        std::string hex = HexOf(bytes);
+        size_t ee = src.find('\n', de);
+        if (ee == std::string::npos) ee = src.size() - 1;
+        src.replace(p, ee - p + 1, hex);
+        p += hex.size();
+    }
+
+    // 2) <~ … ~> ASCII85 → 十六进制串
+    p = 0;
+    while ((p = src.find("<~", p)) != std::string::npos) {
+        size_t e = src.find("~>", p);
+        if (e == std::string::npos) break;
+        std::vector<uint8_t> bytes;
+        if (!A85Decode(src.substr(p + 2, e - p - 2), bytes)) {
+            p = e + 2;
+            continue;
+        }
+        std::string hex = HexOf(bytes);
+        src.replace(p, e + 2 - p, hex);
+        p += hex.size();
+    }
+
+    // 3) "… { … currentfile … } image  <数据>"：把过程换成数据串，删掉 image 后面的数据
+    p = 0;
+    while ((p = src.find('{', p)) != std::string::npos) {
+        size_t b = MatchBrace(src, p);
+        if (b == std::string::npos) break;
+        std::string body = src.substr(p, b - p + 1);
+        if (body.find("currentfile") == std::string::npos) {
+            p = b + 1;
+            continue;
+        }
+        size_t im = src.find("image", b);
+        if (im == std::string::npos || im - b > 64) {  // 过程后面跟着的不是 image，放过
+            p = b + 1;
+            continue;
+        }
+        size_t q = im + 5;
+        while (q < src.size() && isspace((unsigned char)src[q])) ++q;
+        if (q >= src.size() || src[q] != '<') {
+            p = b + 1;
+            continue;
+        }
+        size_t gt = src.find('>', q);
+        if (gt == std::string::npos) break;
+        std::string hex = src.substr(q, gt - q + 1);
+        src.erase(q, gt - q + 1);              // 先删后面的数据段（在 p 之后，不影响 p）
+        src.replace(p, b - p + 1, hex);        // 再用数据串顶替过程
+        p += hex.size();
+    }
+}
+
 bool DecodePsFile(const std::wstring& path, DIB32& out, int maxDim) {
     out = DIB32();
     PsTrace("ps: enter size-file\n");
@@ -1477,9 +1622,9 @@ bool DecodePsFile(const std::wstring& path, DIB32& out, int maxDim) {
 
     std::string src((const char*)raw.data(), raw.size());
     if (src.compare(0, 4, "%!PS") != 0 && src.find("%!PS") == std::string::npos) return false;
-    // 含二进制/压缩数据的 EPS：不再整体拒绝。矢量部分照常解释，图像流读不到就缺一张图，
-    // 比直接退回系统缩略图（常常是空白）要好。真正的过滤流在 image 里按可用数据尽力解。
-    if (src.find("%%BeginBinary") != std::string::npos) return false;
+    // 含二进制/压缩软数据的 EPS 不再整体拒绝：先把内联图像数据解码成十六进制串，
+    // 让矢量和位图都能画；解不干净的流最多缺一张图，比整体退回系统缩略图好。
+    InlinePsImageData(src);
     // 可打印比例过低说明是二进制
     size_t printable = 0, sample = std::min<size_t>(src.size(), 65536);
     for (size_t i = 0; i < sample; ++i) {
