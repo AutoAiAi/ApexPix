@@ -1190,6 +1190,22 @@ private:
             st.stops.push_back(s0);
             st.stops.push_back(s1);
         }
+        // 老版 CDR 的 fountain fill 里经常出现「两个色标颜色完全相同」的情况
+        // （色标表没被解析出来，留下的默认黑色）。这种填充在 Corel 里其实等价于
+        // 纯色填充，颜色取 draw:fill-color，照默认黑色画会把整只钟盘涂黑。
+        if (st.fill == 2 && st.stops.size() >= 2) {
+            bool same = true;
+            for (size_t i = 1; i < st.stops.size(); ++i)
+                if (st.stops[i].col.GetValue() != st.stops[0].col.GetValue()) { same = false; break; }
+            if (same) {
+                st.fill = 1;
+                bool fBlack = st.fillColor.GetRed() == 0 && st.fillColor.GetGreen() == 0 &&
+                              st.fillColor.GetBlue() == 0;
+                if (fBlack && !(st.stops[0].col.GetRed() == 0 && st.stops[0].col.GetGreen() == 0 &&
+                                st.stops[0].col.GetBlue() == 0))
+                    st.fillColor = st.stops[0].col;
+            }
+        }
 
         if (Has(p, "draw:stroke")) {
             std::string s = Str(p, "draw:stroke");
