@@ -432,6 +432,9 @@ bool libcdr::CDRParser::parseWaldo(librevenge::RVNGInputStream *input)
         double v4 = readFixedPoint(input);
         double v5 = readFixedPoint(input) / 1000.0;
         trafo = CDRTransform(v0, v1, v2, v3, v4, v5);
+        if (getenv("CDR_DEBUG_TRAFO"))
+          fprintf(stderr, "[trafo] rec=%u more=%u v=(%.4f %.4f %.4f %.4f %.4f %.4f)\n",
+                  record.id, moreDataID, v0, v1, v2, v3, v4, v5);
       }
       records1[record.id] = WaldoRecordType1(record.id, next, previous, child, parent, flags, x0, y0, x1, y1, trafo);
     }

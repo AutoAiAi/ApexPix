@@ -2411,7 +2411,11 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         // 内容基本落在页面里 → 按页面取景（和 CorelDRAW 的打印区域一致）；
         // 内容明显跑到页面外（libcdr 坐标偏移，或对象散在画板各处）→ 按内容取景，
         // 否则会得到一张白纸。
-        bool typical = (contArea <= pageArea * 1.5) && (interArea >= contArea * 0.5);
+        // 判据只看「内容与页面的重叠占页面多大」：以前还要求内容面积不超过页面
+        // 1.5 倍，导致一个跑到页外的散件就把整页撑成横向长条（机器猫的内容框被
+        // x=1602 的散件拉到 1618pt 宽，页面才 595pt）。散件本来就被页面边界裁掉，
+        // 不该影响取景。
+        bool typical = (inter.Width > 0 && inter.Height > 0 && interArea >= pageArea * 0.15);
         view = typical ? pageR : contentB;
     }
     if (view.Width <= 0 || view.Height <= 0) view = (hasContent ? contentB : pageR);
