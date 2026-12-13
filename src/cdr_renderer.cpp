@@ -2586,12 +2586,13 @@ void ApplyCdrPreviewFallback(const std::wstring& path, DIB32& out)
     if (getenv("CDR_NO_DISP_FALLBACK")) return;
     if (out.w <= 0 || out.h <= 0 || out.bits.empty()) return;
     double ink = DibInkRatio(out);
+    const bool force = getenv("CDR_DISP_ONLY") != nullptr;
     // 只有「几乎白纸」才兜底：正常文件墨迹远高于 2%
-    if (ink >= 0.02) return;
+    if (!force && ink >= 0.02) return;
     CdrDispImg pv;
     if (!LoadCdrDisp(path, pv)) return;
     double pvInk = DibInkRatio(out, &pv.rgb, pv.w, pv.h);
-    if (pvInk < 0.10) return;
+    if (!force && pvInk < 0.10) return;
     if (getenv("CDR_DEBUG_DISP"))
         fprintf(stderr, "[disp] fallback ink=%.3f previewInk=%.3f %dx%d -> %dx%d\n", ink, pvInk,
                 pv.w, pv.h, out.w, out.h);
