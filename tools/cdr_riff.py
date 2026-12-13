@@ -20,8 +20,11 @@ class Ctx:
 
 def load(path):
     ctx = Ctx()
-    z = zipfile.ZipFile(path)
-    names = z.namelist()
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        z = None  # 老版（X3 及以前）是裸 RIFF，不是 ZIP 容器
+    names = z.namelist() if z else []
     ctx.zipnames = names
     main = None
     for cand in ("content/riffData.cdr", "content/root.dat"):
@@ -32,7 +35,7 @@ def load(path):
         main = open(path, 'rb').read()
     ctx.main = main
     ctx.streams = []
-    if "content/dataFileList.dat" in names:
+    if z and "content/dataFileList.dat" in names:
         lst = z.read("content/dataFileList.dat").decode('latin1')
         files = [s for s in lst.split('\n') if s.strip()]
         for i, f in enumerate(files):
