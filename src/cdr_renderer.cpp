@@ -3156,6 +3156,62 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     // 照片之上。所以一旦这张页面有落框的 PowerClip 内容，就按「底板 → 内容
     // → 其余图元」三遍画，否则保持文件里的原始次序。
     gCdrPageArea = (double)view.Width * (double)view.Height;
+    // 白色相框（PowerClip 容器）：一页上有 ≥4 个尺寸完全相同、纯白带描边、没有
+    // 图案填充的矩形，且它们的并集覆盖页面一半以上——Corel 里这些是「把同一幅画
+    // 裁进每个格子」的容器，libcdr 把它们当成实体白块画，把底下的矢量内容全盖住
+    // （暗恋天使的 12 个 92×131 白框就是这样）。这里按容器处理：不画它们本身。
+    std::set<const Fig*> whiteFrames;
+    {
+        struct WBox { const Fig* f; RectF b; };
+        std::vector<WBox> whites;
+        for (auto& f : painter.figs()) {
+            if (f->page != pageIndex || f->unit >= 0 || f->kind != Fig::Shape) continue;
+            if (f->st.fill != 1) continue;
+            if (!f->st.fillImg.empty()) continue;
+            Color c = f->st.fillColor;
+            if (c.GetR() < 246 || c.GetG() < 246 || c.GetB() < 246) continue;
+            if (f->st.opacity < 0.9f) continue;
+            RectF b;
+            if (f->path.GetBounds(&b) != Ok) continue;
+            if (b.Width <= 0 || b.Height <= 0) continue;
+            whites.push_back(WBox{f.get(), b});
+        }
+        if (whites.size() >= 4) {
+            // 按尺寸分组，取最大的一组
+            std::map<std::pair<int, int>, std::vector<WBox> > groups;
+            for (auto& w : whites) {
+                int gw = (int)floor(w.b.Width + 0.5), gh = (int)floor(w.b.Height + 0.5);
+                if (gw <= 0 || gh <= 0) continue;
+                groups[std::make_pair(gw, gh)].push_back(w);
+            }
+            const std::vector<WBox>* best = nullptr;
+            double unionArea = 0;
+            for (auto& g : groups) {
+                if (g.second.size() < 4) continue;
+                // 并集面积用「按行/列去重的网格」估算：直接算外接框面积
+                double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+                for (auto& w : g.second) {
+                    x0 = std::min(x0, (double)w.b.X);
+                    y0 = std::min(y0, (double)w.b.Y);
+                    x1 = std::max(x1, (double)(w.b.X + w.b.Width));
+                    y1 = std::max(y1, (double)(w.b.Y + w.b.Height));
+                }
+                double ua = (x1 - x0) * (y1 - y0);
+                if (ua > unionArea && g.second.size() > (best ? best->size() : 0)) {
+                    unionArea = ua;
+                    best = &g.second;
+                }
+            }
+            if (best && gCdrPageArea > 0 && unionArea >= gCdrPageArea * 0.50 &&
+                !getenv("CDR_WHITEBOX_ON")) {
+                for (auto& w : *best) whiteFrames.insert(w.f);
+                if (getenv("CDR_DEBUG_CLIP"))
+                    fprintf(stderr, "whitebox n=%d size=%dx%d union=%.0f\n", (int)best->size(),
+                            (int)floor(best->front().b.Width + 0.5),
+                            (int)floor(best->front().b.Height + 0.5), unionArea);
+            }
+        }
+    }
     struct DFig { const Fig* f; int idx; };
     std::vector<DFig> order;
     int drawIdx = 0;
@@ -3191,6 +3247,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         if (!onlyList.empty() && !idxInList(onlyList, myIdx)) continue;
         if (idxInList(hideList, myIdx)) continue;
         if (containerFigs.count(f)) continue; // 容器形状让位给照片
+        if (whiteFrames.count(f)) continue;   // 白色 PowerClip 相框：露出底下的内容
         // 图片没带裁剪框、但页面上有与之完全重合的容器形状（CorelDRAW 里
         // “把图片放进框”的老做法），按容器形状裁一刀，否则图片四角会糊出框外
         RectF effectiveClip;
