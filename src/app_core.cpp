@@ -628,13 +628,8 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
     // 「允许打开多个看图窗口」关闭时：单实例，把文件转给已开的窗口
-    // 但命令行模式（缩略图、导出 PNG、dump 等）不能被转交：那样会把参数塞给
-    // 已经开着的窗口、自己的活儿一件也不干，还会静默返回成功。
-    const bool cliMode = cmdLine &&
-        (wcsncmp(cmdLine, L"--thumb-png ", 12) == 0 ||
-         wcsncmp(cmdLine, L"--cdr-dump ", 11) == 0);
     LoadSettings();
-    if (!cfg_.multiWindow && !cliMode) {
+    if (!cfg_.multiWindow) {
         CreateMutexW(nullptr, FALSE, L"Local\\DoubaoImageViewerSingle");
         if (GetLastError() == ERROR_ALREADY_EXISTS) {
             HWND other = FindWindowW(L"DoubaoImageViewer", nullptr);

@@ -44,9 +44,6 @@ long dbgGraphicImages = 0;
 long dbgFillImages = 0;
 unsigned long dbgFillBytes = 0;
 bool dbgText = false;
-// 「有 draw:fill-image 就按位图填充」的开关，CDR_NO_FILLIMG_UPGRADE=1 退回平涂
-// （用来 A/B 核对这条规则对别的文件有没有副作用）
-bool g_fillImgFill = (getenv("CDR_NO_FILLIMG_UPGRADE") == nullptr);
 
 // ------------------------------------------------------------------ 属性读取
 // 把所有长度统一换算成 pt（1pt = 1/72 inch），GDI+ 内部用 UnitPoint 正好对齐
@@ -568,48 +565,6 @@ std::wstring Utf8ToWide(const char* s){    if (!s || !*s) return std::wstring();
     return w;
 }
 
-// 老版 CDR 里有些中文是按 GBK 双字节原样存的，libcdr 若把它当 UTF-16 读，
-// 就变成「每个字节对成一个码点」的乱码：GBK 的 D6 D0（中）→ U+D6D0（훐），
-// 整句显示成韩文。这里按同样的规则反推回字节，用 936 代码页重解一次。
-// 只在「非 ASCII 字符全部落在韩文音节区」时动手，避免误伤真正的中文。
-static std::wstring RepairDbcsMojibake(const std::wstring& w)
-{
-    if (w.empty()) return w;
-    bool anyHangul = false;
-    for (size_t i = 0; i < w.size(); ++i)
-    {
-        const unsigned cp = (unsigned)w[i];
-        if (cp < 0x80) continue;
-        if (cp >= 0xAC00 && cp <= 0xD7A3) { anyHangul = true; continue; }
-        return w;                       // 有别的非 ASCII 字符，不像这种乱码
-    }
-    if (!anyHangul) return w;
-
-    std::string bytes;
-    bytes.reserve(w.size() * 2);
-    for (size_t i = 0; i < w.size(); ++i)
-    {
-        const unsigned cp = (unsigned)w[i];
-        if (cp < 0x80) { bytes.push_back((char)cp); continue; }
-        const unsigned char lead = (unsigned char)(cp >> 8);
-        const unsigned char trail = (unsigned char)(cp & 0xFF);
-        if (lead < 0x81 || lead > 0xFE || trail < 0x40 || trail > 0xFE)
-            return w;
-        bytes.push_back((char)lead);
-        bytes.push_back((char)trail);
-    }
-    const int n = MultiByteToWideChar(936, 0, bytes.c_str(), (int)bytes.size(), nullptr, 0);
-    if (n <= 0) return w;
-    std::wstring out((size_t)n, L'\0');
-    if (MultiByteToWideChar(936, 0, bytes.c_str(), (int)bytes.size(), &out[0], n) <= 0)
-        return w;
-    for (size_t i = 0; i < out.size(); ++i)
-        if (out[i] == 0xFFFD) return w;  // 解不出来就别换
-    if (getenv("CDR_DEBUG_TEXT"))
-        fwprintf(stderr, L"[text] repair dbcs: %ls -> %ls\n", w.c_str(), out.c_str());
-    return out;
-}
-
 std::string WideToUtf8(const std::wstring& w)
 {
     if (w.empty()) return std::string();
@@ -1125,7 +1080,7 @@ public:
     {
         if (!active_) return;
         TextRun r = span_;
-        r.text = RepairDbcsMojibake(Utf8ToWide(t.cstr()));
+        r.text = Utf8ToWide(t.cstr());
         if (!r.text.empty()) cur_.runs.push_back(r);
     }
     void insertSpace() override
@@ -1204,7 +1159,7 @@ private:
             if (Has(p, "draw:fill-image-ref-point-y")) st.fillOffY = Len(p, "draw:fill-image-ref-point-y");
             // 有些「位图填充」libcdr 只给出 draw:fill=solid + 一张图（球体的
             // 红色渐变瓦片就是这种），按图填而不是平涂近黑色
-            
+            if (st.fill == 1 && !st.fillImg.empty()) st.fill = 3;
         }
         if (Has(p, "draw:fill-color")) st.fillColor = ParseColor(Str(p, "draw:fill-color"));
         if (Has(p, "draw:style")) {
@@ -1334,21 +1289,6 @@ private:
             }
         }
         if (Has(p, "svg:fill-rule")) st.evenOdd = (Str(p, "svg:fill-rule") != "nonzero");
-        static int dbgPropsN = 0;
-        if ((getenv("CDR_DUMP_TR") && Has(p, "cdr:tr-start")) ||
-            (getenv("CDR_DUMP_ALL") && dbgPropsN < 10 && Has(p, "draw:fill"))) {
-            if (getenv("CDR_DUMP_ALL")) ++dbgPropsN;
-            RVNGPropertyList::Iter it(p);
-            fprintf(stderr, "[props] ");
-            for (; it.next();) {
-                const char* k = it.key();
-                const RVNGProperty* v = it();
-                if (!k || !v) continue;
-                if (strstr(k, "binary")) { fprintf(stderr, "%s=<bin> ", k); continue; }
-                fprintf(stderr, "%s=%s ", k, v->getStr().cstr());
-            }
-            fprintf(stderr, "\n");
-        }
         if (getenv("CDR_DUMP_PROPS2") && st.fill == 2) {
             RVNGPropertyList::Iter it(p);
             for (; it.next();)
@@ -2060,10 +2000,7 @@ void DrawShapeFig(Graphics& g, Fig& f)
         return st.trA + (st.trB - st.trA) * p;
     };
 
-    // 小尺寸曲线 + 小瓦片才算「球体的红色渐变瓦片」这类伪 solid 位图填充
-    bool upgradeImg = g_fillImgFill && st.fill == 1 && !st.fillImg.empty() &&
-                      f.path.GetPointCount() >= 15 && shapeBB.Width <= 60 && shapeBB.Height <= 60;
-    if (st.fill == 1 && !upgradeImg) {
+    if (st.fill == 1 && st.fillImg.empty()) {
         Color c = st.fillColor;
         float a = ramp ? rampAlpha(0.5f) : st.opacity;
         if (a < 1.0f)
@@ -2112,7 +2049,7 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 g.FillPath(&lgb, &f.path);
             }
         }
-    } else if (!st.fillImg.empty() && (st.fill == 3 || upgradeImg)) {
+    } else if (!st.fillImg.empty()) {
         // 位图填充。libcdr 有时只给 draw:fill=solid + 一张图（球体的红色渐变
         // 瓦片就是这样），也有只给位图不给 fill 类型的，凡是有图就按图填。
         // CDR_FILLIMG_DUMP=<目录> 时把原始字节落盘，便于查为什么解不出来
@@ -2377,176 +2314,6 @@ bool LoadCdrPainter(const std::wstring& path, std::shared_ptr<CdrPainter>& out)
 
 } // namespace
 
-// ============================================================ 缩略图兜底
-// CDR 文件自带的 DISP 缩略图（老版是 96x96 8bpp 调色板图）。libcdr 还不支持
-// 网状填充、透视立体化等效果，这类文件的矢量解析结果几乎是白纸；此时用
-// 文件自带的缩略图铺满页面，至少让用户看到内容。CDR_NO_DISP_FALLBACK=1 关闭。
-namespace {
-
-struct CdrDispImg {
-    int w = 0, h = 0;
-    std::vector<BYTE> rgb;  // 3 字节/像素
-};
-
-bool LoadCdrDisp(const std::wstring& path, CdrDispImg& img)
-{
-    std::vector<unsigned char> bytes;
-    if (!ReadAll(path, bytes) || bytes.size() < 64) return false;
-    size_t off = 12;
-    while (off + 8 <= bytes.size()) {
-        const unsigned char* id = bytes.data() + off;
-        unsigned size = 0;
-        memcpy(&size, bytes.data() + off + 4, 4);
-        if (memcmp(id, "DISP", 4) == 0 && off + 8 + 44 <= bytes.size()) {
-            unsigned bpp = 0, hdr = 0, w = 0, h = 0, compSize = 0, colors = 0;
-            unsigned short planes = 0, bits = 0;
-            memcpy(&bpp, bytes.data() + off + 8, 4);
-            memcpy(&hdr, bytes.data() + off + 12, 4);
-            memcpy(&w, bytes.data() + off + 16, 4);
-            memcpy(&h, bytes.data() + off + 20, 4);
-            memcpy(&planes, bytes.data() + off + 24, 2);
-            memcpy(&bits, bytes.data() + off + 26, 2);
-            memcpy(&compSize, bytes.data() + off + 32, 4);
-            memcpy(&colors, bytes.data() + off + 48, 4);
-            if (getenv("CDR_DEBUG_DISP"))
-                fprintf(stderr, "[disp] bpp=%u hdr=%u %ux%u planes=%u bits=%u pix=%u colors=%u\n",
-                        bpp, hdr, w, h, (unsigned)planes, (unsigned)bits, compSize, colors);
-            if (w < 48 || h < 48 || w > 4096 || h > 4096) return false;
-            size_t pixOff = off + 8 + hdr;
-            if (bits == 8 && colors > 1 && colors <= 256) {
-                size_t pal = pixOff;
-                size_t px = pal + (size_t)colors * 4;
-                if (px + (size_t)w * h > bytes.size()) return false;
-                img.rgb.resize((size_t)w * h * 3);
-                const unsigned char* P = bytes.data() + pal;
-                const unsigned char* S = bytes.data() + px;
-                for (size_t i = 0; i < (size_t)w * h; ++i) {
-                    const unsigned char* e = P + (size_t)S[i] * 4;
-                    img.rgb[i * 3 + 0] = e[2];
-                    img.rgb[i * 3 + 1] = e[1];
-                    img.rgb[i * 3 + 2] = e[0];
-                }
-                img.w = (int)w;
-                img.h = (int)h;
-                return true;
-            }
-            if (bits == 24 && pixOff + (size_t)w * h * 3 <= bytes.size()) {
-                img.rgb.resize((size_t)w * h * 3);
-                for (unsigned y = 0; y < h; ++y) {
-                    const unsigned char* S = bytes.data() + pixOff + (size_t)(h - 1 - y) * w * 3;
-                    for (unsigned x = 0; x < w; ++x) {
-                        img.rgb[((size_t)y * w + x) * 3 + 0] = S[x * 3 + 2];
-                        img.rgb[((size_t)y * w + x) * 3 + 1] = S[x * 3 + 1];
-                        img.rgb[((size_t)y * w + x) * 3 + 2] = S[x * 3 + 0];
-                    }
-                }
-                img.w = (int)w;
-                img.h = (int)h;
-                return true;
-            }
-            return false;
-        }
-        off += 8 + size;
-        if (size & 1) ++off;
-    }
-    return false;
-}
-
-// 页面墨迹比例（非白像素占比），抽样即可
-double DibInkRatio(const DIB32& d, const std::vector<BYTE>* rgbOverride = nullptr, int ow = 0,
-                   int oh = 0)
-{
-    if (!rgbOverride) {
-        if (d.w <= 0 || d.h <= 0 || d.bits.empty()) return 0.0;
-        long hit = 0, all = 0;
-        for (int y = 0; y < d.h; y += 5) {
-            const BYTE* r = d.bits.data() + (size_t)y * d.stride;
-            for (int x = 0; x < d.w; x += 5) {
-                const BYTE* p = r + (size_t)x * 4;
-                ++all;
-                if (p[3] < 250 || p[0] < 245 || p[1] < 245 || p[2] < 245) ++hit;
-            }
-        }
-        return all ? (double)hit / (double)all : 0.0;
-    }
-    long hit = 0, all = 0;
-    for (int y = 0; y < oh; y += 2) {
-        for (int x = 0; x < ow; x += 2) {
-            const BYTE* p = rgbOverride->data() + ((size_t)y * ow + x) * 3;
-            ++all;
-            if (p[0] < 245 || p[1] < 245 || p[2] < 245) ++hit;
-        }
-    }
-    return all ? (double)hit / (double)all : 0.0;
-}
-
-void ApplyCdrPreviewFallback(const std::wstring& path, DIB32& out)
-{
-    if (getenv("CDR_NO_DISP_FALLBACK")) return;
-    if (out.w <= 0 || out.h <= 0 || out.bits.empty()) return;
-    double ink = DibInkRatio(out);
-    // 只有「几乎白纸」才兜底：正常文件墨迹远高于 2%
-    if (ink >= 0.02) return;
-    CdrDispImg pv;
-    if (!LoadCdrDisp(path, pv)) return;
-    double pvInk = DibInkRatio(out, &pv.rgb, pv.w, pv.h);
-    if (pvInk < 0.10) return;
-    if (getenv("CDR_DEBUG_DISP"))
-        fprintf(stderr, "[disp] fallback ink=%.3f previewInk=%.3f %dx%d -> %dx%d\n", ink, pvInk,
-                pv.w, pv.h, out.w, out.h);
-    // 96x96 的 8bpp 缩略图带抖动噪点，放大前先做两遍均值模糊，避免出现方格纹
-    for (int pass = 0; pass < 2; ++pass) {
-        std::vector<BYTE> src = pv.rgb;
-        for (int y = 0; y < pv.h; ++y)
-            for (int x = 0; x < pv.w; ++x) {
-                int acc[3] = {0, 0, 0}, n = 0;
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        int xx = x + dx, yy = y + dy;
-                        if (xx < 0 || yy < 0 || xx >= pv.w || yy >= pv.h) continue;
-                        const BYTE* q = src.data() + ((size_t)yy * pv.w + xx) * 3;
-                        for (int c = 0; c < 3; ++c) acc[c] += q[c];
-                        ++n;
-                    }
-                BYTE* p = pv.rgb.data() + ((size_t)y * pv.w + x) * 3;
-                for (int c = 0; c < 3; ++c) p[c] = (BYTE)(acc[c] / n);
-            }
-    }
-    memset(out.bits.data(), 0xFF, out.bits.size());
-    double s = std::min((double)out.w / pv.w, (double)out.h / pv.h);
-    int dw = (int)(pv.w * s), dh = (int)(pv.h * s);
-    int dx = (out.w - dw) / 2, dy = (out.h - dh) / 2;
-    for (int y = 0; y < dh; ++y) {
-        double sy = (y + 0.5) / s - 0.5;
-        int y0 = (int)floor(sy);
-        double fy = sy - y0;
-        if (y0 < 0) { y0 = 0; fy = 0; }
-        if (y0 >= pv.h - 1) { y0 = pv.h - 1; fy = 0; }
-        int y1 = (y0 + 1 < pv.h) ? y0 + 1 : y0;
-        BYTE* drow = out.bits.data() + (size_t)(dy + y) * out.stride;
-        const BYTE* r0 = pv.rgb.data() + (size_t)y0 * pv.w * 3;
-        const BYTE* r1 = pv.rgb.data() + (size_t)y1 * pv.w * 3;
-        for (int x = 0; x < dw; ++x) {
-            double sx = (x + 0.5) / s - 0.5;
-            int x0 = (int)floor(sx);
-            double fx = sx - x0;
-            if (x0 < 0) { x0 = 0; fx = 0; }
-            if (x0 >= pv.w - 1) { x0 = pv.w - 1; fx = 0; }
-            int x1 = (x0 + 1 < pv.w) ? x0 + 1 : x0;
-            BYTE* p = drow + (size_t)(dx + x) * 4;
-            for (int c = 0; c < 3; ++c) {
-                double v0 = r0[x0 * 3 + c] * (1 - fx) + r0[x1 * 3 + c] * fx;
-                double v1 = r1[x0 * 3 + c] * (1 - fx) + r1[x1 * 3 + c] * fx;
-                double v = v0 * (1 - fy) + v1 * fy;
-                p[2 - c] = (BYTE)(v < 0 ? 0 : v > 255 ? 255 : v);
-            }
-            p[3] = 255;
-        }
-    }
-}
-
-} // namespace
-
 long CdrRasterCount() { return dbgGraphicImages + dbgFillImages; }
 
 bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageIndex, int* pageCount)
@@ -2589,30 +2356,6 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
 
     // ---- 取景范围：页面框优先；内容完全跑到页面外时退回内容包围盒 ----
     RectF pageR(0, 0, (REAL)painter.pageW(pageIndex), (REAL)painter.pageH(pageIndex));
-
-    // 整页位图当背景：老版 CDR 的位图常被 libcdr 排到最后、画在最上层，把整幅
-    // 设计盖掉（聆听.cdr 的水面照片盖住了大提琴与紫色底）。面积 ≥ 85% 页面的
-    // 位图挪到最底层，跟 Corel 里「背景图在下、图形在上」的常规叠放一致。
-    if (!getenv("CDR_NO_BG_FIRST")) {
-        auto& v = painter.figs();
-        std::vector<std::unique_ptr<Fig>> bg, rest;
-        const double pageArea = (double)pageR.Width * pageR.Height;
-        for (auto& fp : v) {
-            if (fp->page == pageIndex && fp->kind == Fig::Image && fp->iw > 0 && fp->ih > 0 &&
-                (double)fp->iw * fp->ih >= pageArea * 0.85)
-                bg.push_back(std::move(fp));
-            else
-                rest.push_back(std::move(fp));
-        }
-        if (!bg.empty()) {
-            v.clear();
-            for (auto& b : bg) v.push_back(std::move(b));
-            for (auto& r : rest) v.push_back(std::move(r));
-            if (getenv("CDR_DEBUG"))
-                fprintf(stderr, "cdr-bg: moved %lu page-covering image(s) to back\n",
-                        (unsigned long)bg.size());
-        }
-    }
 
     // 实体内容（非文本）的包围盒。文本框 libcdr 常给得比实际文字大得多
     // （一个 553pt 的框实际文字只占面板宽），先把实体内容框出来，
@@ -3177,7 +2920,6 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         bmp.UnlockBits(&bd);
         ok = true;
     }
-    if (ok) ApplyCdrPreviewFallback(path, out);
     return ok;
 }
 
