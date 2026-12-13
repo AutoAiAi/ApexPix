@@ -2622,7 +2622,12 @@ void ApplyCdrPreviewFallback(const std::wstring& path, DIB32& out)
     double ink = DibInkRatio(out);
     const bool force = getenv("CDR_DISP_ONLY") != nullptr;
     // 只有「几乎白纸」才兜底：正常文件墨迹远高于 2%
-    if (!force && ink >= 0.02) return;
+    // 只有「几乎白纸」才兜底：正常文件墨迹远高于阈值。阈值可用 CDR_DISP_MIN 调，
+    // 鸽子那种「本来就该稀疏」的细线图（我方 0.4%、Corel 1.4%）会被 2% 的阈值误判，
+    // 兜底成模糊缩略图后从 2.5 掉到 35.7。
+    double dispMin = 0.002;
+    if (const char* s = getenv("CDR_DISP_MIN")) dispMin = atof(s);
+    if (!force && ink >= dispMin) return;
     CdrDispImg pv;
     if (!LoadCdrDisp(path, pv)) return;
     double pvInk = DibInkRatio(out, &pv.rgb, pv.w, pv.h);
