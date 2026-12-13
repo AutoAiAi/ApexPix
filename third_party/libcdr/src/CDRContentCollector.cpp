@@ -604,6 +604,13 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
       std::swap(y1, y2);
 
     librevenge::RVNGPropertyList textFrameProps;
+    if (getenv("CDR_DEBUG_TEXTW")) {
+      bool usedBox = (!CDR_ALMOST_ZERO(m_currentTextBox.m_h) && !CDR_ALMOST_ZERO(m_currentTextBox.m_w));
+      fprintf(stderr,
+              "[textw] branch=%s boxW=%.2f boxH=%.2f bboxW=%.2f bboxH=%.2f finalW=%.2f finalH=%.2f\n",
+              usedBox ? "textBox" : "bbox", m_currentTextBox.m_w, m_currentTextBox.m_h,
+              m_currentBBox.getWidth(), m_currentBBox.getHeight(), fabs(x2 - x1), fabs(y2 - y1));
+    }
     textFrameProps.insert("svg:width", fabs(x2-x1));
     textFrameProps.insert("svg:height", fabs(y2-y1));
     textFrameProps.insert("svg:x", x1);
