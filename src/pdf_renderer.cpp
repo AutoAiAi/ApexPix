@@ -780,6 +780,7 @@ struct FontRes {
     std::wstring family = L"Segoe UI";
     bool bold = false;
     bool italic = false;
+    Gdiplus::FontFamily* embFam = nullptr;  // 嵌入字体（FontFile2/3）注册后的家族
     ObjP obj;
 };
 
@@ -795,8 +796,100 @@ std::wstring PickFamily(const std::string& base) {
     return L"Segoe UI";
 }
 
-void ParseCMap(const std::string& s, std::map<uint32_t, std::wstring>& out) {
-    // beginbfchar ... endbfchar
+// ---------------- 嵌入字体 ----------------
+// PDF/AI 常把用到的字体内嵌在 FontFile2(TrueType) / FontFile3(OpenType-CFF 以外的 TrueType)。
+// 以前一律用系统字体按名字替代（方正黑体/雅黑/宋体），字形、字宽都对不上原稿。
+// 这里把内嵌字节直接用 PrivateFontCollection 挂进进程，之后按文档里的 Unicode 映射绘字，
+// 拿到的就是原稿字形。字形集合持有的 FontFamily 指针不要释放，字体字节也要常驻。
+
+static std::map<std::string, FontFamily*>& EmbFamilyCache() {
+    static std::map<std::string, FontFamily*> m;
+    return m;
+}
+
+static std::vector<std::vector<uint8_t>>& EmbFontKeepAlive() {
+    static std::vector<std::vector<uint8_t>> v;
+    return v;
+}
+
+// GetFamilies 返回的 FontFamily 是调用方分配的独立对象，必须一直活着
+static std::vector<FontFamily*>& EmbFamilyArrays() {
+    static std::vector<FontFamily*> v;
+    return v;
+}
+
+static void EmbDbg(const char* s, long a = -1, long b = -1) {
+    if (!getenv("PDF_EMB_TRACE")) return;
+    char p[512];
+    const char* tmp = getenv("TEMP");
+    snprintf(p, sizeof(p), "%s\\pdf_emb.log", tmp ? tmp : "C:\\Windows\\Temp");
+    FILE* f = fopen(p, "a");
+    if (!f) return;
+    fprintf(f, "%s %ld %ld\n", s, a, b);
+    fclose(f);
+}
+
+static FontFamily* LoadEmbeddedFamily(const std::vector<uint8_t>& data) {
+    if (data.size() < 128) return nullptr;
+    auto dbg = [](const char* s, long a = -1, long b = -1) { EmbDbg(s, a, b); };
+    dbg("enter", (long)data.size(), -1);
+    uint64_t h = 1469598103934665603ULL;
+    for (uint8_t b : data) {
+        h ^= b;
+        h *= 1099511628211ULL;
+    }
+    std::string key = std::to_string((unsigned long long)data.size()) + ":" +
+                      std::to_string((unsigned long long)h);
+    auto it = EmbFamilyCache().find(key);
+    if (it != EmbFamilyCache().end()) return it->second;
+
+    EmbFontKeepAlive().push_back(data);  // AddMemoryFont 不拷贝内存，字节得一直活着
+    const std::vector<uint8_t>& keep = EmbFontKeepAlive().back();
+
+    static PrivateFontCollection* pfc = nullptr;
+    if (!pfc) pfc = new PrivateFontCollection();
+    INT before = pfc->GetFamilyCount();
+    Status st = pfc->AddMemoryFont(keep.data(), (INT)keep.size());
+    dbg("add", (long)st, (long)before);
+    if (st != Ok) {
+        EmbFamilyCache()[key] = nullptr;
+        return nullptr;
+    }
+    INT n = pfc->GetFamilyCount();
+    dbg("count", (long)n, -1);
+    if (n <= before) {
+        EmbFamilyCache()[key] = nullptr;
+        return nullptr;
+    }
+    FontFamily* fams = new FontFamily[n];
+    INT found = 0;
+    Status gs = pfc->GetFamilies(n, fams, &found);
+    dbg("families", (long)gs, (long)found);
+    FontFamily* fam = (found > 0) ? &fams[found - 1] : nullptr;
+    if (fam) EmbFamilyArrays().push_back(fams);  // 保住数组，fam 指向其中最后一个新族
+    EmbFamilyCache()[key] = fam;
+    dbg("done", fam ? 1 : 0, -1);
+    return fam;
+}
+
+// 从字体描述符里取内嵌字体字节（FontFile2 优先，其次 FontFile3）
+static FontFamily* EmbeddedFamilyFromDescriptor(Doc& doc, ObjP fd) {
+    if (getenv("PDF_NO_EMB")) return nullptr;  // 调试开关：禁用内嵌字体
+    fd = doc.Res(fd);
+    if (!fd || fd->t != Obj::Dict) return nullptr;
+    const char* keys[3] = {"FontFile2", "FontFile3", "FontFile"};
+    for (int i = 0; i < 3; ++i) {
+        ObjP ff = doc.Res(fd->Get(keys[i]));
+        if (!ff || ff->t != Obj::Stream) continue;
+        std::vector<uint8_t> d = doc.Decode(ff);
+        if (d.empty()) continue;
+        FontFamily* fam = LoadEmbeddedFamily(d);
+        if (fam) return fam;
+    }
+    return nullptr;
+}
+
+void ParseCMap(const std::string& s, std::map<uint32_t, std::wstring>& out) {    // beginbfchar ... endbfchar
     size_t p = 0;
     while ((p = s.find("beginbfchar", p)) != std::string::npos) {
         size_t e = s.find("endbfchar", p);
@@ -967,6 +1060,16 @@ void BuildFont(Doc& doc, ObjP fobj, FontRes& fr) {
     if (tu && tu->t == Obj::Stream) {
         std::vector<uint8_t> d = doc.Decode(tu);
         if (!d.empty()) ParseCMap(std::string((const char*)d.data(), d.size()), fr.toUni);
+    }
+
+    // 内嵌字体优先：拿到真字形就不用系统字体顶替了
+    fr.embFam = EmbeddedFamilyFromDescriptor(doc, fobj->Get("FontDescriptor"));
+    if (!fr.embFam && fr.cid) {
+        ObjP desc = doc.Res(fobj->Get("DescendantFonts"));
+        if (desc && desc->t == Obj::Arr && !desc->arr.empty()) {
+            ObjP df = doc.Res(desc->arr[0]);
+            if (df) fr.embFam = EmbeddedFamilyFromDescriptor(doc, df->Get("FontDescriptor"));
+        }
     }
 }
 
@@ -2133,6 +2236,12 @@ void Interp::ShowText(const std::string& bytes) {
         }
     }
     if (text.empty()) return;
+    {
+        bool cjk = false;
+        for (wchar_t c : text)
+            if (c >= 0x2E80) cjk = true;
+        if (cjk) EmbDbg("cjk", (long)text.size(), (long)adv.size());
+    }
 
     // /Tr 文本渲染模式：3（不可见，常见于 OCR/排版隐藏层）与 7（仅裁剪）不画字；
     // 1/5 只描边，2/6 填充+描边。以前一律当填充画，隐藏文字会整个透出来。
@@ -2152,15 +2261,32 @@ void Interp::ShowText(const std::string& bytes) {
 
     // 字体 em 固定为 1，字号由文本矩阵承担，避免尺寸被乘两次
     std::wstring fkey = fr.family + L"|" + std::to_wstring((int)st);
+    if (fr.embFam)
+        fkey = L"emb" + std::to_wstring((unsigned long long)(uintptr_t)fr.embFam) + L"|" +
+               std::to_wstring((int)st);
     Font* font = nullptr;
     auto fit = fontCache_.find(fkey);
     if (fit != fontCache_.end()) {
         font = fit->second;
     } else {
-        font = new Font(fr.family.c_str(), 1.0f, st, UnitPixel);
-        if (font->GetLastStatus() != Ok) {
-            delete font;
-            font = new Font(L"Segoe UI", 1.0f, st, UnitPixel);
+        if (fr.embFam) {
+            // 内嵌字体：先试声明的字重/斜体，缺样式再退回常规
+            font = new Font(fr.embFam, 1.0f, st, UnitPixel);
+            if (font->GetLastStatus() != Ok) {
+                delete font;
+                font = new Font(fr.embFam, 1.0f, FontStyleRegular, UnitPixel);
+            }
+            if (font->GetLastStatus() != Ok) {
+                delete font;
+                font = nullptr;
+            }
+        }
+        if (!font) {
+            font = new Font(fr.family.c_str(), 1.0f, st, UnitPixel);
+            if (font->GetLastStatus() != Ok) {
+                delete font;
+                font = new Font(L"Segoe UI", 1.0f, st, UnitPixel);
+            }
         }
         fontCache_[fkey] = font;
     }
@@ -2176,8 +2302,11 @@ void Interp::ShowText(const std::string& bytes) {
     bool translucent = cur_.fillA < 0.999f;
     bool pathMode = translucent || doStroke || !doFill;
     GraphicsPath runPath;
-    FontFamily fam;
-    font->GetFamily(&fam);
+    // 不用 Font::GetFamily：GDI+ 的 FontFamily 副本与 Font 共享同一底层对象，
+    // 副本析构会连着底层一起删，字体被缓存复用后就踩空了。
+    FontFamily famByName(fr.family.c_str());
+    FontFamily* fam = fr.embFam ? fr.embFam : &famByName;
+    EmbDbg("st_fam", fr.embFam ? 1 : 0, (long)fam->GetLastStatus());
 
     int bm = cur_.bm;
     bool lay = LayerNeeded() && BeginLayer();
@@ -2190,7 +2319,7 @@ void Interp::ShowText(const std::string& bytes) {
             wchar_t one[2] = {text[i], 0};
             if (pathMode) {
                 GraphicsPath gp;
-                if (gp.AddString(one, -1, &fam, (INT)font->GetStyle(), 1.0f, PointF(0.0f, -0.82f),
+                if (gp.AddString(one, -1, fam, (INT)font->GetStyle(), 1.0f, PointF(0.0f, -0.82f),
                                  &fmt) == Ok) {
                     Matrix flip(1.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f);
                     gp.Transform(&flip);
