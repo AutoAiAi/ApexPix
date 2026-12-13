@@ -79,7 +79,11 @@ libcdr 在非 direct 模式下遇到「在 vect 里、但没挂到 clpt」的图
 - CDR_CLPT_FRAME=1 时按 m_clptFrame（容器框，页面坐标）把未被 10 号填充引用的 vect 内容贴回页面；
 - CDR_CLPT_IMG=1 保留旧的「按 canvas 贴」行为，供对照。
 
-**本轮实测：73 张分数不变（avg 16.87）**，说明这些通路在当前语料上既没有收益也没有破坏；真正的修复需要下一步在 clpt 内按对象采集 bbox。
+**实测：73 张分数不变（avg 16.87）**。把 13 段内容按「对象自己的框」「并集铺页」「厘米映射」三种落框方式都贴回页面，画面**一点变化都没有**——说明这 13 段内容就是页面上已经画出来的那些花朵和色条（重复内容），缺的粉色底纹/雪花/照片并不在 clpt 里。
+
+另一个旁证：`CDR_CLPT_FRAME` 打开时日志显示 8 段被贴图（`paint vect id=... at (29.9,-15.6 13.0x13.1)`），但渲染结果与不开时逐像素一致。
+
+**顺带验证的另一个开关**：`CDR_OP_LEGACY=1`（按老版方式读透明度）全量 avg 16.87 -> **17.29**，虽然把 `小蚁雄兵`（40.9 -> ~33）和 `瓢虫` 拉近了一点，但会把 `趋势最前线` 从 8.3 打成 59.8，净亏。这与早期结论一致，只能按文件用，不能全局开。
 
 ## 渐变方向修正（本轮，最大单项收益）
 
@@ -147,6 +151,7 @@ libcdr 在非 direct 模式下遇到「在 vect 里、但没挂到 clpt」的图
 - 落框：`CDR_CLPT_FORCE` `CDR_CLPT_IMG` `CDR_CLPT_SVG` `CDR_UNIT_FIT` `CDR_UNIT_RAW`
   `CDR_UNIT_SHAPES`（允许纯矢量段落框）`CDR_UNIT_INSIDE`（允许页内段落框）`CDR_ORPHAN_OFF`（关孤立段机制）`CDR_WHITEBOX_ON`（关白色相框抑制）
 - 兜底：`CDR_NO_DISP_FALLBACK` `CDR_DISP_ONLY`（强制用内嵌缩略图铺满整页）`CDR_NO_BG_FIRST`
+
 
 
 

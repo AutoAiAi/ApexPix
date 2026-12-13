@@ -254,6 +254,34 @@ void libcdr::CDRContentCollector::_endPage()
     // 记录，以前按 canvas 贴会落到页面左上、尺寸也不对。
     // CDR_CLPT_IMG=1 时连没有容器框的也按原 canvas 贴（旧行为，供对照）。
     const bool paintAll = getenv("CDR_CLPT_IMG") != nullptr;
+    // CDR_CLPT_UNIONFIT=1：把所有 clpt 内容框的并集整体铺进页面（等比 cover）。
+    // 老版文件里内容是一套局部坐标、容器框缺失，用并集反推整体变换。
+    CDRBox unionBox;
+    bool haveUnion = false;
+    if (getenv("CDR_CLPT_UNIONFIT"))
+    {
+      for (auto &fr : m_ps.m_clptFrame)
+      {
+        if (m_ps.m_usedVectIds.count(fr.first))
+          continue;
+        const CDRBox &b = fr.second;
+        if (b.getWidth() <= 0.0 || b.getHeight() <= 0.0)
+          continue;
+        if (!haveUnion)
+        {
+          unionBox = b;
+          haveUnion = true;
+        }
+        else
+        {
+          const double x0 = std::min(unionBox.getMinX(), b.getMinX());
+          const double y0 = std::min(unionBox.getMinY(), b.getMinY());
+          const double x1 = std::max(unionBox.getMinX() + unionBox.getWidth(), b.getMinX() + b.getWidth());
+          const double y1 = std::max(unionBox.getMinY() + unionBox.getHeight(), b.getMinY() + b.getHeight());
+          unionBox = CDRBox(x0, y0, x1, y1);
+        }
+      }
+    }
     for (auto &vectIter : m_ps.m_vects)
     {
       if (m_ps.m_usedVectIds.count(vectIter.first))
@@ -277,6 +305,40 @@ void libcdr::CDRContentCollector::_endPage()
       }
       if (!haveBox)
         continue;
+      // 老版文件的 clpt 内容整套活在一个"厘米尺度"的局部坐标系里（对象框都是
+      // 0.4,-2.9 这种），页面尺寸却是 pt。CDR_CLPT_LOCAL2PAGE=1 时按「原点在
+      // 页面中心、1 单位 = 1cm」把它换算到页面坐标，先看看内容到底对不对。
+      if (getenv("CDR_CLPT_LOCAL2PAGE"))
+      {
+        const unsigned pi = m_pageIndex ? m_pageIndex - 1 : 0;
+        if (pi < m_ps.m_pages.size())
+        {
+          const CDRPage &pg = m_ps.m_pages[pi];
+          const double cm = 72.0 / 2.54;
+          const double halfW = (pg.width / cm) * 0.5;
+          const double halfH = (pg.height / cm) * 0.5;
+          CDRBox nb((box.getMinX() + halfW) * cm, (box.getMinY() + halfH) * cm,
+                    (box.getMinX() + box.getWidth() + halfW) * cm,
+                    (box.getMinY() + box.getHeight() + halfH) * cm);
+          box = nb;
+        }
+      }
+      if (haveUnion)
+      {
+        const unsigned pi = m_pageIndex ? m_pageIndex - 1 : 0;
+        if (pi < m_ps.m_pages.size())
+        {
+          const CDRPage &pg = m_ps.m_pages[pi];
+          const double s = std::max(pg.width / unionBox.getWidth(),
+                                    pg.height / unionBox.getHeight());
+          const double ox = (pg.width - unionBox.getWidth() * s) * 0.5;
+          const double oy = (pg.height - unionBox.getHeight() * s) * 0.5;
+          box = CDRBox((box.getMinX() - unionBox.getMinX()) * s + ox,
+                       (box.getMinY() - unionBox.getMinY()) * s + oy,
+                       (box.getMinX() - unionBox.getMinX()) * s + ox + box.getWidth() * s,
+                       (box.getMinY() - unionBox.getMinY()) * s + oy + box.getHeight() * s);
+        }
+      }
       librevenge::RVNGPropertyList props;
       props.insert("svg:x", box.getMinX());
       props.insert("svg:y", box.getMinY());
@@ -1631,6 +1693,18 @@ void libcdr::CDRContentCollector::collectFillTransparencyRange(double start, dou
 void libcdr::CDRContentCollector::collectBBox(double x0, double y0, double x1, double y1)
 {
   CDRBox bBox(x0, y0, x1, y1);
+  // PowerClip 里的每个对象都带一个 bbox。老版文件里容器框拿不到，但内容对象
+  // 自己的框有可能就是它在页面上的落位（Corel 会把内容按页面坐标存）。
+  // 记第一份，供 CDR_CLPT_FRAME 实验用。
+  if (getenv("CDR_CLPT_FRAME") && m_currentVectLevel && m_vectIsClpt && m_spnd &&
+      m_ps.m_clptFrame.find(m_spnd) == m_ps.m_clptFrame.end() &&
+      bBox.getWidth() > 0.0 && bBox.getHeight() > 0.0)
+  {
+    m_ps.m_clptFrame[m_spnd] = bBox;
+    if (getenv("CDR_DEBUG_VECT"))
+      fprintf(stderr, "[clpt] obj box spnd=%u (%.1f,%.1f %.1fx%.1f)\n", m_spnd, bBox.getMinX(),
+              bBox.getMinY(), bBox.getWidth(), bBox.getHeight());
+  }
   if (m_currentVectLevel)
   {
     if (m_ps.m_clptDirect)
@@ -1833,6 +1907,7 @@ void libcdr::CDRContentCollector::collectStyleId(unsigned styleId)
 }
 
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */
+
 
 
 
