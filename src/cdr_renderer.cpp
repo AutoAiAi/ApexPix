@@ -2112,10 +2112,36 @@ void DrawShapeFig(Graphics& g, Fig& f)
     }
 }
 
+// 老版 CDR 里有些「位图」其实是 Corel 生成的占位图/遮罩，解出来是一整片近乎全黑
+// （实测像素最大亮度只有 27）。照原样画就是一个黑方块盖在画面上，宁可空着。
+static bool IsPlaceholderBlack(Bitmap* img)
+{
+    if (!img) return false;
+    INT w = (INT)img->GetWidth(), h = (INT)img->GetHeight();
+    if (w <= 0 || h <= 0) return false;
+    int stepX = std::max(1, w / 24), stepY = std::max(1, h / 24);
+    BYTE maxV = 0;
+    int opaque = 0;
+    for (INT y = 0; y < h; y += stepY) {
+        for (INT x = 0; x < w; x += stepX) {
+            Color c;
+            if (img->GetPixel(x, y, &c) != Ok) continue;
+            if (c.GetA() >= 8) ++opaque;
+            BYTE v = (BYTE)std::max(c.GetR(), std::max(c.GetG(), c.GetB()));
+            if (v > maxV) maxV = v;
+        }
+    }
+    return opaque > 0 && maxV < 40;
+}
+
 void DrawImageFig(Graphics& g, const Fig& f)
 {
     Bitmap* img = DecodeCdrImage(f.img);
     if (!img) return;
+    if (IsPlaceholderBlack(img)) {
+        delete img;
+        return;
+    }
 
     if (f.rotate != 0 || f.mirrorX || f.mirrorY) {
         float cx = f.ix + f.iw / 2.0f;
@@ -2152,6 +2178,10 @@ void DrawImageFigAt(Graphics& g, const Fig& f, const RectF& dest)
 {
     Bitmap* img = DecodeCdrImage(f.img);
     if (!img) return;
+    if (IsPlaceholderBlack(img)) {
+        delete img;
+        return;
+    }
     if (f.rotate != 0 || f.mirrorX || f.mirrorY) {
         float cx = dest.X + dest.Width / 2.0f;
         float cy = dest.Y + dest.Height / 2.0f;
