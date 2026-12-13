@@ -28,6 +28,8 @@
 #include <vector>
 
 #include <librevenge/librevenge.h>
+
+#include "svg_renderer.h"
 #include <librevenge-stream/librevenge-stream.h>
 #include <libcdr/libcdr.h>
 
@@ -488,6 +490,64 @@ Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
     return img;
 }
 
+
+// libcdr 遇到 CDR 的「矢量图案填充」时，会把整份 SVG 文档塞进 draw:fill-image。
+// 这类数据用位图解码必然失败（GDI+ 只认 PNG/JPEG 等），改走自家 SVG 管线渲染，
+// 再按 SVG 的 viewBox 尺寸当"瓷砖"平铺——CorelDRAW 的图案填充正是这个语义。
+Bitmap* SvgFillToBitmap(const std::vector<BYTE>& b, double* tileW, double* tileH)
+{
+    *tileW = 0;
+    *tileH = 0;
+    if (b.size() < 16) return nullptr;
+    const char* p = (const char*)b.data();
+    if (memcmp(p, "<?xml", 5) != 0 && memcmp(p, "<svg", 4) != 0) return nullptr;
+
+    std::string s(p, b.size());
+    size_t vb = s.find("viewBox=");
+    if (vb != std::string::npos) {
+        size_t q1 = s.find('"', vb);
+        size_t q2 = (q1 == std::string::npos) ? std::string::npos : s.find('"', q1 + 1);
+        if (q1 != std::string::npos && q2 != std::string::npos) {
+            std::string num = s.substr(q1 + 1, q2 - q1 - 1);
+            double v[4] = {0, 0, 0, 0};
+            int n = 0;
+            const char* c = num.c_str();
+            char* end = nullptr;
+            while (n < 4) {
+                double t = strtod(c, &end);
+                if (end == c) break;
+                v[n++] = t;
+                c = end;
+                while (*c == ' ' || *c == ',') ++c;
+            }
+            if (n == 4 && v[2] > 0 && v[3] > 0) {
+                *tileW = v[2];
+                *tileH = v[3];
+            }
+        }
+    }
+
+    DIB32 d;
+    if (!DecodeSvgData(p, b.size(), d, 1024, nullptr)) return nullptr;
+    if (d.w <= 0 || d.h <= 0 || d.bits.empty()) return nullptr;
+
+    Bitmap* bmp = new Bitmap(d.w, d.h, PixelFormat32bppPARGB);
+    if (bmp->GetLastStatus() != Ok) {
+        delete bmp;
+        return nullptr;
+    }
+    BitmapData bd;
+    Rect lock(0, 0, d.w, d.h);
+    if (bmp->LockBits(&lock, ImageLockModeWrite, PixelFormat32bppPARGB, &bd) != Ok) {
+        delete bmp;
+        return nullptr;
+    }
+    for (int y = 0; y < d.h; ++y)
+        memcpy((BYTE*)bd.Scan0 + (size_t)y * bd.Stride, d.bits.data() + (size_t)y * d.stride,
+               (size_t)d.w * 4);
+    bmp->UnlockBits(&bd);
+    return bmp;
+}
 
 std::wstring Utf8ToWide(const char* s){    if (!s || !*s) return std::wstring();
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
@@ -1947,7 +2007,20 @@ void DrawShapeFig(Graphics& g, Fig& f)
         }
     } else if (st.fill == 3 && !st.fillImg.empty()) {
         // 框内图片 / PowerClip：位图作为形状填充，裁到路径范围内绘制。
+        // CDR_FILLIMG_DUMP=<目录> 时把原始字节落盘，便于查为什么解不出来
+        if (const wchar_t* dd = _wgetenv(L"CDR_FILLIMG_DUMP")) {
+            static int dumpN = 0;
+            wchar_t dp[MAX_PATH];
+            swprintf_s(dp, MAX_PATH, L"%s\\fill_%03d_%zu.bin", dd, dumpN++, st.fillImg.size());
+            FILE* df = _wfopen(dp, L"wb");
+            if (df) {
+                fwrite(st.fillImg.data(), 1, st.fillImg.size(), df);
+                fclose(df);
+            }
+        }
         Bitmap* bmp = DecodeCdrImage(st.fillImg);
+        double tileW = 0, tileH = 0;
+        if (!bmp) bmp = SvgFillToBitmap(st.fillImg, &tileW, &tileH);
         if (bmp) {
             RectF bb;
             if (f.path.GetBounds(&bb) == Ok && bb.Width > 0 && bb.Height > 0) {
@@ -1961,8 +2034,17 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 // Save/Restore 而不是 ResetClip：外层可能还有 PowerClip 裁剪
                 GraphicsState gs = g.Save();
                 g.SetClip(&f.path);
-                g.DrawImage(bmp, bb, 0, 0, (REAL)bmp->GetWidth(), (REAL)bmp->GetHeight(),
-                            UnitPixel, &ia);
+                if (tileW > 0 && tileH > 0) {
+                    // 矢量图案填充：按 viewBox 尺寸当瓷砖平铺，原点对齐到形状外框
+                    TextureBrush tb(bmp, WrapModeTile);
+                    Matrix m((REAL)(tileW / (double)bmp->GetWidth()), 0, 0,
+                             (REAL)(tileH / (double)bmp->GetHeight()), 0, 0);
+                    tb.SetTransform(&m);
+                    g.FillPath(&tb, &f.path);
+                } else {
+                    g.DrawImage(bmp, bb, 0, 0, (REAL)bmp->GetWidth(), (REAL)bmp->GetHeight(),
+                                UnitPixel, &ia);
+                }
                 g.Restore(gs);
             }
             delete bmp;
