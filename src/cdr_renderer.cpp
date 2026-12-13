@@ -1793,9 +1793,10 @@ void DrawTextFig(Graphics& g, const Fig& f, float widthLimit)
 
             // 单行拉丁文的「字距」：CorelDRAW 的 LOGO 英文常用大字符间距把字撑满文本框，
             // 而 libcdr 不输出字距，按默认间距画就缩成一小坨（东山府 DONGSHANFU）。
+            // 另外系统缺字体时排出来的字宽会比 CorelDRAW 窄 5~15%（华文细黑、方正
+            // 兰亭黑这类），这里按文本框宽度补一点字距，宽度就能对上。
             float letterGap = 0;
-            if (paras.size() == 1 && wrapped.size() == 1 && totalW > 0 &&
-                widthLimit > totalW * 1.8f) {
+            if (paras.size() == 1 && wrapped.size() == 1 && totalW > 0) {
                 int glyphs = 0;
                 bool hasCJK = false;
                 for (auto& r : line.runs)
@@ -1803,12 +1804,15 @@ void DrawTextFig(Graphics& g, const Fig& f, float widthLimit)
                         ++glyphs;
                         if (IsCJK(ch)) hasCJK = true;
                     }
-                float gap = (widthLimit - totalW) / (float)(std::max(1, glyphs - 1));
                 float em = maxSize > 0 ? maxSize : 12.0f;
-                // 拉丁 LOGO 英文：字距 0.3~1.4em；短标题汉字：1.8~2.8em（CorelDRAW 的
+                // 拉丁短标题/LOGO：字距 0.02~1.4em；短标题汉字：1.8~2.8em（CorelDRAW 的
                 // 「灵 鲨 科 技」那种拉满框的排法）；两者都不碰正文段落（多行已排除）。
-                if (!hasCJK && glyphs > 3 && gap >= em * 0.3f && gap <= em * 1.4f) {
-                    letterGap = gap;
+                if (!hasCJK && glyphs > 3 && widthLimit > totalW * 1.02f) {
+                    float gap = (widthLimit - totalW) / (float)(std::max(1, glyphs - 1));
+                    if (gap >= em * 0.02f && gap <= em * 1.4f) letterGap = gap;
+                } else if (hasCJK && widthLimit > totalW * 1.8f) {
+                    float gap = (widthLimit - totalW) / (float)(std::max(1, glyphs - 1));
+                    if (gap >= em * 1.8f && gap <= em * 2.8f) letterGap = gap;
                 }
             }
 
@@ -2633,10 +2637,29 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             if (!haveFb) continue;   // 没框不画，免得更乱
             auto si = unitBox.find(f->unit);
             if (si != unitBox.end() && si->second.Width > 0 && si->second.Height > 0) {
-                unitS = std::max((float)fb.Width / si->second.Width,
-                                 (float)fb.Height / si->second.Height);
-                unitDx = (float)fb.X - (float)si->second.X * unitS;
-                unitDy = (float)fb.Y - (float)si->second.Y * unitS;
+                // 默认 cover（缩到填满容器框再裁）；CDR_UNIT_FIT 时改为 fit（整段内容
+                // 完整落进框内、居中留白），用来核对 Corel 的图块是铺满还是整图缩放
+                if (getenv("CDR_UNIT_FIT")) {
+                    unitS = std::min((float)fb.Width / si->second.Width,
+                                     (float)fb.Height / si->second.Height);
+                    unitDx = (float)(fb.X + fb.Width / 2 - si->second.Width * unitS / 2) -
+                             (float)si->second.X * unitS;
+                    unitDy = (float)(fb.Y + fb.Height / 2 - si->second.Height * unitS / 2) -
+                             (float)si->second.Y * unitS;
+                } else if (getenv("CDR_UNIT_RAW") ||
+                           (si->second.Width > fb.Width + 0.5 && si->second.Height > fb.Height + 0.5)) {
+                    // 内容既比容器宽又比容器高：这是「大图裁进小窗」，CorelDRAW 里内容
+                    // 不缩放、只让容器框当窗口露一块（安徽省家具协会第 1 页那张玻璃楼
+                    // 就是 477x413 裁进 397x187，套 cover 会把楼放大到 M 占满画面）。
+                    unitS = 1.0f;
+                    unitDx = 0;
+                    unitDy = 0;
+                } else {
+                    unitS = std::max((float)fb.Width / si->second.Width,
+                                     (float)fb.Height / si->second.Height);
+                    unitDx = (float)fb.X - (float)si->second.X * unitS;
+                    unitDy = (float)fb.Y - (float)si->second.Y * unitS;
+                }
             }
             unitR = fb;
             inUnit = true;
@@ -2685,6 +2708,11 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 if (unitImage) {
                     RectF dest((float)f->ix * unitS + unitDx, (float)f->iy * unitS + unitDy,
                                (float)f->iw * unitS, (float)f->ih * unitS);
+                    if (getenv("CDR_DEBUG_CLIP"))
+                        fprintf(stderr,
+                                "unitimg unit=%d box=(%.1f,%.1f %.1fx%.1f) S=%.3f dest=(%.1f,%.1f %.1fx%.1f) clip=(%.1f,%.1f %.1fx%.1f)\n",
+                                f->unit, f->ix, f->iy, f->iw, f->ih, unitS, dest.X, dest.Y,
+                                dest.Width, dest.Height, unitR.X, unitR.Y, unitR.Width, unitR.Height);
                     DrawImageClippedAt(g, *f, dest, unitR);
                 } else if (clipped && effectiveClip.Width > 0 && effectiveClip.Height > 0)
                     DrawImageCoverClipped(g, *f, effectiveClip);
