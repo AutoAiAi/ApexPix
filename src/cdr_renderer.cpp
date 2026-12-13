@@ -958,7 +958,14 @@ public:
 
         // 先解一次拿到真实像素尺寸（CDR 里有时不给 svg:width/height）
         Bitmap* img = DecodeImageBytes(raw);
-        if (!img) return;
+        if (!img) {
+            // libcdr 把矢量内容（例如 PowerClip 里的一整段图形）转成内联 SVG
+            // 之后再作为图片交给渲染器，这里按 SVG 解一次
+            double tw = 0, th = 0;
+            Bitmap* svgBmp = SvgFillToBitmap(raw, &tw, &th);
+            if (!svgBmp) return;
+            img = svgBmp;
+        }
         UINT iw = img->GetWidth(), ih = img->GetHeight();
         delete img;
         if (!iw || !ih) return;

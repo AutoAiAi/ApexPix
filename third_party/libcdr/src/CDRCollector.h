@@ -36,6 +36,9 @@ public:
   std::map<unsigned, librevenge::RVNGBinaryData> m_bmps;
   std::map<unsigned, CDRPattern> m_patterns;
   std::map<unsigned, librevenge::RVNGBinaryData> m_vects;
+  // vect/clpt 内容的画布框（页面坐标），页面收尾时把没被 10 号填充引用的内容
+  // 当图片贴回页面用
+  std::map<unsigned, CDRBox> m_vectBoxes;
   std::vector<CDRPage> m_pages;
   std::map<unsigned, CDRColor> m_documentPalette;
   std::map<unsigned, std::vector<CDRTextLine> > m_texts;

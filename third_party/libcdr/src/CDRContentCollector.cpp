@@ -226,6 +226,34 @@ void libcdr::CDRContentCollector::_endPage()
       m_clptDeferred.erase(iter);
     }
   }
+  if (m_painter && getenv("CDR_CLPT_IMG"))
+  {
+    // PowerClip（以及其它没有被 10 号填充引用的 vect 内容）：libcdr 已经把它
+    // 转成一份内联 SVG 存在 m_vects 里，但页面没有任何消费者。这里按它的画布框
+    // 当作一张图片贴回页面，至少把内容画出来。
+    for (auto &vectIter : m_ps.m_vects)
+    {
+      if (m_ps.m_usedVectIds.count(vectIter.first))
+        continue;
+      auto boxIter = m_ps.m_vectBoxes.find(vectIter.first);
+      if (boxIter == m_ps.m_vectBoxes.end())
+        continue;
+      const CDRBox &box = boxIter->second;
+      if (box.getWidth() <= 0 || box.getHeight() <= 0)
+        continue;
+      librevenge::RVNGPropertyList props;
+      props.insert("svg:x", box.getMinX());
+      props.insert("svg:y", box.getMinY());
+      props.insert("svg:width", box.getWidth());
+      props.insert("svg:height", box.getHeight());
+      props.insert("librevenge:mime-type", "image/svg+xml");
+      props.insert("office:binary-data", vectIter.second);
+      m_painter->drawGraphicObject(props);
+      if (getenv("CDR_DEBUG_VECT"))
+        fprintf(stderr, "[clpt] paint vect id=%u at (%.1f,%.1f %.1fx%.1f)\n",
+                vectIter.first, box.getMinX(), box.getMinY(), box.getWidth(), box.getHeight());
+    }
+  }
   if (m_painter)
     m_painter->endPage();
   m_isPageStarted = false;
@@ -747,7 +775,7 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
     fprintf(stderr, "[vect] close vect=%u spnd=%u groups=%zu canvasSet=%d dry=%d direct=%d\n",
             m_currentVectLevel, m_spnd, (size_t)m_groupLevels.size(), (int)m_vectCanvasSet,
             (int)m_ps.m_clptDryRun, (int)m_ps.m_clptDirect);
-  if (m_currentVectLevel && m_spnd && m_groupLevels.empty())
+  if (m_currentVectLevel && m_spnd)
   {
     if (m_ps.m_clptDryRun)
     {
@@ -829,11 +857,30 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
         librevenge::RVNGBinaryData output((const unsigned char *)header, strlen(header));
         output.append((const unsigned char *)svgOutput[0].cstr(), strlen(svgOutput[0].cstr()));
         m_ps.m_vects[m_spnd] = output;
+        // 记下这份内容的画布框（页面/画布坐标），页面收尾时用来把「没有任何
+        // 10 号填充引用过」的 PowerClip 内容当图片贴回页面
+        m_ps.m_vectBoxes[m_spnd] = CDRBox(m_page.offsetX, m_page.offsetY,
+                                          m_page.offsetX + m_page.width,
+                                          m_page.offsetY + m_page.height);
+        if (const char *svgDir = getenv("CDR_CLPT_SVG"))
+        {
+          char path[1024];
+          snprintf(path, sizeof(path), "%s/vect%u.svg", svgDir, m_spnd);
+          FILE *f = fopen(path, "wb");
+          if (f)
+          {
+            fwrite(output.getDataBuffer(), 1, (size_t)output.size(), f);
+            fclose(f);
+          }
+        }
         if (getenv("CDR_DEBUG_VECT"))
-          fprintf(stderr, "[vect] inline stored id=%u svg=%lu bytes bbox=(%.2f,%.2f)-(%.2f,%.2f)\n",
-                  m_spnd, (unsigned long)svgOutput[0].size(),
+          fprintf(stderr, "[vect] inline stored id=%u svg=%lu bytes canvasSet=%d bbox=(%.2f,%.2f)-(%.2f,%.2f) canvas=(%.2f,%.2f)-(%.2f,%.2f)\n",
+                  m_spnd, (unsigned long)svgOutput[0].size(), (int)m_vectCanvasSet,
                   m_page.offsetX, m_page.offsetY,
-                  m_page.offsetX + m_page.width, m_page.offsetY + m_page.height);
+                  m_page.offsetX + m_page.width, m_page.offsetY + m_page.height,
+                  m_vectCanvas.getMinX(), m_vectCanvas.getMinY(),
+                  m_vectCanvas.getMinX() + m_vectCanvas.getWidth(),
+                  m_vectCanvas.getMinY() + m_vectCanvas.getHeight());
       }
 #if DUMP_VECT
       librevenge::RVNGString filename;
