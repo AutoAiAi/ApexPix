@@ -758,7 +758,12 @@ bool libcdr::CDRParser::parseRecord(librevenge::RVNGInputStream *input, const st
           m_precision = libcdr::PRECISION_32BIT;
       }
       else if (listType == CDR_FOURCC_vect || listType == CDR_FOURCC_clpt)
+      {
         m_collector->collectVect(level);
+        if (getenv("CDR_DEBUG_TRAFO"))
+          fprintf(stderr, "[list] %s level=%u len=%u\n",
+                  (listType == CDR_FOURCC_clpt) ? "clpt" : "vect", (unsigned)level, length);
+      }
 
       bool compressed = (listType == CDR_FOURCC_cmpr ? true : false);
       CDRInternalStream tmpStream(input, cmprsize, compressed);

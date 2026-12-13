@@ -743,6 +743,10 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
     m_groupLevels.pop();
     m_groupTransforms.pop();
   }
+  if (getenv("CDR_DEBUG_VECT") && m_currentVectLevel)
+    fprintf(stderr, "[vect] close vect=%u spnd=%u groups=%zu canvasSet=%d dry=%d direct=%d\n",
+            m_currentVectLevel, m_spnd, (size_t)m_groupLevels.size(), (int)m_vectCanvasSet,
+            (int)m_ps.m_clptDryRun, (int)m_ps.m_clptDirect);
   if (m_currentVectLevel && m_spnd && m_groupLevels.empty())
   {
     if (m_ps.m_clptDryRun)
