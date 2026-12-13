@@ -2309,11 +2309,43 @@ static bool IsPlaceholderBlack(Bitmap* img)
     return opaque > 0 && maxV < 40;
 }
 
+// 同样的道理，还有一整片几乎纯白的「位图」：Corel 用它当照片框的底/遮罩
+// （中秋赏月的月亮图组里那张 2440×2440 就是全白），照原样画会把整页刷白。
+static double gCdrPageArea = 0.0;   // 当前页面可视区域面积（pt²），落框/占位图判定用
+
+static bool IsPlaceholderWhite(Bitmap* img, float figW, float figH, int unit)
+{
+    if (!img) return false;
+    if (getenv("CDR_WHITE_NO")) return false;
+    if (unit < 0x40000000) return false;
+    // 只对大块「整片白」下手：这类占位图是 Corel 给照片框铺的底（中秋赏月
+    // 那张 774×774 盖满整页）。小块的白图很可能是真实内容（拼图的白底块、
+    // 白边），过滤掉反而会把下面的东西露出来。
+    if (gCdrPageArea > 0.0 && (double)figW * figH < gCdrPageArea * 0.30) return false;
+    // 只处理「孤立内容段」（合成段号 >= 0x40000000）。拼图那种真实 PowerClip
+    // 里的白色底版是画面的一部分，过滤掉反而露出下面的东西、分数变差。
+    INT w = (INT)img->GetWidth(), h = (INT)img->GetHeight();
+    if (w <= 0 || h <= 0) return false;
+    int stepX = std::max(1, w / 24), stepY = std::max(1, h / 24);
+    BYTE minV = 255;
+    int opaque = 0;
+    for (INT y = 0; y < h; y += stepY) {
+        for (INT x = 0; x < w; x += stepX) {
+            Color c;
+            if (img->GetPixel(x, y, &c) != Ok) continue;
+            if (c.GetA() >= 8) ++opaque;
+            BYTE v = (BYTE)std::min(c.GetR(), std::min(c.GetG(), c.GetB()));
+            if (v < minV) minV = v;
+        }
+    }
+    return opaque > 0 && minV > 246;
+}
+
 void DrawImageFig(Graphics& g, const Fig& f)
 {
     Bitmap* img = DecodeCdrImage(f.img);
     if (!img) return;
-    if (IsPlaceholderBlack(img)) {
+    if (IsPlaceholderBlack(img) || IsPlaceholderWhite(img, f.iw, f.ih, f.unit)) {
         delete img;
         return;
     }
@@ -2386,6 +2418,7 @@ void DrawImageCoverClipped(Graphics& g, const Fig& f, const RectF& clip)
         return;
     Bitmap* img = DecodeCdrImage(f.img);
     if (!img) return;
+    if (IsPlaceholderBlack(img) || IsPlaceholderWhite(img, f.iw, f.ih, f.unit)) { delete img; return; }
     const REAL iw = (REAL)img->GetWidth();
     const REAL ih = (REAL)img->GetHeight();
     if (iw <= 0 || ih <= 0) { delete img; return; }
@@ -2412,6 +2445,7 @@ void DrawImageClippedAt(Graphics& g, const Fig& f, const RectF& dest, const Rect
     if (vis.Width <= 0 || vis.Height <= 0) return;
     Bitmap* img = DecodeCdrImage(f.img);
     if (!img) return;
+    if (IsPlaceholderBlack(img) || IsPlaceholderWhite(img, f.iw, f.ih, f.unit)) { delete img; return; }
     const REAL iw = (REAL)img->GetWidth();
     const REAL ih = (REAL)img->GetHeight();
     if (iw <= 0 || ih <= 0) { delete img; return; }
@@ -2833,6 +2867,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     // 在页面上挑一个没有填充的空框（宽高比最接近、且没被别的段占用），按
     // cover 缩放进去并裁到框内。内容和框本来就在同一空间时 scale≈1。
     std::map<int, RectF> unitBox;
+    std::map<int, int> unitImages;   // 段号 → 这段内容里有几张位图
     for (auto& f : painter.figs()) {
         if (f->page != pageIndex || f->unit < 0) continue;
         RectF b;
@@ -2840,6 +2875,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             if (f->path.GetBounds(&b) != Ok) continue;
         } else if (f->kind == Fig::Image) {
             b = RectF(f->ix, f->iy, f->iw, f->ih);
+            unitImages[f->unit]++;
         } else {
             continue;
         }
@@ -2852,6 +2888,31 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             REAL x1 = std::max(it->second.X + it->second.Width, b.X + b.Width);
             REAL y1 = std::max(it->second.Y + it->second.Height, b.Y + b.Height);
             it->second = RectF(x0, y0, x1 - x0, y1 - y0);
+        }
+    }
+
+    // 只有「带位图」的段才值得落框：纯矢量的孤立内容多半是矢量图案填充的瓷砖
+    // （足球的六边形网格就是这样），按落框流程整块画上去会把页面糊满。
+    if (!getenv("CDR_UNIT_SHAPES")) {
+        for (auto it = unitBox.begin(); it != unitBox.end();) {
+            if (unitImages.find(it->first) == unitImages.end()) it = unitBox.erase(it);
+            else ++it;
+        }
+    }
+    // 孤立内容段（合成段号 >= 0x40000000）里，内容严丝合缝落在页面内的，说明
+    // 它本来就在页坐标里、别处已经画过一遍（拼图整幅 696.9×522.7 就是页大小），
+    // 再按落框画一次就是重复上墨。只有「比页面还大一圈」的段（中秋赏月的月亮
+    // 774×774 对 595×842 页）才说明坐标系不对、需要落框缩放。
+    if (!getenv("CDR_UNIT_INSIDE")) {
+        for (auto it = unitBox.begin(); it != unitBox.end();) {
+            const RectF& b = it->second;
+            const float tol = 6.0f;
+            if (it->first >= 0x40000000 && b.X >= pageR.X - tol && b.Y >= pageR.Y - tol &&
+                b.X + b.Width <= pageR.X + pageR.Width + tol &&
+                b.Y + b.Height <= pageR.Y + pageR.Height + tol)
+                it = unitBox.erase(it);
+            else
+                ++it;
         }
     }
 
@@ -3094,6 +3155,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     // 绘制次序：Corel 里 PowerClip 的照片贴在展架底板上、而 logo/文字又压在
     // 照片之上。所以一旦这张页面有落框的 PowerClip 内容，就按「底板 → 内容
     // → 其余图元」三遍画，否则保持文件里的原始次序。
+    gCdrPageArea = (double)view.Width * (double)view.Height;
     struct DFig { const Fig* f; int idx; };
     std::vector<DFig> order;
     int drawIdx = 0;
@@ -3351,3 +3413,5 @@ bool CdrDumpFigures(const std::wstring& path, int pageIndex, const std::wstring&
     fclose(df);
     return true;
 }
+
+

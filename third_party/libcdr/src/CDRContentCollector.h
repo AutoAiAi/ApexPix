@@ -166,6 +166,7 @@ private:
   bool m_clptHasXform;
   double m_clptScale, m_clptDx, m_clptDy;
   std::map<unsigned, std::vector<ClptDeferredUnit> > m_clptDeferred;
+  std::vector<ClptDeferredUnit> m_orphanUnits;
 
   CDRParserState &m_ps;
 };

@@ -190,12 +190,17 @@ void libcdr::CDRContentCollector::_endPage()
     m_contentOutputElementsQueue.front().draw(m_painter);
     m_contentOutputElementsQueue.pop();
   }
-  if (m_ps.m_clptDirect && !m_ps.m_clptDryRun)
+  if (!m_ps.m_clptDryRun)
   {
     // PowerClip content assigned to this page is drawn on top of the
     // regular page content, clipped to its container object.
     unsigned pageIndex = m_pageIndex ? m_pageIndex - 1 : 0;
     auto iter = m_clptDeferred.find(pageIndex);
+    if (getenv("CDR_DEBUG_VECT"))
+      fprintf(stderr, "[defer] page=%u has=%d units=%lu painter=%d\n", pageIndex,
+              (int)(iter != m_clptDeferred.end()),
+              (unsigned long)(iter != m_clptDeferred.end() ? iter->second.size() : 0),
+              m_painter ? 1 : 0);
     if (iter != m_clptDeferred.end())
     {
       for (const auto &unit : iter->second)
@@ -225,6 +230,21 @@ void libcdr::CDRContentCollector::_endPage()
       }
       m_clptDeferred.erase(iter);
     }
+  }
+  if (m_painter && !m_orphanUnits.empty())
+  {
+    if (getenv("CDR_DEBUG_VECT"))
+      fprintf(stderr, "[defer] orphan units=%lu\n", (unsigned long)m_orphanUnits.size());
+    for (const auto &unit : m_orphanUnits)
+    {
+      librevenge::RVNGPropertyList clipProps;
+      clipProps.insert("cdr:unit", (int)unit.spnd);
+      m_painter->startLayer(clipProps);
+      for (const auto &outputList : unit.lists)
+        outputList.draw(m_painter);
+      m_painter->endLayer();
+    }
+    m_orphanUnits.clear();
   }
   if (m_painter && getenv("CDR_CLPT_IMG"))
   {
@@ -910,6 +930,38 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
   }
   if (level <= m_currentVectLevel)
   {
+    // 非 direct 模式：vect 里“没挂到任何 clpt”的图元（中秋赏月的月亮、
+    // 鼠标的条纹底）以前直接丢掉。把它们打包成一段“待落框内容”，交给渲染侧
+    // 按容器空框 cover 缩放并裁剪——这正是渲染侧 unit 流程在干的事。
+    if (getenv("CDR_DEBUG_VECT"))
+      fprintf(stderr, "[orphan] close level=%u spnd=%u stack=%lu queue=%lu direct=%d\n", level,
+              m_spnd, (unsigned long)m_fillOutputElementsStack.size(),
+              (unsigned long)m_fillOutputElementsQueue.size(), (int)m_ps.m_clptDirect);
+    if (!getenv("CDR_ORPHAN_OFF") && !m_ps.m_clptDirect && !m_ps.m_clptDryRun &&
+        (!m_fillOutputElementsStack.empty() || !m_fillOutputElementsQueue.empty()))
+    {
+      static unsigned sOrphanId = 0x40000000u;
+      ClptDeferredUnit unit;
+      unit.spnd = ++sOrphanId;
+      unit.hasClip = false;
+      unit.clipX = unit.clipY = unit.clipW = unit.clipH = 0.0;
+      unit.hasXform = false;
+      unit.scale = 1.0;
+      unit.dx = unit.dy = 0.0;
+      while (!m_fillOutputElementsStack.empty())
+      {
+        unit.lists.push_back(m_fillOutputElementsStack.top());
+        m_fillOutputElementsStack.pop();
+      }
+      while (!m_fillOutputElementsQueue.empty())
+      {
+        unit.lists.push_back(m_fillOutputElementsQueue.front());
+        m_fillOutputElementsQueue.pop();
+      }
+      unsigned pi = m_pageIndex ? m_pageIndex - 1 : 0;
+      (void)pi;
+      m_orphanUnits.push_back(std::move(unit));
+    }
     m_currentVectLevel = 0;
     m_outputElementsStack = &m_contentOutputElementsStack;
     m_outputElementsQueue = &m_contentOutputElementsQueue;
@@ -1747,3 +1799,4 @@ void libcdr::CDRContentCollector::collectStyleId(unsigned styleId)
 }
 
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */
+
