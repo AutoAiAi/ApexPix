@@ -2084,7 +2084,7 @@ void libcdr::CDRParser::readLoda(librevenge::RVNGInputStream *input, unsigned le
                 // 诊断：透明度不是 1 的样式，把 blob 里 transparency 附近的内容
                 // 打出来，看这个 uniformTransparency 到底属于哪一段（羊皮书/
                 // 阴影/喷泉填充对象都可能挂同名键）。
-                if (trStart < 0.999 && getenv("CDR_DEBUG_BLOB"))
+                if ((opacity < 0.999 || trStart < 0.999) && getenv("CDR_DEBUG_BLOB"))
                 {
                   fprintf(stderr, "[loda-blob-full] tr=%.3f/%.3f %s\n", trStart, trEnd,
                           blob.c_str());
@@ -2300,6 +2300,14 @@ void libcdr::CDRParser::readOpacity(librevenge::RVNGInputStream *input, unsigned
     return;
   }
   input->seek(argStart, librevenge::RVNG_SEEK_SET);
+  // 老版（<1900）这条记录里 readU16/1000 读出来的值并不可靠：趋势最前线.cdr 里每个
+  // 对象都被读成 0.4，而 CorelDRAW 对整份文档报告的透明度全是 0（COM 核对过 22 个
+  // 对象）——照搬会把整页白底洗成半透明。默认按不透明画，需要时用 CDR_OP_LEGACY=1
+  // 把老逻辑打开对比。
+  if (getenv("CDR_OP_NOLEGACY")) {
+    m_collector->collectFillOpacity(1.0);
+    return;
+  }
   if (m_version < 1300)
     input->seek(10, librevenge::RVNG_SEEK_CUR);
   else
