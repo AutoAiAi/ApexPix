@@ -16,7 +16,8 @@
 
 param(
     [Parameter(Mandatory = $true)][string]$File,
-    [string]$Out = ""
+    [string]$Out = "",
+    [int]$Page = 1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,7 +36,10 @@ $dumpFile = Join-Path $dumpDir 'figs.txt'
 if (-not (Test-Path $dumpFile)) { throw "本程序 dump 失败" }
 
 $figs = @()
+$curPage = 0
 foreach ($l in Get-Content $dumpFile) {
+    if ($l -match '^==== page (\d+)') { $curPage = [int]$Matches[1]; continue }
+    if ($curPage -ne $Page) { continue }
     if ($l -match '^\#(\d+) (shape|image|text) bbox=\(([-0-9.]+),([-0-9.]+) ([0-9.]+)x([0-9.]+)\)') {
         $figs += [pscustomobject]@{
             idx = [int]$Matches[1]; kind = $Matches[2]
@@ -60,7 +64,7 @@ if (-not $doc) {
     $openedByUs = $true
 }
 $doc.Unit = 4   # cm
-$pg = $doc.Pages.Item(1)
+$pg = $doc.Pages.Item($Page)
 $sh = $pg.Shapes
 
 $objs = @()

@@ -611,8 +611,18 @@ struct FamilyEntry
     FontFamily* fam = nullptr;
 };
 
+// 纯拉丁文本（无 CJK/全角字符）—— 缺字体时用 Arial 替，宽度比雅黑更接近
+// CorelDRAW 的排法（「Full category」实测 Corel 148.8，雅黑只排到 132.6）
+static bool TextIsLatin(const std::wstring& t)
+{
+    if (t.empty()) return false;
+    for (wchar_t c : t)
+        if (c > 0x7F) return false;
+    return true;
+}
+
 // ------------------------------------------------------------------ 绘制辅助
-const FontFamily* PickFamily(const std::wstring& name)
+const FontFamily* PickFamily(const std::wstring& name, bool latinOnly = false)
 {
     // GDI+ 对象不能放进函数静态变量：它们会在 GdiplusShutdown 之后析构，届时
     // GdipDeleteFontFamily 拿到的是非法句柄（实测会 0xC0000005）。所以缓存用
@@ -624,7 +634,10 @@ const FontFamily* PickFamily(const std::wstring& name)
         for (auto& e : *cache)
             if (e.name == key) return e.fam;
         FontFamily* fam = new FontFamily(key.c_str());
-        if (fam->GetLastStatus() != Ok) {
+        // GetLastStatus 对未安装的字体名也可能返回 Ok（GDI+ 是延迟解析的），
+        // 必须再用 IsAvailable 确认，否则「华文细黑」会被当成存在、实际却
+        // 由系统悄悄换成别的字体，排出来的字宽和 CorelDRAW 差一截。
+        if (fam->GetLastStatus() != Ok || !fam->IsAvailable()) {
             delete fam;
             return nullptr;
         }
@@ -669,6 +682,13 @@ const FontFamily* PickFamily(const std::wstring& name)
                                              name.c_str(), e.second.c_str());
                         return f2;
                     }
+        }
+    }
+    if (latinOnly) {
+        if (FontFamily* fam = lookup(L"Arial")) {
+            if (dbgText && !name.empty()) fprintf(stderr, "pickfont: %.24ls -> Arial (latin fallback)\n",
+                                                   name.c_str());
+            return fam;
         }
     }
     for (auto fb : kFallbacks) {
@@ -1457,7 +1477,7 @@ void MeasureLine(Graphics& g, const TextLine& line, Metrics& m)
     m.lineH = 0;
     for (auto& r : line.runs) {
         int style = (r.bold ? FontStyleBold : 0) | (r.italic ? FontStyleItalic : 0);
-        m.fonts.emplace_back(new Font(PickFamily(r.font), (REAL)r.size, style, UnitPixel));
+        m.fonts.emplace_back(new Font(PickFamily(r.font, TextIsLatin(r.text)), (REAL)r.size, style, UnitPixel));
         // 必须用 Typographic 格式量：默认 MeasureString 会在每段两端各留约 1/6 em
         // 的“字形外扩”余量，逐段拼接时这些余量变成字与字之间的空隙（表现为
         // 「1 、 N 款 头 …」这种散开的排版），累积起来还会把整行推出画面。
@@ -1523,7 +1543,7 @@ static void LayoutParagraph(Graphics& g, const TextLine& line, float maxW,
     g.ResetTransform();  // 同上：量出来的必须是 pt，不能带画布缩放
     for (auto& r : line.runs) {
         int style = (r.bold ? FontStyleBold : 0) | (r.italic ? FontStyleItalic : 0);
-        fonts.emplace_back(new Font(PickFamily(r.font), (REAL)r.size, style, UnitPixel));
+        fonts.emplace_back(new Font(PickFamily(r.font, TextIsLatin(r.text)), (REAL)r.size, style, UnitPixel));
         int n = (int)r.text.size();
         std::vector<float> p((size_t)n + 1, 0);
         StringFormat sf(StringFormat::GenericTypographic());
