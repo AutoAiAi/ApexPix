@@ -452,6 +452,98 @@ Bitmap* ApplyAlphaPlane(Bitmap* src, const std::vector<BYTE>& plane)
     return outBmp;
 }
 
+// 这份位图字节是不是「32 位 BMP 且 alpha 全 0」：Corel 常见写法，alpha 没用，
+// 真正的透明在另一张蒙版里。
+static bool CdrBmpAlphaAllZero(const std::vector<BYTE>& b)
+{
+    if (b.size() < 54 || b[0] != 'B' || b[1] != 'M') return false;
+    if (Rd32(&b[14]) != 40) return false;
+    const int w = (int)(int32_t)Rd32(&b[18]);
+    const int h = (int)(int32_t)Rd32(&b[22]);
+    if (w <= 0 || h <= 0 || Rd16(&b[28]) != 32) return false;
+    const size_t stride = (size_t)w * 4;
+    if (b.size() < 54 + stride * (size_t)h) return false;
+    const size_t n = (size_t)w * (size_t)h;
+    const size_t step = n / 4096 ? n / 4096 : 1;
+    const BYTE* px = &b[54];
+    for (size_t i = 0; i < n; i += step)
+        if (px[i * 4 + 3] != 0) return false;
+    return true;
+}
+
+// 「烘进底图」的另一种形态：位图存成 32 位但 alpha 全 0，画面外围铺一整片纯色
+// （Corel 常见的中性灰 192）。四边命中率高、整体覆盖率合理时把它抠成透明。
+Bitmap* KeyFlatSurround(Bitmap* src)
+{
+    if (!src) return nullptr;
+    UINT w = src->GetWidth(), h = src->GetHeight();
+    if (w < 32 || h < 32 || (unsigned long long)w * h > 40ull * 1000 * 1000) return nullptr;
+
+    BitmapData bd;
+    Rect lock(0, 0, (INT)w, (INT)h);
+    if (src->LockBits(&lock, ImageLockModeRead, PixelFormat32bppARGB, &bd) != Ok) return nullptr;
+    const int stride = bd.Stride;
+    std::vector<BYTE> px((size_t)stride * h);
+    memcpy(px.data(), bd.Scan0, px.size());
+    src->UnlockBits(&bd);
+    auto at = [&](int x, int y) -> BYTE* { return px.data() + (size_t)y * stride + x * 4; };
+
+    const BYTE* c = at(0, 0);
+    if (PxSat(c) > 24) return nullptr;            // 角落必须是中性色（灰/黑/白）
+    const int tol = 10;
+    auto same = [&](const BYTE* p) {
+        return abs((int)p[0] - (int)c[0]) <= tol &&
+               abs((int)p[1] - (int)c[1]) <= tol &&
+               abs((int)p[2] - (int)c[2]) <= tol;
+    };
+
+    // 四条边的命中率都得高，避免「照片角落恰好是灰」这种误判
+    int edgeHit = 0, edgeAll = 0;
+    for (int x = 0; x < (int)w; ++x) { edgeAll += 2; edgeHit += same(at(x, 0)) + same(at(x, (int)h - 1)); }
+    for (int y = 1; y + 1 < (int)h; ++y) { edgeAll += 2; edgeHit += same(at(0, y)) + same(at((int)w - 1, y)); }
+    if (edgeAll == 0 || edgeHit < edgeAll * 85 / 100) return nullptr;
+
+    // 覆盖率：太少抠不出底，几乎整张是纯色块则别动
+    size_t hit = 0, total = 0;
+    for (int y = 0; y < (int)h; y += 2)
+        for (int x = 0; x < (int)w; x += 2) { ++total; hit += same(at(x, y)); }
+    if (total == 0 || hit < total / 8 || hit > total * 92 / 100) return nullptr;
+
+    std::vector<BYTE> mask((size_t)w * h);
+    for (int y = 0; y < (int)h; ++y)
+        for (int x = 0; x < (int)w; ++x)
+            mask[(size_t)y * w + x] = same(at(x, y)) ? 0 : 255;
+    std::vector<BYTE> soft = mask;
+    for (int y = 1; y + 1 < (int)h; ++y)
+        for (int x = 1; x + 1 < (int)w; ++x) {
+            int sum = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) sum += mask[(size_t)(y + dy) * w + (x + dx)];
+            soft[(size_t)y * w + x] = (BYTE)(sum / 9);
+        }
+
+    Bitmap* outBmp = new Bitmap((INT)w, (INT)h, PixelFormat32bppPARGB);
+    if (outBmp->GetLastStatus() != Ok) { delete outBmp; return nullptr; }
+    BitmapData od;
+    if (outBmp->LockBits(&lock, ImageLockModeWrite, PixelFormat32bppPARGB, &od) != Ok) {
+        delete outBmp;
+        return nullptr;
+    }
+    for (int y = 0; y < (int)h; ++y) {
+        BYTE* dst = (BYTE*)od.Scan0 + (size_t)y * od.Stride;
+        for (int x = 0; x < (int)w; ++x) {
+            BYTE a = soft[(size_t)y * w + x];
+            const BYTE* s = at(x, y);
+            dst[x * 4 + 0] = (BYTE)((s[0] * a + 127) / 255);
+            dst[x * 4 + 1] = (BYTE)((s[1] * a + 127) / 255);
+            dst[x * 4 + 2] = (BYTE)((s[2] * a + 127) / 255);
+            dst[x * 4 + 3] = a;
+        }
+    }
+    outBmp->UnlockBits(&od);
+    return outBmp;
+}
+
 // CDR 里的位图：先解出来，再尽量还原 Corel 的位图透明
 Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
 {
@@ -490,6 +582,15 @@ Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
     if (keyed) {
         delete img;
         return keyed;
+    }
+    // ③ 再兜底：32 位但 alpha 全 0 的位图，外围常烘着一整片纯中性灰
+    //    （区徽.cdr 的香港徽记：500×500、灰 192 铺底）。只对「alpha 一行都非零」的源图动手。
+    if (!_wgetenv(L"CDR_FLATKEY_NO") && (CdrBmpAlphaAllZero(b) || _wgetenv(L"CDR_FLAT_ANY"))) {
+        Bitmap* flat = KeyFlatSurround(img);
+        if (flat) {
+            delete img;
+            return flat;
+        }
     }
     return img;
 }
