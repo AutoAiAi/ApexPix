@@ -296,7 +296,7 @@ static int parseColourString(const char *colourString, libcdr::CDRColor &colour,
   if (val.size() >= 5)
   {
     colour.m_colorValue = val[0] | (val[1] << 8) | (val[2] << 16) | (val[3] << 24);
-    opacity = (double)val[4] / 100.0;
+    opacity = 1.0;  // 颜色串末位是「色调百分比」不是透明度，交给下面按白色混合，别当 alpha
   }
   else if (val.size() >= 4)
   {
@@ -306,7 +306,7 @@ static int parseColourString(const char *colourString, libcdr::CDRColor &colour,
       colour.m_colorValue = val[0] | (val[1] << 16) | (val[2] << 24);
     else
       colour.m_colorValue = val[0] | (val[1] << 8) | (val[2] << 16);
-    opacity = (double)val[3] / 100.0;
+    opacity = 1.0;  // 同上
   }
   else if (val.size() >= 2)
   {
@@ -315,7 +315,7 @@ static int parseColourString(const char *colourString, libcdr::CDRColor &colour,
     else
     {
       colour.m_colorValue = val[0];
-      opacity = (double)val[1] / 100.0;
+      opacity = 1.0;  // 同上
     }
   }
   else if (val.size() >= 1)
