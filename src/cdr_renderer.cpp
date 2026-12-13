@@ -2437,6 +2437,24 @@ void ApplyCdrPreviewFallback(const std::wstring& path, DIB32& out)
     if (getenv("CDR_DEBUG_DISP"))
         fprintf(stderr, "[disp] fallback ink=%.3f previewInk=%.3f %dx%d -> %dx%d\n", ink, pvInk,
                 pv.w, pv.h, out.w, out.h);
+    // 96x96 的 8bpp 缩略图带抖动噪点，放大前先做两遍均值模糊，避免出现方格纹
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<BYTE> src = pv.rgb;
+        for (int y = 0; y < pv.h; ++y)
+            for (int x = 0; x < pv.w; ++x) {
+                int acc[3] = {0, 0, 0}, n = 0;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int xx = x + dx, yy = y + dy;
+                        if (xx < 0 || yy < 0 || xx >= pv.w || yy >= pv.h) continue;
+                        const BYTE* q = src.data() + ((size_t)yy * pv.w + xx) * 3;
+                        for (int c = 0; c < 3; ++c) acc[c] += q[c];
+                        ++n;
+                    }
+                BYTE* p = pv.rgb.data() + ((size_t)y * pv.w + x) * 3;
+                for (int c = 0; c < 3; ++c) p[c] = (BYTE)(acc[c] / n);
+            }
+    }
     memset(out.bits.data(), 0xFF, out.bits.size());
     double s = std::min((double)out.w / pv.w, (double)out.h / pv.h);
     int dw = (int)(pv.w * s), dh = (int)(pv.h * s);
