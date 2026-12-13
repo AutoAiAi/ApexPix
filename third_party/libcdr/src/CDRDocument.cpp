@@ -150,10 +150,15 @@ static void computeClptPageAssignment(CDRParserState &ps,
     // 内容画布和页面对象常常不在同一个坐标系（有的文件 clpt 内容是一套
     // 小数值），先按画布试；对不上再用容器对象框（页面坐标）认领。
     auto ownerIter = owners.find(canvasIter.first);
-    const CDRBox probe = (ownerIter != owners.end() && ownerIter->second.getWidth() > 0.0 &&
-                          ownerIter->second.getHeight() > 0.0)
-                             ? ownerIter->second
-                             : canvas;
+    // 容器对象框只有在“和画布差不多大”时才是真的容器；比画布大 1.5 倍以上
+    // 的多半是上一段内容/外层群组的框，拿它当探针和裁剪框会把内容张到别处。
+    const bool ownerUsable =
+        ownerIter != owners.end() && ownerIter->second.getWidth() > 0.0 &&
+        ownerIter->second.getHeight() > 0.0 &&
+        (canvas.getWidth() * canvas.getHeight() <= 0.0 ||
+         ownerIter->second.getWidth() * ownerIter->second.getHeight() <=
+             1.5 * canvas.getWidth() * canvas.getHeight());
+    const CDRBox probe = ownerUsable ? ownerIter->second : canvas;
     double bestScore = 0.0;
     std::vector<unsigned> bestPages;
     for (const auto &pageIter : pageObjectBoxes)
@@ -187,25 +192,33 @@ static void computeClptPageAssignment(CDRParserState &ps,
       // 缩放铺进去、按框裁剪，出来的位置/比例和 Corel 里基本一致。
       if (!getenv("CDR_CLPT_NOGUESS"))
       {
-        unsigned pageIdx = 0;
-        size_t most = 0;
+        double bestAspect = 1e9;
+        unsigned bestPage = 0;
+        CDRBox bestBox;
+        bool haveBest = false;
+        const double cw = canvas.getWidth();
+        const double ch = canvas.getHeight();
+        const double canvasAspect = (cw > 0.0 && ch > 0.0) ? cw / ch : 0.0;
         for (const auto &pageIter2 : pageObjectBoxes)
-          if (pageIter2.second.size() > most)
-          {
-            most = pageIter2.second.size();
-            pageIdx = pageIter2.first;
-          }
-        auto pageIter2 = pageObjectBoxes.find(pageIdx);
-        if (pageIter2 != pageObjectBoxes.end())
         {
+          const unsigned pageIdx = pageIter2.first;
+          if (pageIdx >= ps.m_pages.size() || canvasAspect <= 0.0)
+            continue;
           const CDRPage &page2 = ps.m_pages[pageIdx];
           const double pageArea2 = page2.width * page2.height;
-          const double cw = canvas.getWidth();
-          const double ch = canvas.getHeight();
-          double bestAspect = 1e9;
-          CDRBox bestBox;
-          bool haveBest = false;
-          for (const auto &box : pageIter2->second)
+          // 这一页已经放过内容框时，新框应该和它有相同的“套系”尺寸：同一个
+          // 模板里的照片位是一批同样大的框。差太多的框多半属于别的页——
+          // 版式相同的两页在几何上完全对称，光看宽高比是分不开的。
+          double usedArea = 0.0;
+          for (const auto &pIter : ps.m_clptPage)
+          {
+            if (pIter.second != pageIdx)
+              continue;
+            auto fIter = ps.m_clptFrame.find(pIter.first);
+            if (fIter != ps.m_clptFrame.end())
+              usedArea = std::max(usedArea, fIter->second.getWidth() * fIter->second.getHeight());
+          }
+          for (const auto &box : pageIter2.second)
           {
             if (box.getWidth() <= 0.0 || box.getHeight() <= 0.0)
               continue;
@@ -213,34 +226,35 @@ static void computeClptPageAssignment(CDRParserState &ps,
               continue; // 页面背景
             if (box.getWidth() * box.getHeight() < 0.02 * pageArea2)
               continue; // 太小的文字块/图标
-            const double aspect = box.getWidth() / box.getHeight();
-            const double canvasAspect = cw / ch;
-            if (canvasAspect <= 0.0)
-              continue;
-            const double d = fabs(log(aspect / canvasAspect));
+            const double boxArea = box.getWidth() * box.getHeight();
+            if (usedArea > 0.0 && (boxArea > usedArea * 3.0 || boxArea < usedArea * 0.3))
+              continue; // 和本页已用的框不是同一套尺寸
+            const double d = fabs(log((box.getWidth() / box.getHeight()) / canvasAspect));
             if (d < bestAspect)
             {
               bestAspect = d;
               bestBox = box;
+              bestPage = pageIdx;
               haveBest = true;
             }
           }
-          if (haveBest)
-          {
-            // 猜出来的框只用来“允许这段内容被画出来”，不用它裁剪/缩放：
-            // 画布坐标和页面对象不在同一空间，拿猜的框去裁只会裁空。
-            // 真正的落地交给渲染侧按图元实际包围盒处理。
-            ps.m_clptPage[canvasIter.first] = pageIdx;
-            ps.m_clptFrame[canvasIter.first] = CDRBox(0, 0, 0, 0);
-            lastPage = pageIdx;
-            if (getenv("CDR_DEBUG_VECT"))
-              fprintf(stderr,
-                      "[clpt] guessed spnd=%u page=%u dAspect=%.2f frame=(%.1f,%.1f)-(%.1f,%.1f)\n",
-                      canvasIter.first, pageIdx, bestAspect, bestBox.getMinX(),
-                      bestBox.getMinY(), bestBox.getMinX() + bestBox.getWidth(),
-                      bestBox.getMinY() + bestBox.getHeight());
-            continue;
-          }
+        }
+        if (haveBest)
+        {
+          // 猜出来的框只用来“允许这段内容被画出来”和统计已用尺寸，不拿去
+          // 裁剪/缩放：画布坐标和页面对象不在同一空间，拿猜的框去裁只会
+          // 裁空。真正的落地交给渲染侧按图元实际包围盒处理。
+          ps.m_clptPage[canvasIter.first] = bestPage;
+          ps.m_clptFrame[canvasIter.first] = bestBox;
+          ps.m_clptGuessFrames.insert(canvasIter.first);
+          lastPage = bestPage;
+          if (getenv("CDR_DEBUG_VECT"))
+            fprintf(stderr,
+                    "[clpt] guessed spnd=%u page=%u dAspect=%.2f frame=(%.1f,%.1f)-(%.1f,%.1f)\n",
+                    canvasIter.first, bestPage, bestAspect, bestBox.getMinX(),
+                    bestBox.getMinY(), bestBox.getMinX() + bestBox.getWidth(),
+                    bestBox.getMinY() + bestBox.getHeight());
+          continue;
         }
       }
       continue;
@@ -258,8 +272,7 @@ static void computeClptPageAssignment(CDRParserState &ps,
     lastPage = assigned;
     // 容器框：优先用容器对象自己的框（页面坐标，最准），否则退回到
     // 页面对象里和内容画布最贴合的那个。
-    if (ownerIter != owners.end() && ownerIter->second.getWidth() > 0.0 &&
-        ownerIter->second.getHeight() > 0.0)
+    if (ownerUsable)
     {
       ps.m_clptFrame[canvasIter.first] = ownerIter->second;
       if (getenv("CDR_DEBUG_VECT"))

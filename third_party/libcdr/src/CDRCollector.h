@@ -58,6 +58,8 @@ public:
   std::map<unsigned, CDRBox> m_clptCanvasBox; // clpt spnd -> its content canvas
   std::set<unsigned> m_usedVectIds;           // clpt spnds really used by a
                                               // type-10 fill (don't draw twice)
+  std::set<unsigned> m_clptGuessFrames;       // 框是“猜”出来的：只用来占位/统计，
+                                              // 不能拿去裁剪或缩放内容
 
   unsigned _getRGBColor(const CDRColor &color);
   unsigned getBMPColor(const CDRColor &color);

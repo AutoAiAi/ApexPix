@@ -2024,8 +2024,10 @@ void DrawImageFigAt(Graphics& g, const Fig& f, const RectF& dest)
 void DrawImageCoverClipped(Graphics& g, const Fig& f, const RectF& clip)
 {
     RectF dest = CoverIntoClip(f.ix, f.iy, f.iw, f.ih, clip);
-    RectF vis;
-    RectF::Intersect(vis, dest, clip);
+    RectF vis(0, 0, 0, 0);
+    // GDI+ 的 Intersect 在不相交时不会改动输出矩形，所以必须初始化并看返回值
+    if (!RectF::Intersect(vis, dest, clip))
+        return;
     if (vis.Width <= 0 || vis.Height <= 0 || dest.Width <= 0 || dest.Height <= 0)
         return;
     Bitmap* img = DecodeCdrImage(f.img);
@@ -2051,8 +2053,8 @@ void DrawImageCoverClipped(Graphics& g, const Fig& f, const RectF& clip)
 void DrawImageClippedAt(Graphics& g, const Fig& f, const RectF& dest, const RectF& clip)
 {
     if (dest.Width <= 0 || dest.Height <= 0) return;
-    RectF vis;
-    RectF::Intersect(vis, dest, clip);
+    RectF vis(0, 0, 0, 0);
+    if (!RectF::Intersect(vis, dest, clip)) return;
     if (vis.Width <= 0 || vis.Height <= 0) return;
     Bitmap* img = DecodeCdrImage(f.img);
     if (!img) return;
@@ -2189,8 +2191,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
         if (b.Width <= 0 && b.Height <= 0) continue;
         if (f->hasClip) {
-            RectF ic;
-            RectF::Intersect(ic, b, f->clip);
+            RectF ic(0, 0, 0, 0);
+            if (!RectF::Intersect(ic, b, f->clip)) continue;
             b = ic;
             if (b.Width <= 0 && b.Height <= 0) continue;
         }
@@ -2223,8 +2225,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 b = RectF(f->tx, f->ty, f->tw, f->th);
                 // 文本框与实体内容交集参与取景；实体内容为空时按框本身
                 if (hasContent0) {
-                    RectF ic;
-                    RectF::Intersect(ic, b, contentB0);
+                    RectF ic(0, 0, 0, 0);
+                    if (!RectF::Intersect(ic, b, contentB0)) continue;
                     if (ic.Width <= 0 && ic.Height <= 0) continue;
                     b = ic;
                 }
@@ -2234,8 +2236,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         // 被裁剪的图元按裁剪后的可见范围参与取景（裁剪后不可见的内容
         // 不应撑大画面，例如容器外被 CorelDRAW 裁掉的水印）
         if (f->hasClip) {
-            RectF ic;
-            RectF::Intersect(ic, b, f->clip);
+            RectF ic(0, 0, 0, 0);
+            if (!RectF::Intersect(ic, b, f->clip)) continue;
             b = ic;
             if (b.Width <= 0 && b.Height <= 0) continue;
         }
@@ -2252,7 +2254,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
 
     RectF view = pageR;
     if (hasContent) {
-        RectF inter;
+        RectF inter(0, 0, 0, 0);
         RectF::Intersect(inter, pageR, contentB);
         double pageArea = (double)pageR.Width * pageR.Height;
         double contArea = (double)contentB.Width * contentB.Height;
@@ -2331,8 +2333,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             if (f->kind != Fig::Shape || f->hasClip) continue;
             // 容器是矩形框（Corel 的 PowerClip 框/占位框）。字形、图标这些
             // 复杂路径不是容器：这里要求顶点数很少，避免把大号数字的白色
-            // 字腔当成框，把照片塞到文字区上面。
-            if (f->path.GetPointCount() > 8) continue;
+            // 字腔当成框，把照片塞到文字区上面。圆角/带细分的矩形会有十几
+            // 个顶点，所以阈值放到 24。
+            if (f->path.GetPointCount() > 24) continue;
             if (f->st.stroke != 0) continue;
             if (f->st.opacity < 0.10f) continue;
             RectF b;
@@ -2354,8 +2357,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             for (size_t i = 0; i < cands.size(); ++i) {
                 RectF b;
                 cands[i]->path.GetBounds(&b);
-                RectF ic;
-                RectF::Intersect(ic, sb, b);
+                RectF ic(0, 0, 0, 0);
+                if (!RectF::Intersect(ic, sb, b)) continue;
                 double ia = (double)ic.Width * ic.Height;
                 if (ia <= 0) continue;
                 Pair pr;
@@ -2400,8 +2403,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             const RectF* bestPg = nullptr;
             double bestA = 0;
             for (auto& bg : pageCsList) {
-                RectF ic;
-                RectF::Intersect(ic, sb, bg);
+                RectF ic(0, 0, 0, 0);
+                if (!RectF::Intersect(ic, sb, bg)) continue;
                 double ia = (double)ic.Width * ic.Height;
                 if (ia > bestA) {
                     bestA = ia;
@@ -2409,8 +2412,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 }
             }
             if (!bestPg) continue;
-            RectF pg;
-            RectF::Intersect(pg, sb, *bestPg);
+            RectF pg(0, 0, 0, 0);
+            if (!RectF::Intersect(pg, sb, *bestPg)) continue;
             if (pg.Width > 0 && pg.Height > 0) {
                 unitFrame[kv.first] = pg;
                 unitSrc[kv.first] = sb;

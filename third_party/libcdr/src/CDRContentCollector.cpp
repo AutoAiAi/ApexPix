@@ -1560,7 +1560,8 @@ void libcdr::CDRContentCollector::collectSpnd(unsigned spnd)
         // The container object this clpt was matched to defines the visible
         // area; convert it to the output coordinates of the page.
         auto frameIter = m_ps.m_clptFrame.find(spnd);
-        if (frameIter != m_ps.m_clptFrame.end())
+        if (frameIter != m_ps.m_clptFrame.end() &&
+            !m_ps.m_clptGuessFrames.count(spnd))
         {
           const CDRBox &box = frameIter->second;
           const double x1 = box.getMinX() - m_page.offsetX;
