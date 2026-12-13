@@ -1717,6 +1717,35 @@ static Color ComposeColor(Doc& doc, ObjP cs, const std::vector<double>& v) {
         size_t fnIdx = (head == "Separation") ? 3 : 3;
         ObjP alt = cs->arr.size() > altIdx ? doc.Res(cs->arr[altIdx]) : nullptr;
         ObjP fn = cs->arr.size() > fnIdx ? doc.Res(cs->arr[fnIdx]) : nullptr;
+
+        // DeviceN 分色名若全是标准印刷油墨（Cyan/Magenta/Yellow/Black），
+        // 其 tint transform 实质就是把 n 个分量原样铺到 CMYK 上（缺失分量补 0）。
+        // Illustrator 导出的 [Cyan Magenta Yellow] 铁版渐变就属于这类，直接按下标落位，
+        // 比让 Type 4 / 采样函数退化稳妥（早前整块渐变被当 RGB 解释，青条显绿、品红条显蓝）。
+        if (head == "DeviceN" && cs->arr.size() >= 2) {
+            ObjP names = doc.Res(cs->arr[1]);
+            if (names && names->t == Obj::Arr && !names->arr.empty() && v.size() >= names->arr.size()) {
+                std::vector<int> slot;
+                bool known = true;
+                for (size_t i = 0; i < names->arr.size(); ++i) {
+                    ObjP nm = doc.Res(names->arr[i]);
+                    std::string s = (nm && nm->t == Obj::Name) ? nm->str : "";
+                    if (s == "Cyan") slot.push_back(0);
+                    else if (s == "Magenta") slot.push_back(1);
+                    else if (s == "Yellow") slot.push_back(2);
+                    else if (s == "Black") slot.push_back(3);
+                    else { known = false; break; }
+                }
+                if (known) {
+                    std::vector<double> comps(4, 0.0);
+                    for (size_t i = 0; i < slot.size(); ++i) comps[slot[i]] = v[i];
+                    ObjP altCS = doc.Res(alt);
+                    if (altCS && CSComps(doc, altCS) == 4) return CmykColor(comps[0], comps[1], comps[2], comps[3]);
+                    if (altCS) return ComposeColor(doc, altCS, comps);
+                    return CmykColor(comps[0], comps[1], comps[2], comps[3]);
+                }
+            }
+        }
         std::vector<double> comps;
         if (alt) {
             int na = CSComps(doc, alt);
@@ -1749,7 +1778,7 @@ void Interp::FillShading(ObjP sh) {
 
     ObjP fn = doc_.Res(sh->Get("Function"));
     if (!fn) return;
-    int ncomp = CSComps(doc_, sh->Get("ColorSpace"));
+    // 颜色空间不再靠 CSComps 猜分量，交给 ComposeColor 逐类换算
 
     bool ext0 = false, ext1 = false;
     ObjP ex = doc_.Res(sh->Get("Extend"));
@@ -1856,20 +1885,12 @@ void Interp::FillShading(ObjP sh) {
                 continue;
             }
             EvalFunc(doc_, fn, tt, val, 0);
-            double R = 0, G = 0, B = 0;
-            if (ncomp == 1 && val.size() >= 1) {
-                R = G = B = val[0];
-            } else if (ncomp == 4 && val.size() >= 4) {
-                unsigned char rgb[3];
-                CmykProfileToRgb8(val[0], val[1], val[2], val[3], rgb);
-                R = rgb[0] / 255.0;
-                G = rgb[1] / 255.0;
-                B = rgb[2] / 255.0;
-            } else if (val.size() >= 3) {
-                R = val[0]; G = val[1]; B = val[2];
-            } else if (val.size() == 1) {
-                R = G = B = val[0];
-            }
+            // 不再按分量个数硬猜：走完整颜色空间换算，DeviceN/Separation/ICCBased
+            // 的渐变条才能转成正确的 RGB（早前把 DeviceN 三分量直接当 RGB 用）。
+            Color sc = ComposeColor(doc_, sh->Get("ColorSpace"), val);
+            double R = sc.GetRed() / 255.0;
+            double G = sc.GetGreen() / 255.0;
+            double B = sc.GetBlue() / 255.0;
             double A = std::max(0.0f, std::min(1.0f, cur_.fillA));
             if (haveMask) {
                 int mx = x0 + px, my = y0 + py;
