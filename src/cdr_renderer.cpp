@@ -10,6 +10,7 @@
 // 2821,608 这种位置）。直接按页面框绘制会得到一张白纸，所以先量出真实内容范围，
 // 内容完全落在页面外时改用内容包围盒取景。
 #include "cdr_renderer.h"
+#include "image_ops.h"
 
 #include <windows.h>
 #include <gdiplus.h>
@@ -546,6 +547,13 @@ Bitmap* SvgFillToBitmap(const std::vector<BYTE>& b, double* tileW, double* tileH
         memcpy((BYTE*)bd.Scan0 + (size_t)y * bd.Stride, d.bits.data() + (size_t)y * d.stride,
                (size_t)d.w * 4);
     bmp->UnlockBits(&bd);
+    // CDR_FILLPNG=<目录> 时把解码出来的图案瓦片存成 PNG，直接看图案解成什么样
+    if (const wchar_t* dp = _wgetenv(L"CDR_FILLPNG")) {
+        static int pngN = 0;
+        wchar_t path[MAX_PATH];
+        swprintf_s(path, MAX_PATH, L"%s\\tile_%03d.png", dp, pngN++);
+        SaveImageAs(bmp, path);
+    }
     return bmp;
 }
 

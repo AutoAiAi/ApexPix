@@ -971,17 +971,33 @@ private:
             return new SolidBrush(Color((BYTE)(255 * alpha), 128, 128, 128));
 
         std::vector<std::pair<double, Color>> stops;
-        for (auto* k : gn->kids) {
-            if (k->tag != L"stop") continue;
-            std::wstring off = k->Get(L"offset", L"0");
-            double o = ToD(off);
-            if (!off.empty() && off.back() == L'%') o /= 100.0;
-            Paint pp;
-            ParseColor(k->Get(L"stop-color", L"black"), pp);
-            Color c = pp.color;
-            double so = ToD(k->Get(L"stop-opacity", L"1"), 1);
-            BYTE aa = (BYTE)std::max(0.0f, std::min(255.0f, c.GetA() * (float)so * alpha));
-            stops.push_back({o, Color(aa, c.GetR(), c.GetG(), c.GetB())});
+        // Corel 导出的 SVG 里渐变常用「xlink:href 继承」写法：grad2 只写方向，色标全在
+        // grad1 里。以前只看自己的 <stop>，取不到色标就当黑色画，整片图案变黑。
+        Node* stopSrc = gn;
+        for (int depth = 0; depth < 6 && stopSrc; ++depth) {
+            bool has = false;
+            for (auto* k : stopSrc->kids)
+                if (k->tag == L"stop") { has = true; break; }
+            if (has) break;
+            std::wstring href = stopSrc->Get(L"xlink:href", L"");
+            if (href.empty()) href = stopSrc->Get(L"href", L"");
+            if (href.empty() || href[0] != L'#') { stopSrc = nullptr; break; }
+            auto hi = ids.find(href.substr(1));
+            stopSrc = (hi == ids.end()) ? nullptr : hi->second;
+        }
+        if (stopSrc) {
+            for (auto* k : stopSrc->kids) {
+                if (k->tag != L"stop") continue;
+                std::wstring off = k->Get(L"offset", L"0");
+                double o = ToD(off);
+                if (!off.empty() && off.back() == L'%') o /= 100.0;
+                Paint pp;
+                ParseColor(k->Get(L"stop-color", L"black"), pp);
+                Color c = pp.color;
+                double so = ToD(k->Get(L"stop-opacity", L"1"), 1);
+                BYTE aa = (BYTE)std::max(0.0f, std::min(255.0f, c.GetA() * (float)so * alpha));
+                stops.push_back({o, Color(aa, c.GetR(), c.GetG(), c.GetB())});
+            }
         }
         if (stops.empty()) return new SolidBrush(Color((BYTE)(255 * alpha), 0, 0, 0));
         std::sort(stops.begin(), stops.end(),
