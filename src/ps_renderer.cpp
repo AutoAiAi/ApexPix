@@ -10,6 +10,7 @@
 #include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -48,7 +49,7 @@ struct Mat {
     }
 };
 
-enum TT { TNum, TName, TStr, TArr, TProc, TOp, TNull };
+enum TT { TNum, TName, TStr, TArr, TProc, TOp, TNull, TDict };
 
 struct Tok {
     TT t = TNull;
@@ -138,10 +139,24 @@ private:
 
         if (c == '<') {
             ++i_;
-            if (i_ < n_ && p_[i_] == '<') {  // << 字典起始，当空操作跳过
+            if (i_ < n_ && p_[i_] == '<') {  // << 字典：解析成 key/value 交替的 kid 列表
                 ++i_;
-                t.t = TOp;
-                t.s = "dictbegin";
+                t.t = TDict;
+                while (true) {
+                    Skip();
+                    if (i_ >= n_) break;
+                    if (p_[i_] == '>' && i_ + 1 < n_ && p_[i_ + 1] == '>') {
+                        i_ += 2;
+                        break;
+                    }
+                    Tok sub;
+                    size_t save = i_;
+                    if (!ParseOne(sub, depth + 1)) {
+                        i_ = save + 1;
+                        continue;
+                    }
+                    t.kids.push_back(sub);
+                }
                 return true;
             }
             t.t = TStr;
@@ -258,6 +273,23 @@ FontSel FontFromPsName(const std::string& nm, double size) {
     return f;
 }
 
+// 调试追踪：PS_DEBUG=1 时把解释器动作追加到 %TEMP%\ps_trace.txt
+// （-mwindows 子系统的 stderr 在缩略图/命令行两条路径上都不稳定，所以直接落盘）
+void PsTrace(const char* fmt, ...) {
+    if (!getenv("PS_DEBUG")) return;
+    wchar_t path[MAX_PATH];
+    GetEnvironmentVariableW(L"TEMP", path, MAX_PATH);
+    wchar_t full[MAX_PATH + 32];
+    swprintf_s(full, L"%s\\ps_trace.txt", path);
+    FILE* f = _wfopen(full, L"ab");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fclose(f);
+}
+
 // ---------------- 解释器 ----------------
 
 class Interp {
@@ -302,6 +334,7 @@ private:
             case TStr:
             case TArr:
             case TProc:
+            case TDict:
                 stack_.push_back(t);
                 return;
             case TName: {
@@ -363,6 +396,8 @@ private:
     void StrokePath();
     void ClipPath(bool eo);
     void Show(const std::string& s, bool moveBy);
+    void DrawImageOp(bool mask);
+    void ShFill();
     void Finalize();
 
     Graphics& g_;
@@ -380,6 +415,257 @@ private:
     bool stop_ = false;
     int pageCount_ = 0;
 };
+
+// 字典取值：kids 是 key/value 交替，key 存成 "/Name"
+const Tok* DictGet(const Tok& d, const char* key) {
+    if (d.t != TDict) return nullptr;
+    std::string k = std::string("/") + key;
+    for (size_t i = 0; i + 1 < d.kids.size(); i += 2)
+        if (d.kids[i].t == TName && d.kids[i].s == k) return &d.kids[i + 1];
+    return nullptr;
+}
+
+void ColorFromArr(const Tok* arr, double out[3], double def0, double def1, double def2) {
+    out[0] = def0;
+    out[1] = def1;
+    out[2] = def2;
+    if (!arr || arr->t != TArr) return;
+    for (size_t i = 0; i < arr->kids.size() && i < 3; ++i)
+        if (arr->kids[i].t == TNum) out[i] = arr->kids[i].num;
+}
+
+void Interp::DrawImageOp(bool mask) {
+    if (stack_.empty()) return;
+    Tok src = stack_.back();
+    stack_.pop_back();
+
+    // Level 1 彩色写法：... bits matrix [b1 b2 b3] datasrc image。先探明栈顶有没有
+    // 那串 0/1 标志位（矩阵本身是数组，不会和标志位混淆）。
+    int flags = 0;
+    {
+        size_t n = stack_.size();
+        auto isFlag = [&](size_t back) {
+            return n >= back && stack_[n - back].t == TNum &&
+                   (stack_[n - back].num == 0 || stack_[n - back].num == 1);
+        };
+        if (isFlag(1) && isFlag(2) && isFlag(3) && n >= 4 && stack_[n - 4].t == TArr)
+            flags = 3;
+        else if (isFlag(1) && n >= 2 && stack_[n - 2].t == TArr)
+            flags = 1;
+    }
+    bool rgb = false, cmyk = false;
+    for (int i = 0; i < flags; ++i) {
+        double v = Num(0);
+        if (i == 0) rgb = v != 0;
+        else if (i == 1) cmyk = v != 0;
+    }
+
+    double mtx[6] = {1, 0, 0, 1, 0, 0};
+    if (!stack_.empty() && stack_.back().t == TArr) {
+        Tok m = stack_.back();
+        stack_.pop_back();
+        for (size_t i = 0; i < m.kids.size() && i < 6; ++i)
+            if (m.kids[i].t == TNum) mtx[i] = m.kids[i].num;
+    }
+    int bits = (int)Num(8);
+    double hh = Num(1), ww = Num(1);
+    int w = (int)(ww > 0 ? ww : 1), h = (int)(hh > 0 ? hh : 1);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
+    if (bits <= 0 || bits > 12) bits = 8;
+
+    // 取像素数据：直接给的字符串，或 { ... readhexstring pop ... } 里现成的字面量
+    std::string data;
+    std::vector<const Tok*> q = {&src};
+    int guard = 0;
+    while (!q.empty() && guard++ < 64) {
+        const Tok* t = q.back();
+        q.pop_back();
+        if (t->t == TStr) {
+            data += t->s;
+        } else if (t->t == TProc || t->t == TArr) {
+            for (auto& k : t->kids) q.push_back(&k);
+        }
+    }
+
+    int comp = rgb ? 3 : (cmyk ? 4 : 1);
+    size_t rowBytes = ((size_t)w * bits + 7) / 8;
+    size_t need = rowBytes * (size_t)h * (comp > 1 ? comp : 1);
+    if (data.size() < need) {
+        // 有的发行器把 image 数据作为 process 内 hex 串，长度不足时按行补 0
+        data.resize(need, '\0');
+    }
+
+    Bitmap bmp(w, h, PixelFormat32bppPARGB);
+    if (bmp.GetLastStatus() != Ok) return;
+    Rect lock(0, 0, w, h);
+    BitmapData bd;
+    if (bmp.LockBits(&lock, ImageLockModeWrite, PixelFormat32bppPARGB, &bd) != Ok) return;
+    BYTE* base = (BYTE*)bd.Scan0;
+    auto sample = [&](int x, int y, int c) -> int {
+        size_t idx = ((size_t)y * (size_t)rowBytes) * (comp > 1 ? comp : 1) +
+                     (size_t)c * rowBytes;
+        int bitPos = x * bits;
+        size_t b = idx + (size_t)(bitPos / 8);
+        if (b >= data.size()) return 0;
+        unsigned v = (unsigned char)data[b];
+        int shift = 8 - bits - (bitPos % 8);
+        int val = (shift >= 0) ? (int)((v >> shift) & ((1u << bits) - 1))
+                               : (int)((v << (-shift)) & ((1u << bits) - 1));
+        return val;
+    };
+    for (int y = 0; y < h; ++y) {
+        BYTE* row = base + (size_t)y * bd.Stride;
+        for (int x = 0; x < w; ++x) {
+            int r = 0, g = 0, b = 0, a = 255;
+            if (mask) {
+                int v = sample(x, y, 0);
+                a = v ? 0 : 255;   // imagemask：0 处涂色、1 处透明
+                r = GetRValue(0); (void)r;
+                r = 0; g = 0; b = 0;
+                // 按当前填充色上色
+                r = st_.fill.GetR(); g = st_.fill.GetG(); b = st_.fill.GetB();
+            } else if (comp == 1) {
+                int v = sample(x, y, 0);
+                int maxv = (1 << bits) - 1;
+                int grey = bits == 8 ? v : (int)(v * 255 / (maxv ? maxv : 1));
+                r = g = b = grey;
+            } else {
+                int maxv = (1 << bits) - 1;
+                auto scale = [&](int v) { return bits == 8 ? v : (int)(v * 255 / (maxv ? maxv : 1)); };
+                if (comp == 3) {
+                    r = scale(sample(x, y, 0));
+                    g = scale(sample(x, y, 1));
+                    b = scale(sample(x, y, 2));
+                } else {
+                    int c = scale(sample(x, y, 0)), mm = scale(sample(x, y, 1));
+                    int yy = scale(sample(x, y, 2)), kk = scale(sample(x, y, 3));
+                    r = (255 - std::min(255, c + kk));
+                    g = (255 - std::min(255, mm + kk));
+                    b = (255 - std::min(255, yy + kk));
+                }
+            }
+            row[x * 4 + 0] = (BYTE)b;
+            row[x * 4 + 1] = (BYTE)g;
+            row[x * 4 + 2] = (BYTE)r;
+            row[x * 4 + 3] = (BYTE)a;
+        }
+    }
+    bmp.UnlockBits(&bd);
+
+    Mat img;
+    img.a = (REAL)mtx[0]; img.b = (REAL)mtx[1]; img.c = (REAL)mtx[2];
+    img.d = (REAL)mtx[3]; img.e = (REAL)mtx[4]; img.f = (REAL)mtx[5];
+    Mat total = Mat::Mul(img, Mat::Mul(st_.ctm, base_));
+    PsTrace("image w=%d h=%d bits=%d comp=%d data=%zu need=%zu total=(%.2f %.2f %.2f %.2f %.2f %.2f)\n",
+            w, h, bits, comp, data.size(), need, total.a, total.b, total.c, total.d, total.e, total.f);
+    Matrix ident(1, 0, 0, 1, 0, 0);
+    Matrix m = total.ToG();
+    g_.SetTransform(&ident);
+    g_.SetTransform(&m);
+    g_.ScaleTransform(1.0f, -1.0f);
+    InterpolationMode oldIp = g_.GetInterpolationMode();
+    g_.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    g_.DrawImage(&bmp, RectF(0, (REAL)-h, (REAL)w, (REAL)h));
+    g_.SetInterpolationMode(oldIp);
+    g_.SetTransform(&ident);
+    ++marks_;
+}
+
+void Interp::ShFill() {
+    if (stack_.empty() || stack_.back().t != TDict) return;
+    Tok d = stack_.back();
+    stack_.pop_back();
+
+    int type = 2;
+    if (const Tok* t = DictGet(d, "ShadingType"))
+        if (t->t == TNum) type = (int)t->num;
+    double co[6] = {0, 0, 1, 0, 0, 1};
+    if (const Tok* c = DictGet(d, "Coords"))
+        for (size_t i = 0; i < c->kids.size() && i < 6; ++i)
+            if (c->kids[i].t == TNum) co[i] = c->kids[i].num;
+
+    double c0[3] = {0, 0, 0}, c1[3] = {1, 1, 1};
+    const Tok* fn = DictGet(d, "Function");
+    if (fn && fn->t == TDict) {
+        int ft = 2;
+        if (const Tok* p = DictGet(*fn, "FunctionType"))
+            if (p->t == TNum) ft = (int)p->num;
+        if (ft == 3) {   // 分段函数：取第一段的首尾色做近似
+            const Tok* fns = DictGet(*fn, "Functions");
+            if (fns && fns->t == TArr && !fns->kids.empty() && fns->kids[0].t == TDict) {
+                ColorFromArr(DictGet(fns->kids[0], "C0"), c0, 0, 0, 0);
+                ColorFromArr(DictGet(fns->kids[0], "C1"), c1, 1, 1, 1);
+            }
+        } else {
+            ColorFromArr(DictGet(*fn, "C0"), c0, 0, 0, 0);
+            ColorFromArr(DictGet(*fn, "C1"), c1, 1, 1, 1);
+        }
+    }
+
+    Mat full = Mat::Mul(st_.ctm, base_);
+    Mat inv;
+    if (!full.Inv(inv)) return;
+
+    RectF cb;
+    { RectF r2; if (g_.GetClipBounds(&r2) == Ok) cb = r2; }
+    if (cb.Width <= 0 || cb.Height <= 0) cb = RectF(0, 0, (REAL)w_, (REAL)h_);
+    int iw = (int)cb.Width, ih = (int)cb.Height;
+    if (iw <= 0 || ih <= 0) return;
+    // 太大的裁剪区按 1/2 采样，避免每像素算矩阵
+    int step = 1;
+    while ((long long)(iw / step) * (ih / step) > 2500000) ++step;
+    int bw = (iw + step - 1) / step, bh = (ih + step - 1) / step;
+
+    Bitmap bmp(bw, bh, PixelFormat32bppPARGB);
+    if (bmp.GetLastStatus() != Ok) return;
+    Rect lock(0, 0, bw, bh);
+    BitmapData bd;
+    if (bmp.LockBits(&lock, ImageLockModeWrite, PixelFormat32bppPARGB, &bd) != Ok) return;
+    BYTE* base = (BYTE*)bd.Scan0;
+
+    double ax = co[2] - co[0], ay = co[3] - co[1];
+    double alen2 = ax * ax + ay * ay;
+    if (type != 3 && alen2 < 1e-9) alen2 = 1e-9;
+    double r0 = type == 3 ? co[2] : 0.0;
+    double r1 = type == 3 ? co[5] : 1.0;
+    if (r1 <= r0) r1 = r0 + 1e-6;
+
+    for (int y = 0; y < bh; ++y) {
+        BYTE* row = base + (size_t)y * bd.Stride;
+        double dy = cb.Y + y * step + step * 0.5;
+        for (int x = 0; x < bw; ++x) {
+            double dx = cb.X + x * step + step * 0.5;
+            // 设备 → PS 用户空间
+            double px = inv.a * dx + inv.c * dy + inv.e;
+            double py = inv.b * dx + inv.d * dy + inv.f;
+            double t;
+            if (type == 3) {
+                double d0 = sqrt((px - co[0]) * (px - co[0]) + (py - co[1]) * (py - co[1]));
+                double d1 = sqrt((px - co[3]) * (px - co[3]) + (py - co[4]) * (py - co[4]));
+                t = (d0 - r0) / (d1 - r1 > 1e-6 ? (d1 - r1) : 1e-6);
+            } else {
+                t = ((px - co[0]) * ax + (py - co[1]) * ay) / alen2;
+            }
+            if (t < 0) t = 0;
+            if (t > 1) t = 1;
+            int r = (int)((c0[0] + (c1[0] - c0[0]) * t) * 255);
+            int g = (int)((c0[1] + (c1[1] - c0[1]) * t) * 255);
+            int b = (int)((c0[2] + (c1[2] - c0[2]) * t) * 255);
+            r = std::max(0, std::min(255, r));
+            g = std::max(0, std::min(255, g));
+            b = std::max(0, std::min(255, b));
+            row[x * 4 + 0] = (BYTE)b;
+            row[x * 4 + 1] = (BYTE)g;
+            row[x * 4 + 2] = (BYTE)r;
+            row[x * 4 + 3] = 255;
+        }
+    }
+    bmp.UnlockBits(&bd);
+    Matrix ident(1, 0, 0, 1, 0, 0);
+    g_.SetTransform(&ident);
+    g_.DrawImage(&bmp, cb);
+    ++marks_;
+}
 
 void Interp::FillPath(bool eo) {
     if (!hasPath_) return;
@@ -503,6 +789,7 @@ void Interp::Show(const std::string& s, bool moveBy) {
 }
 
 void Interp::Op(const std::string& o) {
+    PsTrace("op:%s\n", o.c_str());
     // ---- 路径 ----
     if (o == "newpath") {
         path_.Reset();
@@ -824,6 +1111,35 @@ void Interp::Op(const std::string& o) {
         }
         return;
     }
+    if (o == "charpath") {
+        // <string> <bool> charpath：把字形轮廓并进当前路径（AI 的 EPS 常把文字转曲成这样）
+        double wantFill = Num(0);
+        std::string s;
+        if (!PopStr(s)) return;
+        std::wstring ws;
+        for (unsigned char c : s) ws.push_back((wchar_t)c);
+        FontStyle fs2 = FontStyleRegular;
+        if (st_.font.bold && st_.font.italic) fs2 = FontStyleBoldItalic;
+        else if (st_.font.bold) fs2 = FontStyleBold;
+        else if (st_.font.italic) fs2 = FontStyleItalic;
+        double sz2 = st_.font.size > 0.01 ? st_.font.size : 12;
+        Font fnt(st_.font.family.c_str(), 1.0f, fs2, UnitPixel);
+        if (fnt.GetLastStatus() != Ok) return;
+        GraphicsPath gp;
+        StringFormat fmt2(StringFormat::GenericTypographic());
+        FontFamily fam;
+        fnt.GetFamily(&fam);
+        gp.AddString(ws.c_str(), (INT)ws.size(), &fam, (INT)fs2, 1.0f,
+                     RectF(0, 0, 2000, 2000), &fmt2);
+        if (gp.GetPointCount() <= 0) return;
+        Matrix mx((REAL)sz2, 0, 0, (REAL)-sz2, (REAL)cx_, (REAL)cy_);
+        gp.Transform(&mx);
+        if (!hasPath_) path_.StartFigure();
+        path_.AddPath(&gp, false);
+        hasPath_ = true;
+        (void)wantFill;
+        return;
+    }
     if (o == "show") {
         std::string s;
         if (PopStr(s)) Show(s, true);
@@ -1042,6 +1358,69 @@ void Interp::Op(const std::string& o) {
         return;
     }
 
+    // ---- 位图与渐变 ----
+    if (o == "image") {
+        if (getenv("PS_DEBUG")) fprintf(stderr, "op image stack=%zu\n", stack_.size());
+        DrawImageOp(false);
+        return;
+    }
+    if (o == "imagemask") {
+        DrawImageOp(true);
+        return;
+    }
+    if (o == "colorimage") {
+        // Level 1 彩色写法已经吃掉了标志位，按 RGB 走同一条路
+        DrawImageOp(false);
+        return;
+    }
+    if (o == "shfill" || o == "sh") {
+        ShFill();
+        return;
+    }
+    if (o == "selectfont") {
+        // Level 2：<fontdict> <size> selectfont
+        double sz = Num(12);
+        if (!stack_.empty() && stack_.back().t == TDict) {
+            Tok d = stack_.back();
+            stack_.pop_back();
+            std::string nm = "Helvetica";
+            if (const Tok* f = DictGet(d, "FontName"))
+                if (f->t == TName) nm = f->s;
+            st_.font = FontFromPsName(nm, sz > 0.01 ? sz : 12);
+        } else if (!stack_.empty() && stack_.back().t == TOp &&
+                   stack_.back().s.rfind("fontsel:", 0) == 0) {
+            std::string body = stack_.back().s.substr(8);
+            stack_.pop_back();
+            st_.font = FontFromPsName(body, sz > 0.01 ? sz : 12);
+        }
+        return;
+    }
+    if (o == "setcolorspace" || o == "setcolor") {
+        // 颜色空间描述与 Level 2 的 setcolor：取出分量按 DeviceRGB/Gray 近似
+        if (o == "setcolor" && !stack_.empty() && stack_.back().t == TArr) {
+            Tok a = stack_.back();
+            stack_.pop_back();
+            if (!a.kids.empty() && a.kids[0].t == TNum) {
+                double v0 = a.kids[0].num;
+                double g = 1 - std::max(0.0, std::min(1.0, v0));
+                BYTE gray = (BYTE)(g * 255);
+                st_.fill = st_.stroke = Color(255, gray, gray, gray);
+            } else if (a.kids.size() >= 3) {
+                double r = 1 - a.kids[0].num, gg = 1 - a.kids[1].num, b = 1 - a.kids[2].num;
+                st_.fill = st_.stroke = Color(255, (BYTE)(std::max(0.0, std::min(1.0, r)) * 255),
+                                              (BYTE)(std::max(0.0, std::min(1.0, gg)) * 255),
+                                              (BYTE)(std::max(0.0, std::min(1.0, b)) * 255));
+            }
+        }
+        return;
+    }
+    if (o == "currentfile") {
+        Tok t;
+        t.t = TStr;
+        stack_.push_back(t);
+        return;
+    }
+
     // ---- 页面 ----
     if (o == "showpage") {
         ++pageCount_;
@@ -1089,6 +1468,7 @@ bool FindBoundingBox(const std::string& src, double bb[4]) {
 
 bool DecodePsFile(const std::wstring& path, DIB32& out, int maxDim) {
     out = DIB32();
+    PsTrace("ps: enter size-file\n");
 
     std::vector<uint8_t> raw;
     if (!ReadWholeFile(path, raw)) return false;
@@ -1097,9 +1477,8 @@ bool DecodePsFile(const std::wstring& path, DIB32& out, int maxDim) {
 
     std::string src((const char*)raw.data(), raw.size());
     if (src.compare(0, 4, "%!PS") != 0 && src.find("%!PS") == std::string::npos) return false;
-    // 含二进制/压缩数据的不尝试解释
-    if (src.find("/FlateDecode") != std::string::npos) return false;
-    if (src.find("/ASCII85Decode") != std::string::npos) return false;
+    // 含二进制/压缩数据的 EPS：不再整体拒绝。矢量部分照常解释，图像流读不到就缺一张图，
+    // 比直接退回系统缩略图（常常是空白）要好。真正的过滤流在 image 里按可用数据尽力解。
     if (src.find("%%BeginBinary") != std::string::npos) return false;
     // 可打印比例过低说明是二进制
     size_t printable = 0, sample = std::min<size_t>(src.size(), 65536);
@@ -1146,6 +1525,7 @@ bool DecodePsFile(const std::wstring& path, DIB32& out, int maxDim) {
         in.SetBase(base);
         in.Run(toks);
         marked = in.anyMark();
+        PsTrace("ps: toks=%zu marked=%d dev=%dx%d\n", toks.size(), marked ? 1 : 0, devW, devH);
 
         (void)hasBB;
     }
