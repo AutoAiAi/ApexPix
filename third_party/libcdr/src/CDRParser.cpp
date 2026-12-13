@@ -2312,7 +2312,7 @@ void libcdr::CDRParser::readOpacity(librevenge::RVNGInputStream *input, unsigned
   // 对象都被读成 0.4，而 CorelDRAW 对整份文档报告的透明度全是 0（COM 核对过 22 个
   // 对象）——照搬会把整页白底洗成半透明。默认按不透明画，需要时用 CDR_OP_LEGACY=1
   // 把老逻辑打开对比。
-  if (getenv("CDR_OP_NOLEGACY")) {
+  if (!getenv("CDR_OP_LEGACY")) {
     m_collector->collectFillOpacity(1.0);
     return;
   }
