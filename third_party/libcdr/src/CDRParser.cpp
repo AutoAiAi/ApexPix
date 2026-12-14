@@ -1526,7 +1526,10 @@ void libcdr::CDRParser::readTrfd(librevenge::RVNGInputStream *input, unsigned le
         v4 = readFixedPoint(input);
         y0 = (double)readS32(input) / 1000.0;
       }
-      trafos.append(v0, v1, x0, v3, v4, y0);
+      if (getenv("CDR_GRPTRAFO_ROT"))
+        trafos.append(v0, v1, 0.0, v3, v4, 0.0);
+      else
+        trafos.append(v0, v1, x0, v3, v4, y0);
     }
     else if (tmpType == 0x10)
     {
@@ -1557,7 +1560,7 @@ void libcdr::CDRParser::readTrfd(librevenge::RVNGInputStream *input, unsigned le
     }
   }
   if (!trafos.empty())
-    m_collector->collectTransform(trafos,m_version < 400);
+    m_collector->collectTransform(trafos, m_version < 400 || getenv("CDR_GRPTRAFO"));
   input->seek(startPosition+chunkLength, librevenge::RVNG_SEEK_SET);
 }
 

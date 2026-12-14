@@ -845,10 +845,16 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
 void libcdr::CDRContentCollector::collectTransform(const CDRTransforms &transforms, bool considerGroupTransform)
 {
   if (getenv("CDR_DEBUG_TRAFO"))
-    fprintf(stderr, "[xt] objLevel=%u groupLevels=%lu consider=%d scale=(%.3f %.3f) trans=(%.2f %.2f)\n",
+  {
+    double ax = 1.0, ay = 0.0, bx = 0.0, by = 1.0;
+    transforms.applyToPoint(ax, ay);
+    transforms.applyToPoint(bx, by);
+    fprintf(stderr, "[xt] objLevel=%u groupLevels=%lu consider=%d scale=(%.3f %.3f) trans=(%.2f %.2f) mat=(%.3f %.3f %.3f %.3f)\n",
             (unsigned)m_currentObjectLevel, (unsigned long)m_groupLevels.size(), (int)considerGroupTransform,
-            transforms.getScaleX(), transforms.getScaleY(), transforms.getTranslateX(), transforms.getTranslateY());
-  if (m_currentObjectLevel)
+            transforms.getScaleX(), transforms.getScaleY(), transforms.getTranslateX(), transforms.getTranslateY(),
+            ax, ay, bx, by);
+  }
+  if (m_currentObjectLevel && !getenv("CDR_NO_OBJTRAFO"))
     m_currentTransforms = transforms;
   else if (!m_groupLevels.empty() && considerGroupTransform)
     m_groupTransforms.top() = transforms;

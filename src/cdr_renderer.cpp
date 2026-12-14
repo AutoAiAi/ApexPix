@@ -3401,6 +3401,71 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 e.second->blendIdx = k++;
                 e.second->blendN = (int)d2.size();
             }
+            // 混合器（Blend）引擎：文件里存的是 N 个「同款」中间步（位置/朝向都不对，
+            // Corel 是运行时沿混合路径重新排布的）。这里以首尾两个步为端点，把中间步
+            // 重新参数化：几何按 t 线性插值、颜色沿色相环绕插值，得到一条真正的过渡链。
+            if (getenv("CDR_BLEND_ENGINE") && d2.size() >= 8) {
+                Fig* A = d2.front().second;
+                Fig* B = d2.back().second;
+                INT pcA = A->path.GetPointCount(), pcB = B->path.GetPointCount();
+                if (pcA == pcB && pcA > 2) {
+                    std::vector<PointF> pa((size_t)pcA), pb((size_t)pcA);
+                    A->path.GetPathPoints(pa.data(), pcA);
+                    B->path.GetPathPoints(pb.data(), pcA);
+                    double hA = 0, hB = 0;
+                    if (!A->st.stops.empty() && !B->st.stops.empty()) {
+                        Color ca = A->st.stops.front().col, cb = B->st.stops.front().col;
+                        double mx = std::max(ca.GetRed(), std::max(ca.GetGreen(), ca.GetBlue()));
+                        double mn = std::min(ca.GetRed(), std::min(ca.GetGreen(), ca.GetBlue()));
+                        hA = mx == mn ? 0
+                                      : (mx == ca.GetRed()
+                                             ? 60 * fmod((ca.GetGreen() - ca.GetBlue()) / (mx - mn), 6)
+                                             : (mx == ca.GetGreen()
+                                                    ? 60 * ((ca.GetBlue() - ca.GetRed()) / (mx - mn) + 2)
+                                                    : 60 * ((ca.GetRed() - ca.GetGreen()) / (mx - mn) + 4)));
+                        mx = std::max(cb.GetRed(), std::max(cb.GetGreen(), cb.GetBlue()));
+                        mn = std::min(cb.GetRed(), std::min(cb.GetGreen(), cb.GetBlue()));
+                        hB = mx == mn ? 0
+                                      : (mx == cb.GetRed()
+                                             ? 60 * fmod((cb.GetGreen() - cb.GetBlue()) / (mx - mn), 6)
+                                             : (mx == cb.GetGreen()
+                                                    ? 60 * ((cb.GetBlue() - cb.GetRed()) / (mx - mn) + 2)
+                                                    : 60 * ((cb.GetRed() - cb.GetGreen()) / (mx - mn) + 4)));
+                        if (hA < 0) hA += 360;
+                        if (hB < 0) hB += 360;
+                    }
+                    for (size_t kk = 1; kk + 1 < d2.size(); ++kk) {
+                        double t = (double)kk / (double)(d2.size() - 1);
+                        Fig* f = d2[kk].second;
+                        f->path.Reset();
+                        f->path.StartFigure();
+                        for (INT i2 = 0; i2 + 1 < pcA; ++i2) {
+                            float ax = pa[(size_t)i2].X + (pb[(size_t)i2].X - pa[(size_t)i2].X) * (float)t;
+                            float ay = pa[(size_t)i2].Y + (pb[(size_t)i2].Y - pa[(size_t)i2].Y) * (float)t;
+                            float bx = pa[(size_t)i2 + 1].X + (pb[(size_t)i2 + 1].X - pa[(size_t)i2 + 1].X) * (float)t;
+                            float by = pa[(size_t)i2 + 1].Y + (pb[(size_t)i2 + 1].Y - pa[(size_t)i2 + 1].Y) * (float)t;
+                            f->path.AddLine(ax, ay, bx, by);
+                        }
+                        // 已就地重建
+                        double hue = hA - 360.0 * t;
+                        while (hue < 0) hue += 360.0;
+                        while (hue >= 360.0) hue -= 360.0;
+                        double c = 0.85, l = 0.62;
+                        double hp = hue / 60.0, x = c * (1 - fabs(fmod(hp, 2) - 1));
+                        double r = 0, gg = 0, b2 = 0;
+                        if (hp < 1) { r = c; gg = x; } else if (hp < 2) { r = x; gg = c; }
+                        else if (hp < 3) { gg = c; b2 = x; } else if (hp < 4) { gg = x; b2 = c; }
+                        else if (hp < 5) { r = x; b2 = c; } else { r = c; b2 = x; }
+                        double m2 = l - c / 2;
+                        f->st.fill = 1;
+                        f->st.stops.clear();
+                        f->st.fillColor = Color(255, (BYTE)((r + m2) * 255 + 0.5), (BYTE)((gg + m2) * 255 + 0.5),
+                                                (BYTE)((b2 + m2) * 255 + 0.5));
+                    }
+                    if (getenv("CDR_DEBUG_BLEND"))
+                        fprintf(stderr, "[blend-engine] n=%zu pts=%d hA=%.0f hB=%.0f\n", d2.size(), pcA, hA, hB);
+                }
+            }
             if (getenv("CDR_DEBUG_BLEND"))
                 fprintf(stderr, "[blend] key=%s n=%zu\n", kv.first.c_str(), d2.size());
         }
@@ -3625,6 +3690,14 @@ bool CdrDumpFigures(const std::wstring& path, int pageIndex, const std::wstring&
                     f->mirrorY ? 1 : 0, f->img.size());
         if (f->kind == Fig::Shape)
             fprintf(df, " pts=%d", f->path.GetPointCount());
+        if (f->kind == Fig::Shape && f->path.GetPointCount() > 1 && getenv("CDR_DUMP_PATH")) {
+            // 混合步排查：打出前两个点和最后一个点，用来算每个图元的朝向
+            INT pc = f->path.GetPointCount();
+            std::vector<PointF> pp((size_t)pc);
+            f->path.GetPathPoints(pp.data(), pc);
+            fprintf(df, " p0=(%.1f,%.1f) p1=(%.1f,%.1f) pN=(%.1f,%.1f)", pp[0].X, pp[0].Y,
+                    pp[1].X, pp[1].Y, pp[(size_t)pc - 1].X, pp[(size_t)pc - 1].Y);
+        }
         if (f->kind == Fig::Shape)
             fprintf(df, " col=%lu,%lu,%lu stops=%zu",
                     (unsigned long)f->st.fillColor.GetRed(),
