@@ -606,11 +606,58 @@ static Bitmap* DecodeDib32Alpha(const std::vector<BYTE>& b)
     return out;
 }
 
+// 32 位 BMP 的第四字节在 BI_RGB 下是「未使用」，不是 alpha。Corel 存的照片常是这种
+// 写法（整片 alpha=0），GDI+ 照 ARGB 解释就成了全透明图——源图还在，画出来什么都没有。
+// CDR_BMP32_OPAQUE=1 时按 BI_RGB 语义当不透明解出来。
+static Bitmap* DecodeBmp32Opaque(const std::vector<BYTE>& b)
+{
+    if (b.size() < 54 || b[0] != 'B' || b[1] != 'M') return nullptr;
+    if (Rd32(&b[14]) != 40) return nullptr;
+    const int w = (int)(int32_t)Rd32(&b[18]);
+    const int hRaw = (int)(int32_t)Rd32(&b[22]);
+    if (w <= 0 || hRaw == 0 || Rd16(&b[28]) != 32 || Rd32(&b[30]) != 0) return nullptr;
+    const int h = hRaw < 0 ? -hRaw : hRaw;
+    const size_t stride = (size_t)w * 4;
+    if (b.size() < 54 + stride * (size_t)h) return nullptr;
+    if ((unsigned long long)w * h > 40ull * 1000 * 1000) return nullptr;
+
+    Bitmap* out = new Bitmap(w, h, PixelFormat32bppPARGB);
+    if (!out || out->GetLastStatus() != Ok) { delete out; return nullptr; }
+    BitmapData od;
+    Rect lock(0, 0, w, h);
+    if (out->LockBits(&lock, ImageLockModeWrite, PixelFormat32bppPARGB, &od) != Ok) {
+        delete out;
+        return nullptr;
+    }
+    const BYTE* px = &b[54];
+    for (int y = 0; y < h; ++y) {
+        const BYTE* s = px + (size_t)(hRaw > 0 ? (h - 1 - y) : y) * stride;
+        BYTE* d = (BYTE*)od.Scan0 + (size_t)y * od.Stride;
+        for (int x = 0; x < w; ++x) {
+            d[x * 4 + 0] = s[x * 4 + 0];
+            d[x * 4 + 1] = s[x * 4 + 1];
+            d[x * 4 + 2] = s[x * 4 + 2];
+            d[x * 4 + 3] = 255;
+        }
+    }
+    out->UnlockBits(&od);
+    return out;
+}
+
 Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
 {
     if (Bitmap* dib = DecodeDib32Alpha(b)) return dib;
     Bitmap* img = DecodeImageBytes(b);
+    if (!img && CdrBmpAlphaAllZero(b) && _wgetenv(L"CDR_BMP32_OPAQUE"))
+        img = DecodeBmp32Opaque(b);
     if (!img) return nullptr;
+    // 32bpp BI_RGB + 整片 alpha=0：GDI+ 会解成全透明（等于没画），按 BI_RGB 语义重解成不透明
+    if (CdrBmpAlphaAllZero(b) && _wgetenv(L"CDR_BMP32_OPAQUE")) {
+        if (Bitmap* op = DecodeBmp32Opaque(b)) {
+            delete img;
+            img = op;
+        }
+    }
     UINT w = img->GetWidth(), h = img->GetHeight();
     // ① 首选：CDR 里存的 8bpp alpha 蒙版（和 CorelDRAW 显示完全一致）
     //    注意 Bitmaps.dat 里同尺寸的 8bpp 记录未必是这张图的蒙版（可能是别的位图
@@ -2484,6 +2531,10 @@ static bool IsPlaceholderWhite(Bitmap* img, float figW, float figH, int unit)
 void DrawImageFig(Graphics& g, const Fig& f)
 {
     Bitmap* img = DecodeCdrImage(f.img);
+    if (getenv("CDR_DEBUG_IMFIG"))
+        fprintf(stderr, "[imfig] bytes=%zu dec=%dx%d rect=%.1f,%.1f %.1fx%.1f unit=%d\n", f.img.size(),
+                img ? (int)img->GetWidth() : -1, img ? (int)img->GetHeight() : -1, f.ix, f.iy, f.iw, f.ih,
+                f.unit);
     if (!img) return;
     if (IsPlaceholderBlack(img) || IsPlaceholderWhite(img, f.iw, f.ih, f.unit)) {
         delete img;

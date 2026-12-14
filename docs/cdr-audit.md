@@ -309,3 +309,21 @@ libcdr 在非 direct 模式下遇到「在 vect 里、但没挂到 clpt」的图
 结论：花布的残差是**图层叠加语义**（谁压谁、叠印模式），不是解析缺口；同样的结论对 软盘（5 盘旋转叠放）、拼图（内容异）成立。继续在这三张上抠 COM/PDF 之外的语义收益很低，先把能确定的记录进文档。
 
 （本轮新增调试开关，默认全部关闭，不影响出图：`CDR_DEBUG_STROKE`、`CDR_STROKE_K`、`CDR_ORDER_REV`、`CDR_TILE_PHX/PHY`、`CDR_DEBUG_FILLIMG`、`CDR_FILLIMG_DUMP`、`CDR_FILLPNG`。）
+
+### 户型图(简) 40.2 / 拼图 39.9：差的是「透明度」和「PowerClip」，不是解析缺口
+
+**户型图(简)**：ink 43.6 vs 43.5 —— 几何、覆盖率几乎完全一致，只有颜色深浅不同。查 Corel 导出的 `ref\户型图(简).pdf` 得到权威解释：
+
+| 图案 | 页面对象 | ExtGState | 说明 |
+|---|---|---|---|
+| 木地板 | `/P29` | `/GS28` → `/ca .3` | 30% alpha 叠在白底上，所以是淡米色 |
+| 蓝格瓷砖 | `/P32` `/P35` | `/GS31` `/GS34` → `/ca .5` | 50% alpha |
+| 灰瓷砖 | `/P38` | `/GS37` → `/ca .38` | 38% alpha |
+
+而我们的 dump 里这几个对象全是 `op=1.00`；`CDR_OP_LEGACY=1` 重跑 dump 仍是 `op=1.00`，出图逐像素不变。**结论**：v1100 老格式的「每对象 uniform transparency」确实没落进我们解析到的记录里（与 小蚁雄兵 同一类）。PDF 里那条 `/ca` 是真值，文件侧仍未定位。
+
+**拼图**：48 个拼块全是 `fill=1 col=178,178,178 stroke=1`（文件里就是纯灰），另有一个图片对象 `#49 bbox=696.9×522.7 bytes=1920054`。把这个字节落盘（`CDR_DUMP_IMG`）得到：800×600、32bpp、BI_RGB 的合法 BMP，且第 4 字节**全为 0**（BI_RGB 下该字节本就不使用，GDI+ 却按 ARGB 解成全透明）。为此新增 `CDR_BMP32_OPAQUE` + `DecodeBmp32Opaque()`（按 BI_RGB 语义把 alpha 补成 255）——**出图逐像素不变**，说明不是 alpha 问题：`[imfig]` 日志显示 `DrawImageFig` 根本没被调用，这个图片对象到不了绘制层，屏幕上那点模糊影像是 DISP 预览兜底画的。
+
+Corel 侧的正确语义是「照片被 48 个拼块 PowerClip 裁出来」——纯灰拼块是容器，照片在容器里。我们要么补 PowerClip 容器语义，要么只能用拼块并集当裁剪近似；两种都不在本轮可验证范围内。
+
+（`CDR_BMP32_OPAQUE` 默认关，区徽 仍是 7.8、全量 16.26 无回归。新增调试开关：`CDR_DEBUG_IMFIG`。）
