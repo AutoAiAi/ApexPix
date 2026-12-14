@@ -750,6 +750,8 @@ bool libcdr::CDRParser::parseRecord(librevenge::RVNGInputStream *input, const st
       if (listType == CDR_FOURCC_cmpr)
       {
         cmprsize  = readU32(input);
+        if (getenv("CDR_DEBUG_CMPR"))
+          fprintf(stderr, "[cmpr] level=%u size=%u off=%ld\n", (unsigned)level, cmprsize, input->tell());
         input->seek(12, librevenge::RVNG_SEEK_CUR);
         if (readU32(input) != CDR_FOURCC_CPng)
           return false;
@@ -761,7 +763,10 @@ bool libcdr::CDRParser::parseRecord(librevenge::RVNGInputStream *input, const st
       else if (listType == CDR_FOURCC_page)
         m_collector->collectPage(level);
       else if (listType == CDR_FOURCC_obj)
+      {
+        if (getenv("CDR_DEBUG_CMPR")) fprintf(stderr, "[obj] level=%u\n", (unsigned)level);
         m_collector->collectObject(level);
+      }
       else if (listType == CDR_FOURCC_grp || listType == CDR_FOURCC_lnkg)
         m_collector->collectGroup(level);
       else if ((listType & 0xffffff) == CDR_FOURCC_CDR || (listType & 0xffffff) == CDR_FOURCC_cdr)
