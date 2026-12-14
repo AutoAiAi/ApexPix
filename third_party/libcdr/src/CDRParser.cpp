@@ -788,6 +788,30 @@ bool libcdr::CDRParser::parseRecord(librevenge::RVNGInputStream *input, const st
 
       bool compressed = (listType == CDR_FOURCC_cmpr ? true : false);
       CDRInternalStream tmpStream(input, cmprsize, compressed);
+      if (compressed && getenv("CDR_DUMP_CMPR"))
+      {
+        long save = tmpStream.tell();
+        tmpStream.seek(0, librevenge::RVNG_SEEK_SET);
+        std::vector<unsigned char> buf;
+        while (!tmpStream.isEnd())
+        {
+          unsigned long n = 0;
+          const unsigned char *p = tmpStream.read(8192, n);
+          if (!n || !p) break;
+          buf.insert(buf.end(), p, p + n);
+        }
+        static int dumpIdx = 0;
+        char path[512];
+        snprintf(path, sizeof(path), "%s\\cmpr_%d.bin", getenv("CDR_DUMP_CMPR"), dumpIdx++);
+        FILE *f = fopen(path, "wb");
+        if (f)
+        {
+          fwrite(buf.data(), 1, buf.size(), f);
+          fclose(f);
+        }
+        fprintf(stderr, "[cmpr-dump] %s %zu\n", path, buf.size());
+        tmpStream.seek(save, librevenge::RVNG_SEEK_SET);
+      }
       if (!compressed)
       {
         if (!parseRecords(&tmpStream, blockLengths, level+1))
@@ -1956,6 +1980,23 @@ void libcdr::CDRParser::readLoda(librevenge::RVNGInputStream *input, unsigned le
   input->seek(startPosition+startOfArgTypes, librevenge::RVNG_SEEK_SET);
   while (i>0)
     argTypes[--i] = readUnsigned(input);
+  // 诊断：整条对象记录（类型/参数/原始字节）落日志，用来找「不在已知字段里」的数据
+  if (getenv("CDR_DEBUG_LODA"))
+  {
+    fprintf(stderr, "[loda] base=%ld type=0x%x len=%u args=%u types=", startPosition, chunkType,
+            chunkLength, numOfArgs);
+    for (unsigned t : argTypes) fprintf(stderr, "0x%x ", t);
+    fprintf(stderr, "hex=");
+    input->seek(startPosition, librevenge::RVNG_SEEK_SET);
+    for (unsigned k = 0; k < chunkLength && k < 256; ++k)
+    {
+      unsigned long got = 0;
+      const unsigned char *p = input->read(1, got);
+      if (!got || !p) break;
+      fprintf(stderr, "%02x", (unsigned)p[0]);
+    }
+    fprintf(stderr, "\n");
+  }
   if (chunkType == 0x17 && getenv("CDR_DEBUG_T17"))
   {
     fprintf(stderr, "[t17] base=%ld chunkLen=%u args=%u soa=%u sot=%u types=", startPosition,
