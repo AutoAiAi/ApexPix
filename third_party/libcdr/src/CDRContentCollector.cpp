@@ -255,10 +255,38 @@ void libcdr::CDRContentCollector::_endPage()
     // 记录，以前按 canvas 贴会落到页面左上、尺寸也不对。
     // CDR_CLPT_IMG=1 时连没有容器框的也按原 canvas 贴（旧行为，供对照）。
     const bool paintAll = getenv("CDR_CLPT_IMG") != nullptr;
+    if (getenv("CDR_DEBUG_VECT"))
+      fprintf(stderr, "[clpt] FRAME mode: vects=%lu used=%lu frames=%lu boxes=%lu painter=%d page=%u\n",
+              (unsigned long)m_ps.m_vects.size(), (unsigned long)m_ps.m_usedVectIds.size(),
+              (unsigned long)m_ps.m_clptFrame.size(), (unsigned long)m_ps.m_vectBoxes.size(),
+              m_painter ? 1 : 0, m_pageIndex);
     // CDR_CLPT_UNIONFIT=1：把所有 clpt 内容框的并集整体铺进页面（等比 cover）。
     // 老版文件里内容是一套局部坐标、容器框缺失，用并集反推整体变换。
     CDRBox unionBox;
     bool haveUnion = false;
+    if (getenv("CDR_CLPT_PAGEFIT"))
+    {
+      // 没有容器框时：把所有未被引用的 vect 内容框求并集，再整体等比 cover 到页面。
+      // 北国风情画这类文件里容器就是整页形状，内容坐标系却大出页面一截。
+      for (auto &vb : m_ps.m_vectBoxes)
+      {
+        if (m_ps.m_usedVectIds.count(vb.first)) continue;
+        const CDRBox &b = vb.second;
+        if (b.getWidth() <= 0.0 || b.getHeight() <= 0.0) continue;
+        if (!haveUnion) { unionBox = b; haveUnion = true; }
+        else
+        {
+          const double x0 = std::min(unionBox.getMinX(), b.getMinX());
+          const double y0 = std::min(unionBox.getMinY(), b.getMinY());
+          const double x1 = std::max(unionBox.getMinX() + unionBox.getWidth(), b.getMinX() + b.getWidth());
+          const double y1 = std::max(unionBox.getMinY() + unionBox.getHeight(), b.getMinY() + b.getHeight());
+          unionBox = CDRBox(x0, y0, x1, y1);
+        }
+      }
+      if (getenv("CDR_DEBUG_VECT"))
+        fprintf(stderr, "[clpt] PAGEFIT union=(%.2f,%.2f %.2fx%.2f)\n", unionBox.getMinX(),
+                unionBox.getMinY(), unionBox.getWidth(), unionBox.getHeight());
+    }
     if (getenv("CDR_CLPT_UNIONFIT"))
     {
       for (auto &fr : m_ps.m_clptFrame)
@@ -296,7 +324,7 @@ void libcdr::CDRContentCollector::_endPage()
         box = frameIter->second;
         haveBox = true;
       }
-      else if (paintAll)
+      else if (paintAll || getenv("CDR_CLPT_PAGEFIT"))
       {
         auto boxIter = m_ps.m_vectBoxes.find(vectIter.first);
         if (boxIter == m_ps.m_vectBoxes.end())
@@ -306,30 +334,31 @@ void libcdr::CDRContentCollector::_endPage()
       }
       if (!haveBox)
         continue;
-      // 老版文件的 clpt 内容整套活在一个"厘米尺度"的局部坐标系里（对象框都是
-      // 0.4,-2.9 这种），页面尺寸却是 pt。CDR_CLPT_LOCAL2PAGE=1 时按「原点在
-      // 页面中心、1 单位 = 1cm」把它换算到页面坐标，先看看内容到底对不对。
-      if (getenv("CDR_CLPT_LOCAL2PAGE"))
+      // 老版文件的 clpt 内容整套活在一个"英寸尺度"的局部坐标系里（对象框都是
+      // 0.4,-2.9 这种，生成的 SVG 头也是 width="9.7392in"），页面尺寸却是 pt。
+      // CDR_CLPT_LOCAL2PAGE=1 时按「原点在页面中心、1 单位 = 1cm」换算；
+      // CDR_CLPT_UNIT_IN=1 时按「原点在页面中心、1 单位 = 1 英寸」换算（实测更准）。
+      if (getenv("CDR_CLPT_LOCAL2PAGE") || getenv("CDR_CLPT_UNIT_IN"))
       {
         const unsigned pi = m_pageIndex ? m_pageIndex - 1 : 0;
-        if (pi < m_ps.m_pages.size())
+        if (!m_ps.m_pages.empty())
         {
-          const CDRPage &pg = m_ps.m_pages[pi];
-          const double cm = 72.0 / 2.54;
-          const double halfW = (pg.width / cm) * 0.5;
-          const double halfH = (pg.height / cm) * 0.5;
-          CDRBox nb((box.getMinX() + halfW) * cm, (box.getMinY() + halfH) * cm,
-                    (box.getMinX() + box.getWidth() + halfW) * cm,
-                    (box.getMinY() + box.getHeight() + halfH) * cm);
+          const CDRPage &pg = m_ps.m_pages[pi < m_ps.m_pages.size() ? pi : m_ps.m_pages.size() - 1];
+          const double unit = getenv("CDR_CLPT_UNIT_IN") ? 72.0 : (72.0 / 2.54);
+          const double halfW = (pg.width / unit) * 0.5;
+          const double halfH = (pg.height / unit) * 0.5;
+          CDRBox nb((box.getMinX() + halfW) * unit, (box.getMinY() + halfH) * unit,
+                    (box.getMinX() + box.getWidth() + halfW) * unit,
+                    (box.getMinY() + box.getHeight() + halfH) * unit);
           box = nb;
         }
       }
       if (haveUnion)
       {
         const unsigned pi = m_pageIndex ? m_pageIndex - 1 : 0;
-        if (pi < m_ps.m_pages.size())
+        if (!m_ps.m_pages.empty())
         {
-          const CDRPage &pg = m_ps.m_pages[pi];
+          const CDRPage &pg = m_ps.m_pages[pi < m_ps.m_pages.size() ? pi : m_ps.m_pages.size() - 1];
           const double s = std::max(pg.width / unionBox.getWidth(),
                                     pg.height / unionBox.getHeight());
           const double ox = (pg.width - unionBox.getWidth() * s) * 0.5;
@@ -347,6 +376,9 @@ void libcdr::CDRContentCollector::_endPage()
       props.insert("svg:height", box.getHeight());
       props.insert("librevenge:mime-type", "image/svg+xml");
       props.insert("office:binary-data", vectIter.second);
+      // 已经换算成页面坐标，渲染侧不要按 PowerClip 段落再落框（否则会被
+      // 「没框不画」直接跳过——北国风情画 144 段内容就是这样整页丢失的）
+      props.insert("cdr:as-is", 1);
       m_painter->drawGraphicObject(props);
       if (getenv("CDR_DEBUG_VECT"))
         fprintf(stderr, "[clpt] paint vect id=%u at (%.1f,%.1f %.1fx%.1f)\n",
@@ -1688,7 +1720,36 @@ void libcdr::CDRContentCollector::collectBitmap(unsigned imageId, double x1, dou
             imageId, (int)(iter != m_ps.m_bmps.end()), (unsigned)m_currentObjectLevel,
             (unsigned long)m_currentImage.getImage().size(), x1, y1, x2, y2);
   if (iter != m_ps.m_bmps.end())
+  {
+    // v1100 的位图对象：记录里自带的 4 个坐标是「单位框」（实测恒为
+    // (0.00,1.50)-(1.49,0.00)），真实落位在同一条记录给出的路径里。
+    // 路径框存在且明显大于给定框（面积差 100 倍以上）时改用路径框。
+    // CDR_BMP_RECT_OLD=1 可回退到旧行为。
+    if (!getenv("CDR_BMP_RECT_OLD") && !m_currentPath.empty())
+    {
+      double px0 = 0.0, py0 = 0.0, px1 = 0.0, py1 = 0.0;
+      const bool hasBox = m_currentPath.getBBox(px0, py0, px1, py1);
+      if (getenv("CDR_DEBUG_BMP"))
+        fprintf(stderr, "[bmp]   pathbbox has=%d (%.2f,%.2f)-(%.2f,%.2f)\n", (int)hasBox, px0, py0, px1, py1);
+      if (hasBox)
+      {
+        const double pw = px1 - px0, ph = py1 - py0;
+        const double gw = x2 > x1 ? x2 - x1 : x1 - x2;
+        const double gh = y2 > y1 ? y2 - y1 : y1 - y2;
+        if (pw > 0.0 && ph > 0.0 && (gw <= 0.0 || gh <= 0.0 || gw * gh < pw * ph * 0.01))
+        {
+          if (getenv("CDR_DEBUG_BMP"))
+            fprintf(stderr, "[bmp]   rect from path (%.2f,%.2f)-(%.2f,%.2f) replaces (%.2f,%.2f)-(%.2f,%.2f)\n",
+                    px0, py0, px1, py1, x1, y1, x2, y2);
+          x1 = px0;
+          x2 = px1;
+          y1 = py0;
+          y2 = py1;
+        }
+      }
+    }
     m_currentImage = CDRImage(iter->second, x1, x2, y1, y2);
+  }
 }
 
 void libcdr::CDRContentCollector::collectPpdt(const std::vector<std::pair<double, double> > &points, const std::vector<unsigned> &knotVector)

@@ -644,13 +644,22 @@ static Bitmap* DecodeBmp32Opaque(const std::vector<BYTE>& b)
     return out;
 }
 
+Bitmap* SvgFillToBitmap(const std::vector<BYTE>& b, double* tileW, double* tileH);
+
 Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
 {
     if (Bitmap* dib = DecodeDib32Alpha(b)) return dib;
     Bitmap* img = DecodeImageBytes(b);
     if (!img && CdrBmpAlphaAllZero(b) && _wgetenv(L"CDR_BMP32_OPAQUE"))
         img = DecodeBmp32Opaque(b);
-    if (!img) return nullptr;
+    if (!img) {
+        // libcdr 把 PowerClip / 无容器框的矢量内容转成内联 SVG 再当图片交过来。
+        // 采集阶段已经用 SvgFillToBitmap 量过尺寸并建了图元，绘制阶段必须同样能解，
+        // 否则整段内容会静默消失（北国风情画 144 段内容就是这样整页丢失的）。
+        double tw = 0, th = 0;
+        if (Bitmap* svg = SvgFillToBitmap(b, &tw, &th)) return svg;
+        return nullptr;
+    }
     // 32bpp BI_RGB + 整片 alpha=0：GDI+ 会解成全透明（等于没画），按 BI_RGB 语义重解成不透明
     if (CdrBmpAlphaAllZero(b) && _wgetenv(L"CDR_BMP32_OPAQUE")) {
         if (Bitmap* op = DecodeBmp32Opaque(b)) {
@@ -1231,6 +1240,9 @@ public:
 
         auto f = NewFig(Fig::Image);
         f->img = std::move(raw);
+        // libcdr 的「无容器框内容按并集铺页」路径已经把坐标换算成页面坐标，
+        // 不能再当 PowerClip 段落处理（否则会因配不到容器框而被整段丢弃）。
+        if (Has(p, "cdr:as-is")) f->unit = -1;
         f->ix = (float)Len(p, "svg:x");
         f->iy = (float)Len(p, "svg:y");
         f->iw = (float)Len(p, "svg:width");

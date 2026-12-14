@@ -878,6 +878,33 @@ bool CDRPath::isClosed() const
   return m_isClosed;
 }
 
+bool CDRPath::getBBox(double &x0, double &y0, double &x1, double &y1) const
+{
+  librevenge::RVNGPropertyListVector vec;
+  writeOut(vec);
+  bool first = true;
+  auto acc = [&first, &x0, &y0, &x1, &y1](double x, double y) {
+    if (first) { x0 = x1 = x; y0 = y1 = y; first = false; return; }
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
+  };
+  for (unsigned long k = 0; k < vec.count(); ++k)
+  {
+    const librevenge::RVNGProperty *px = vec[k]["svg:x"];
+    const librevenge::RVNGProperty *py = vec[k]["svg:y"];
+    if (px && py) acc(px->getDouble(), py->getDouble());
+    const librevenge::RVNGProperty *ax = vec[k]["svg:x1"];
+    const librevenge::RVNGProperty *ay = vec[k]["svg:y1"];
+    if (ax && ay) acc(ax->getDouble(), ay->getDouble());
+    const librevenge::RVNGProperty *bx = vec[k]["svg:x2"];
+    const librevenge::RVNGProperty *by = vec[k]["svg:y2"];
+    if (bx && by) acc(bx->getDouble(), by->getDouble());
+  }
+  return !first;
+}
+
 }
 
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */

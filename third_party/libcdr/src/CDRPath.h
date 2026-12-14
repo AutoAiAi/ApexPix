@@ -60,6 +60,9 @@ public:
   void clear();
   bool empty() const;
   bool isClosed() const;
+  // 路径包围盒（含贝塞尔控制点）。用于位图对象落位：v1100 的位图记录自带的
+  // 四个坐标是「单位框」，真实落位要靠同一条记录给出的路径。
+  bool getBBox(double &x0, double &y0, double &x1, double &y1) const;
 
 private:
   std::vector<std::unique_ptr<CDRPathElement>> m_elements;
