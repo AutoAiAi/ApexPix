@@ -1565,6 +1565,7 @@ void libcdr::CDRParser::readFild(librevenge::RVNGInputStream *input, unsigned le
 {
   if (!_redirectX6Chunk(&input, length))
     throw GenericException();
+  long fildStart = input->tell();
   unsigned fillId = readU32(input);
   if (m_version >= 1300)
     input->seek(8, librevenge::RVNG_SEEK_CUR);
@@ -1814,6 +1815,19 @@ void libcdr::CDRParser::readFild(librevenge::RVNGInputStream *input, unsigned le
   }
   m_fillStyles[fillId] = CDRFillStyle(fillType, color1, color2, gradient, imageFill);
   m_collector->collectFillStyle(fillId, CDRFillStyle(fillType, color1, color2, gradient, imageFill));
+  if (getenv("CDR_DEBUG_FILD"))
+  {
+    fprintf(stderr, "[fild] id=%u type=%u len=%u hex=", fillId, fillType, length);
+    input->seek(fildStart, librevenge::RVNG_SEEK_SET);
+    for (unsigned k = 0; k < length && k < 120; ++k)
+    {
+      unsigned long got = 0;
+      const unsigned char *p = input->read(1, got);
+      if (!got || !p) break;
+      fprintf(stderr, "%02x", (unsigned)p[0]);
+    }
+    fprintf(stderr, "\n");
+  }
 }
 
 void libcdr::CDRParser::readOutl(librevenge::RVNGInputStream *input, unsigned length)
