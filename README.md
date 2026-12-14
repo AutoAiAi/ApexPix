@@ -158,6 +158,7 @@
 - 文本：`findfont/scalefont/setfont/show`，字体名映射到系统字体（Helvetica→Arial、Times→Times New Roman、Courier→Consolas 等），逐行量宽推进
 - 语言：`def/load/begin/end/if/ifelse/for/repeat/dup/pop/exch/index` 与常用算术比较
 - AI 3.x 老版 procset：裸词（不带斜杠的可执行名）先查用户字典再当算子执行，`bdef/ldef/xdef/m/c/f/g` 这层绑定才生效；配 `stopped/where/transform/itransform/pathbbox/matrix/currentmatrix/setmatrix/copy/roll/get/put/forall/length`，Illustrator 3.0/3.2 与 CorelDRAW 6 导出的 `%!PS-Adobe-2.0 EPSF-1.2` 能画全（ILLUSTAR 人物库 101 份 EPS 实测 101/101 出图）
+- 畸形/半成品 AI 容错：Corel 6 导出的稿子常把编码数组用 `TE` 收尾、不给 `]`，且 procset 只留 `%%IncludeResource` 声明不内嵌（Ghostscript 直接 `undefined in Adobe_packedarray`）。词法层遇到未闭合容器内的 `%%` / `%AI` 结构注释按隐式结束处理，并对 AI 短算子 `m/l/L/c/C/v/y/f/F/S/s/B/b/n/k/K/g/w/d/J/j/M/i/u` 做标准算子兜底 —— ILLUSTAR 风景库 42 份无缩略图的 FJ 稿实测 42/42 出图
 - 版面：读 `%%BoundingBox` / `%%HiResBoundingBox` 定尺寸；遇到 `FlateDecode`、ASCII85、`%%BeginBinary` 等二进制内容则退回内嵌预览
 
 ### 5. EXR —— HDR 扫描线解码

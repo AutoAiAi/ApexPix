@@ -95,6 +95,13 @@ private:
     }
     bool Delim(char c) const { return c && strchr("()[]{}<>/%%", c) != nullptr; }
 
+    bool AtLineStart() const {
+        size_t k = i_;
+        while (k > 0 && (p_[k - 1] == ' ' || p_[k - 1] == '\t')) --k;
+        if (k == 0) return true;
+        return p_[k - 1] == '\n' || p_[k - 1] == '\r';
+    }
+
     bool ParseString(Tok& t) {
         t.t = TStr;
         int depth = 1;
@@ -191,11 +198,23 @@ private:
             t.t = (c == '[') ? TArr : TProc;
             ++i_;
             while (true) {
-                Skip();
+                // 只跳空白，不动 %，因为要判断这一行是不是结构注释
+                while (i_ < n_ && (p_[i_] == ' ' || p_[i_] == '\t' || p_[i_] == '\r' ||
+                                   p_[i_] == '\n' || p_[i_] == '\f'))
+                    ++i_;
                 if (i_ >= n_) break;
                 if (p_[i_] == close) {
                     ++i_;
                     break;
+                }
+                if (p_[i_] == '%') {
+                    // 未闭合的容器里冒出 DSC / AI 结构注释：Corel 6 导出的 AI 用 TE 收尾、
+                    // 根本不给 ]，按隐式结束处理，否则整份文件会被这一个数组吞掉
+                    size_t k = i_ + 1;
+                    if (k < n_ && (p_[k] == '%' || (p_[k] == 'A' && k + 1 < n_ && p_[k + 1] == 'I')))
+                        break;
+                    while (i_ < n_ && p_[i_] != '\n' && p_[i_] != '\r') ++i_;  // 普通注释吃掉
+                    continue;
                 }
                 Tok sub;
                 size_t save = i_;
@@ -797,6 +816,44 @@ void Interp::Op(const std::string& o) {
             return;
         }
     }
+    // AI 3.x 短算子兜底：Corel 6 / 老 Illustrator 导出的文件常只写 %%IncludeResource，
+    // 不把 procset 内容内嵌进来（Ghostscript 直接报 undefined），这里按 AI 的语义
+    // 把它们映射到标准算子，让这类「半成品」AI 至少能出图
+    if (o == "m") { Op("moveto"); return; }
+    if (o == "l" || o == "L") { Op("lineto"); return; }
+    if (o == "c" || o == "C") { Op("curveto"); return; }
+    if (o == "v" || o == "V") {
+        double y2 = Num(0), x2 = Num(0), y1 = Num(0), x1 = Num(0);
+        path_.AddBezier((REAL)cx_, (REAL)cy_, (REAL)cx_, (REAL)cy_, (REAL)x1, (REAL)y1, (REAL)x2,
+                        (REAL)y2);
+        cx_ = x2;
+        cy_ = y2;
+        hasPath_ = true;
+        return;
+    }
+    if (o == "y" || o == "Y") {
+        double y2 = Num(0), x2 = Num(0), y1 = Num(0), x1 = Num(0);
+        path_.AddBezier((REAL)cx_, (REAL)cy_, (REAL)x1, (REAL)y1, (REAL)x2, (REAL)y2, (REAL)x2,
+                        (REAL)y2);
+        cx_ = x2;
+        cy_ = y2;
+        hasPath_ = true;
+        return;
+    }
+    if (o == "f") { Op("closepath"); Op("fill"); return; }
+    if (o == "F") { Op("fill"); return; }
+    if (o == "S") { Op("stroke"); return; }
+    if (o == "s") { Op("closepath"); Op("stroke"); return; }
+    if (o == "B" || o == "b") { Op("closepath"); Op("fill"); return; }
+    if (o == "n" || o == "N") { Op("newpath"); return; }
+    if (o == "k" || o == "K") { Op("setcmykcolor"); return; }
+    if (o == "g" || o == "G") { Op("setgray"); return; }
+    if (o == "w") { Op("setlinewidth"); return; }
+    if (o == "d") { Op("setdash"); return; }
+    if (o == "J") { Op("setlinecap"); return; }
+    if (o == "j") { Op("setlinejoin"); return; }
+    if (o == "M") { Op("setmiterlimit"); return; }
+    if (o == "i" || o == "u" || o == "U") return;
     // ---- 用户字典与矩阵 ----（AI procset 的兼容层）
     if (o == "stopped") {
         // 本解释器不抛错误：执行一次过程，恒返回 false，让 {fill} stopped 真正把 fill 跑掉
