@@ -3434,9 +3434,16 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                         if (hA < 0) hA += 360;
                         if (hB < 0) hB += 360;
                     }
+                    double sweep = 0.0;
+                    if (const char* sw = getenv("CDR_BLEND_SWEEP")) sweep = atof(sw);
                     for (size_t kk = 1; kk + 1 < d2.size(); ++kk) {
                         double t = (double)kk / (double)(d2.size() - 1);
                         Fig* f = d2[kk].second;
+                        // 扫掠旋转：Corel 把中间步沿混合路径重新排布，文件里不存朝向。
+                        // 近似做法是绕组心按步序旋转（t-0.5 让两端对称），转角由
+                        // CDR_BLEND_SWEEP 给总扫掠（度）。
+                        double ta = (t - 0.5) * sweep;
+                        double ca2 = cos(ta * 3.141592653589793 / 180.0), sa2 = sin(ta * 3.141592653589793 / 180.0);
                         f->path.Reset();
                         f->path.StartFigure();
                         for (INT i2 = 0; i2 + 1 < pcA; ++i2) {
@@ -3444,6 +3451,15 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                             float ay = pa[(size_t)i2].Y + (pb[(size_t)i2].Y - pa[(size_t)i2].Y) * (float)t;
                             float bx = pa[(size_t)i2 + 1].X + (pb[(size_t)i2 + 1].X - pa[(size_t)i2 + 1].X) * (float)t;
                             float by = pa[(size_t)i2 + 1].Y + (pb[(size_t)i2 + 1].Y - pa[(size_t)i2 + 1].Y) * (float)t;
+                            if (sweep != 0.0) {
+                                double rx = ax - cx, ry = ay - cy;
+                                ax = (float)(cx + rx * ca2 - ry * sa2);
+                                ay = (float)(cy + rx * sa2 + ry * ca2);
+                                rx = bx - cx;
+                                ry = by - cy;
+                                bx = (float)(cx + rx * ca2 - ry * sa2);
+                                by = (float)(cy + rx * sa2 + ry * ca2);
+                            }
                             f->path.AddLine(ax, ay, bx, by);
                         }
                         // 已就地重建
@@ -3464,6 +3480,49 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                     }
                     if (getenv("CDR_DEBUG_BLEND"))
                         fprintf(stderr, "[blend-engine] n=%zu pts=%d hA=%.0f hB=%.0f\n", d2.size(), pcA, hA, hB);
+                } else {
+                    // 端点点数不一致（文件里各步几何本来就不同款）：退化为只做扫掠旋转，
+                    // 每个步绕自身组心按步序转 (t-0.5)*sweep 度，模拟沿弧排布。
+                    if (getenv("CDR_DEBUG_BLEND"))
+                        fprintf(stderr, "[blend-engine] n=%zu pts mismatch A=%d B=%d -> rotate only\n", d2.size(), pcA, pcB);
+                    double sweep2 = 0.0;
+                    if (const char* sw = getenv("CDR_BLEND_SWEEP")) sweep2 = atof(sw);
+                    for (size_t kk = 1; kk + 1 < d2.size(); ++kk) {
+                        double t = (double)kk / (double)(d2.size() - 1);
+                        Fig* f = d2[kk].second;
+                        INT pcn = f->path.GetPointCount();
+                        if (pcn < 2) continue;
+                        std::vector<PointF> pts((size_t)pcn);
+                        f->path.GetPathPoints(pts.data(), pcn);
+                        double ta = (t - 0.5) * sweep2;
+                        double ca2 = cos(ta * 3.141592653589793 / 180.0), sa2 = sin(ta * 3.141592653589793 / 180.0);
+                        float ocx = 0, ocy = 0;
+                        {
+                            float x0 = pts[0].X, x1 = x0, y0 = pts[0].Y, y1 = y0;
+                            for (INT i2 = 1; i2 < pcn; ++i2) {
+                                x0 = std::min(x0, pts[(size_t)i2].X); x1 = std::max(x1, pts[(size_t)i2].X);
+                                y0 = std::min(y0, pts[(size_t)i2].Y); y1 = std::max(y1, pts[(size_t)i2].Y);
+                            }
+                            ocx = (x0 + x1) * 0.5f;
+                            ocy = (y0 + y1) * 0.5f;
+                        }
+                        f->path.Reset();
+                        f->path.StartFigure();
+                        for (INT i2 = 0; i2 + 1 < pcn; ++i2) {
+                            float ax = pts[(size_t)i2].X, ay = pts[(size_t)i2].Y;
+                            float bx = pts[(size_t)i2 + 1].X, by = pts[(size_t)i2 + 1].Y;
+                            if (sweep2 != 0.0) {
+                                double rx = ax - ocx, ry = ay - ocy;
+                                ax = (float)(ocx + rx * ca2 - ry * sa2);
+                                ay = (float)(ocy + rx * sa2 + ry * ca2);
+                                rx = bx - ocx;
+                                ry = by - ocy;
+                                bx = (float)(ocx + rx * ca2 - ry * sa2);
+                                by = (float)(ocy + rx * sa2 + ry * ca2);
+                            }
+                            f->path.AddLine(ax, ay, bx, by);
+                        }
+                    }
                 }
             }
             if (getenv("CDR_DEBUG_BLEND"))
