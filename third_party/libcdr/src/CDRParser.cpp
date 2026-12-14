@@ -1956,6 +1956,24 @@ void libcdr::CDRParser::readLoda(librevenge::RVNGInputStream *input, unsigned le
   input->seek(startPosition+startOfArgTypes, librevenge::RVNG_SEEK_SET);
   while (i>0)
     argTypes[--i] = readUnsigned(input);
+  if (chunkType == 0x17 && getenv("CDR_DEBUG_T17"))
+  {
+    fprintf(stderr, "[t17] base=%ld chunkLen=%u args=%u soa=%u sot=%u types=", startPosition,
+            chunkLength, numOfArgs, startOfArgs, startOfArgTypes);
+    for (unsigned t : argTypes) fprintf(stderr, "0x%x ", t);
+    fprintf(stderr, "offs=");
+    for (unsigned o : argOffsets) fprintf(stderr, "%u ", o);
+    fprintf(stderr, "\n[t17] hex=");
+    input->seek(startPosition, librevenge::RVNG_SEEK_SET);
+    for (unsigned k = 0; k < chunkLength && k < 96; ++k)
+    {
+      unsigned long got = 0;
+      const unsigned char *p = input->read(1, got);
+      if (!got || !p) break;
+      fprintf(stderr, "%02x", (unsigned)p[0]);
+    }
+    fprintf(stderr, "\n");
+  }
   // 诊断：0x07 记录（每对象一条，疑为透明度/透镜定义）整块落盘
   if (chunkType == 0x07 && getenv("CDR_DEBUG_T07"))
   {
