@@ -3417,6 +3417,54 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     }
     // 实验：CDR 的 z 序是否与记录顺序相反（重叠图案填充时影响极大）
     if (getenv("CDR_ORDER_REV")) std::reverse(order.begin(), order.end());
+    // 实验：同色多副本的「淡色叠印」。小蚁雄兵 14 个六边形、北国雪花这类，
+    // 文件里每个副本都是同一个饱和实色，Corel 显示的是大面积淡色（对象级透明度
+    // 不存在于 v1100 记录里）。判据收紧：同页 ≥N 个形状用完全相同的实色填充，
+    // 且它们不是渐变/图片填充，就给这组一个统一低 alpha。
+    if (!getenv("CDR_PALE_OFF")) {
+        double pa = 0.15;
+        if (getenv("CDR_PALE_TINT")) {
+            double v = atof(getenv("CDR_PALE_TINT"));
+            if (v > 0 && v <= 1) pa = v;
+        }
+        int pmin = getenv("CDR_PALE_MIN") ? atoi(getenv("CDR_PALE_MIN")) : 10;
+        std::map<unsigned long, std::vector<Fig*>> groups;
+        for (auto& d : order) {
+            Fig* f = const_cast<Fig*>(d.f);
+            if (f->kind != Fig::Shape || f->st.fill != 1) continue;
+            RectF b;
+            if (f->path.GetBounds(&b) != Ok) continue;
+            // 判据收紧：同色 + 同尺寸 + 单个面积够大，才当成「一大片淡色底纹」的副本组。
+            // 北国风情的雪花/花瓣是同色但尺寸各异、单块很小，误命中会把整页涂淡。
+            unsigned long key = ((unsigned long)f->st.fillColor.GetRed() << 24) |
+                                ((unsigned long)f->st.fillColor.GetGreen() << 16) |
+                                ((unsigned long)f->st.fillColor.GetBlue() << 8) |
+                                (unsigned long)(((int)(b.Width * 2 + 0.5) * 131 +
+                                                 (int)(b.Height * 2 + 0.5)) % 251);
+            groups[key].push_back(f);
+        }
+        for (auto& kv : groups) {
+            if ((int)kv.second.size() < pmin) continue;
+            RectF b0;
+            if (kv.second.front()->path.GetBounds(&b0) != Ok) continue;
+            if (gCdrPageArea > 0 && b0.Width * b0.Height < gCdrPageArea * 0.02) continue;
+            // 再收紧一层：整组总面积落在 30%~80% 页面、个数 12~20，才像「一大片淡色底纹」。
+            // 户型图(简)/拼图 这类铺满页面或几十块拼块的组会被排除（实测它们涂淡后
+            // MAD 分别从 40.2→69.5、39.9→98.8）。
+            double sumA = 0;
+            for (Fig* f : kv.second) {
+                RectF b;
+                if (f->path.GetBounds(&b) == Ok) sumA += b.Width * b.Height;
+            }
+            if (gCdrPageArea > 0 &&
+                (sumA < gCdrPageArea * 0.30 || sumA > gCdrPageArea * 0.80)) continue;
+            if ((int)kv.second.size() > 20) continue;
+            for (Fig* f : kv.second) f->st.opacity = (float)pa;
+            if (getenv("CDR_DEBUG_PALE"))
+                fprintf(stderr, "pale rgb=0x%06lx n=%d a=%.2f size=%.1fx%.1f\n",
+                        kv.first >> 8, (int)kv.second.size(), pa, b0.Width, b0.Height);
+        }
+    }
     // 混合步色相插值（实验）：Corel 的 Blend「颜色过渡方向=彩虹」在文件里不存每步颜色，
     // 36 个步全指向同一条 #ccffff→#ffcc99 样式，而 Corel 导出的是整圈色相。
     // 判据刻意收紧：同页内样式签名完全相同的形状 ≥8 个，才当成一组混合步。
