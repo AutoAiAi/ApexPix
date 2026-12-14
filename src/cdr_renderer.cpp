@@ -365,9 +365,60 @@ struct MaskCache {
 };
 MaskCache g_maskCache;
 
+// X3 及更早的 CDR 不是 ZIP 容器，位图数据整块放在 RIFF 的 cmpr（zlib）块里，
+// content/data/Bitmaps.dat 这条路根本走不通。这里把文件里所有 zlib 流解出来
+// 拼成一块再扫蒙版记录（中国画荷花的 27 张柔边位图全靠这张蒙版才不是实心色块）。
+static void ReadRiffBitmaps(const std::wstring& path, std::vector<BYTE>& out)
+{
+    std::vector<BYTE> f;
+    if (!ReadAll(path, f)) return;
+    const size_t kMaxTotal = (size_t)384 * 1024 * 1024;
+    for (size_t i = 0; i + 2 < f.size(); ++i) {
+        if (f[i] != 0x78) continue;
+        BYTE cm = f[i + 1];
+        if (cm != 0x01 && cm != 0x9C && cm != 0xDA) continue;
+        // zlib 包装（CDR 的 cmpr 块）和裸 deflate 都试一遍
+        for (int pass = 0; pass < 2; ++pass) {
+            z_stream zs{};
+            if (inflateInit2(&zs, pass == 0 ? MAX_WBITS : -MAX_WBITS) != Z_OK) continue;
+            std::vector<BYTE> buf;
+            size_t cap = 4 * 1024 * 1024;
+            buf.resize(cap);
+            zs.next_in = (Bytef*)&f[i];
+            zs.avail_in = (uInt)(f.size() - i);
+            zs.next_out = buf.data();
+            zs.avail_out = (uInt)cap;
+            int rc = Z_OK;
+            while (true) {
+                rc = inflate(&zs, Z_NO_FLUSH);
+                if (rc == Z_STREAM_END) break;
+                if (rc != Z_OK) break;
+                if (zs.avail_out == 0) {
+                    size_t used = buf.size() - zs.avail_out;
+                    if (buf.size() >= kMaxTotal) break;
+                    buf.resize(buf.size() * 2);
+                    zs.next_out = buf.data() + used;
+                    zs.avail_out = (uInt)(buf.size() - used);
+                } else if (zs.avail_in == 0) {
+                    break;  // 输入耗尽但流没结束，数据不完整
+                }
+            }
+            size_t got = buf.size() - zs.avail_out;
+            inflateEnd(&zs);
+            if (rc != Z_STREAM_END || got < 1024) continue;
+            if (out.size() + got > kMaxTotal) return;
+            out.insert(out.end(), buf.begin(), buf.begin() + got);
+            if (getenv("CDR_DEBUG_MASK"))
+                fprintf(stderr, "[mask] riff zlib @%zu pass=%d -> %zu bytes\n", i, pass, got);
+            break;
+        }
+    }
+}
+
 const std::vector<BYTE>* CdrAlphaPlane(int w, int h)
 {
     if (g_cdrPath.empty()) return nullptr;
+    if (getenv("CDR_DEBUG_MASK")) fprintf(stderr, "[mask] ask %dx%d path=%d\n", w, h, (int)g_cdrPath.size());
     WIN32_FILE_ATTRIBUTE_DATA fa{};
     unsigned long long fsize = 0, mtime = 0;
     if (!GetFileAttributesExW(g_cdrPath.c_str(), GetFileExInfoStandard, &fa)) return nullptr;
@@ -381,6 +432,8 @@ const std::vector<BYTE>* CdrAlphaPlane(int w, int h)
         g_maskCache.masks.clear();
         if (!ReadZipEntry(g_cdrPath, "content/data/Bitmaps.dat", g_maskCache.bits))
             g_maskCache.bits.clear();
+        if (g_maskCache.bits.empty() && !_wgetenv(L"CDR_MASK_RIFF_NO"))
+            ReadRiffBitmaps(g_cdrPath, g_maskCache.bits);
     }
     if (g_maskCache.bits.empty()) return nullptr;
     int key = w * 100000 + h;
@@ -388,6 +441,10 @@ const std::vector<BYTE>* CdrAlphaPlane(int w, int h)
         if (m.first == key) return &m.second;
     const std::vector<BYTE>& b = g_maskCache.bits;
     if (b.size() < 64) return nullptr;
+    // 记录头到像素数据的偏移量随容器版本变化：ZIP 里的 Bitmaps.dat 是 52，
+    // RIFF/cmpr 里的 bmp 记录是 78。两个都试，取「不是常量」的那一个。
+    int offs[2] = {52, 78};
+    if (const wchar_t* e = _wgetenv(L"CDR_MASK_OFF")) { offs[0] = _wtoi(e); offs[1] = offs[0]; }
     for (size_t i = 0; i + 56 < b.size(); ++i) {
         if ((int)Rd32(&b[i]) != w || (int)Rd32(&b[i + 4]) != h) continue;
         if (Rd32(&b[i + 12]) != 8) continue;
@@ -395,13 +452,23 @@ const std::vector<BYTE>* CdrAlphaPlane(int w, int h)
         uint32_t size = Rd32(&b[i + 20]);
         if (stride < (uint32_t)w || stride > (uint32_t)w + 64) continue;
         if (size != (uint32_t)(stride * (uint32_t)h)) continue;
-        int dataOff = 52;
-        if (const wchar_t* e = _wgetenv(L"CDR_MASK_OFF")) dataOff = _wtoi(e);
-        size_t data = i + (size_t)dataOff;
-        if (data + size > b.size()) continue;
-        std::vector<BYTE> plane((size_t)w * h, 0);
-        for (int y = 0; y < h; ++y)
-            memcpy(plane.data() + (size_t)y * w, &b[data + (size_t)y * stride], (size_t)w);
+        std::vector<BYTE> best;
+        for (int k = 0; k < 2; ++k) {
+            size_t data = i + (size_t)offs[k];
+            if (data + size > b.size()) continue;
+            std::vector<BYTE> plane((size_t)w * h, 0);
+            for (int y = 0; y < h; ++y)
+                memcpy(plane.data() + (size_t)y * w, &b[data + (size_t)y * stride], (size_t)w);
+            bool anyLow = false, anyHigh = false;
+            for (size_t q = 0; q < plane.size(); q += 7) {
+                if (plane[q] < 8) anyLow = true;
+                else if (plane[q] > 248) anyHigh = true;
+            }
+            if (anyLow && anyHigh) { best = std::move(plane); break; }
+            if (best.empty()) best = std::move(plane);  // 兜底：先用第一个能解出来的
+        }
+        if (best.empty()) continue;
+        std::vector<BYTE>& plane = best;
         if (!_wgetenv(L"CDR_MASK_NOFLIP")) {  // 蒙版是自下而上的行序，按 BMP 习惯翻回来
             for (int y = 0; y < h / 2; ++y)
                 std::swap_ranges(plane.begin() + (size_t)y * w, plane.begin() + (size_t)(y + 1) * w,
@@ -648,6 +715,15 @@ Bitmap* SvgFillToBitmap(const std::vector<BYTE>& b, double* tileW, double* tileH
 
 Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
 {
+    if (const wchar_t* dd = _wgetenv(L"CDR_IMG_DUMP")) {
+        static int dumpN = 0;
+        wchar_t dp[MAX_PATH];
+        swprintf_s(dp, MAX_PATH, L"%s\\img_%03d_%zu.bin", dd, dumpN++, b.size());
+        if (FILE* df = _wfopen(dp, L"wb")) {
+            fwrite(b.data(), 1, b.size(), df);
+            fclose(df);
+        }
+    }
     if (Bitmap* dib = DecodeDib32Alpha(b)) return dib;
     Bitmap* img = DecodeImageBytes(b);
     if (!img && CdrBmpAlphaAllZero(b) && _wgetenv(L"CDR_BMP32_OPAQUE"))

@@ -42,6 +42,18 @@ void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, unsigned colorMode
   libcdr::CDRInternalStream stream(bitmap);
   librevenge::RVNGBinaryData image;
 
+  if (const char* bd = getenv("CDR_BMP_DUMP"))
+  {
+    char fn[512];
+    snprintf(fn, sizeof(fn), "%s\\src_%u_%ux%u_bpp%u_model%u.bin", bd, imageId, width, height, bpp,
+             colorModel);
+    if (FILE* f = fopen(fn, "wb"))
+    {
+      fwrite(bitmap.empty() ? "" : (const char*)&bitmap[0], 1, bitmap.size(), f);
+      fclose(f);
+    }
+  }
+
   if (height == 0)
     height = 1;
 
@@ -84,6 +96,20 @@ void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, unsigned colorMode
   unsigned long lineWidth = bitmap.size() / height;
 
   bool storeBMP = true;
+
+  // 32bpp 源图的第 4 字节在本语料里是 CMYK 的 K 通道而不是 alpha（见 bpp==32
+  // 分支），这里只统计一下便于排查，不改写 DIB。
+  if (bpp == 32 && lineWidth >= 4 && dbgBmp())
+  {
+    unsigned long nonZero = 0, total = 0;
+    for (unsigned j = 0; j < height; ++j)
+      for (unsigned i = 0; i + 3 < lineWidth && i < width * 4; i += 4)
+      {
+        if (bitmap[j * lineWidth + i + 3]) ++nonZero;
+        ++total;
+      }
+    fprintf(stderr, "[bmp]   ch3 id=%u total=%lu nonZero=%lu\n", imageId, total, nonZero);
+  }
 
   for (unsigned j = 0; j < height; ++j)
   {
