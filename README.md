@@ -157,6 +157,7 @@
 - 颜色：`setgray/setrgbcolor/sethsbcolor/setcmykcolor`
 - 文本：`findfont/scalefont/setfont/show`，字体名映射到系统字体（Helvetica→Arial、Times→Times New Roman、Courier→Consolas 等），逐行量宽推进
 - 语言：`def/load/begin/end/if/ifelse/for/repeat/dup/pop/exch/index` 与常用算术比较
+- AI 3.x 老版 procset：裸词（不带斜杠的可执行名）先查用户字典再当算子执行，`bdef/ldef/xdef/m/c/f/g` 这层绑定才生效；配 `stopped/where/transform/itransform/pathbbox/matrix/currentmatrix/setmatrix/copy/roll/get/put/forall/length`，Illustrator 3.0/3.2 与 CorelDRAW 6 导出的 `%!PS-Adobe-2.0 EPSF-1.2` 能画全（ILLUSTAR 人物库 101 份 EPS 实测 101/101 出图）
 - 版面：读 `%%BoundingBox` / `%%HiResBoundingBox` 定尺寸；遇到 `FlateDecode`、ASCII85、`%%BeginBinary` 等二进制内容则退回内嵌预览
 
 ### 5. EXR —— HDR 扫描线解码

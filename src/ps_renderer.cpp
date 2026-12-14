@@ -338,21 +338,10 @@ private:
             case TDict:
                 stack_.push_back(t);
                 return;
-            case TName: {
-                Tok v;
-                if (Lookup(t.s, v)) {
-                    if (v.t == TProc) {
-                        ++depth_;
-                        ExecList(v.kids);
-                        --depth_;
-                    } else {
-                        stack_.push_back(v);
-                    }
-                } else {
-                    stack_.push_back(t);
-                }
+            case TName:
+                // 带斜杠的是「字面名」：只压栈，不查字典也不执行（PS 语义）
+                stack_.push_back(t);
                 return;
-            }
             case TOp:
                 Op(t.s);
                 return;
@@ -791,6 +780,137 @@ void Interp::Show(const std::string& s, bool moveBy) {
 
 void Interp::Op(const std::string& o) {
     PsTrace("op:%s\n", o.c_str());
+    // 裸词先当「可执行名字」查用户字典。AI 3.x 的 procset 把 bdef / ldef / m / c / f / g
+    // 这些绘制算子全定义在这一层，不查这里，整份文件只剩路径数据、一次 fill 都不会发生。
+    {
+        Tok v;
+        if (Lookup("/" + o, v) && !(v.t == TOp && v.s == o)) {
+            if (v.t == TProc) {
+                ++depth_;
+                ExecList(v.kids);
+                --depth_;
+            } else if (v.t == TOp) {
+                Op(v.s);  // 内建算子的别名（/n /newpath ldef）
+            } else {
+                stack_.push_back(v);
+            }
+            return;
+        }
+    }
+    // ---- 用户字典与矩阵 ----（AI procset 的兼容层）
+    if (o == "stopped") {
+        // 本解释器不抛错误：执行一次过程，恒返回 false，让 {fill} stopped 真正把 fill 跑掉
+        Tok p;
+        if (!stack_.empty()) {
+            p = stack_.back();
+            stack_.pop_back();
+        }
+        if (p.t == TProc) {
+            ++depth_;
+            ExecList(p.kids);
+            --depth_;
+        }
+        Tok t;
+        t.t = TNum;
+        t.num = 0;
+        stack_.push_back(t);
+        return;
+    }
+    if (o == "where") {
+        std::string nm;
+        Tok t;
+        t.t = TNum;
+        t.num = 0;
+        if (PopName(nm)) {
+            Tok v;
+            if (Lookup(nm, v)) t.num = 1;
+        }
+        stack_.push_back(t);
+        return;
+    }
+    if (o == "transform" || o == "itransform") {
+        double y = Num(0), x = Num(0);
+        Mat full = Mat::Mul(st_.ctm, base_);
+        Mat m = full;
+        if (o == "itransform") {
+            Mat inv;
+            if (!full.Inv(inv)) return;
+            m = inv;
+        }
+        Tok tx, ty;
+        tx.t = ty.t = TNum;
+        tx.num = m.a * x + m.c * y + m.e;
+        ty.num = m.b * x + m.d * y + m.f;
+        stack_.push_back(tx);
+        stack_.push_back(ty);
+        return;
+    }
+    if (o == "pathbbox") {
+        RectF r;
+        path_.GetBounds(&r);
+        Tok v[4];
+        for (int k = 0; k < 4; ++k) {
+            v[k].t = TNum;
+            v[k].num = 0;
+        }
+        if (hasPath_) {
+            v[0].num = r.X;
+            v[1].num = r.Y;
+            v[2].num = r.X + r.Width;
+            v[3].num = r.Y + r.Height;
+        }
+        for (int k = 0; k < 4; ++k) stack_.push_back(v[k]);
+        return;
+    }
+    if (o == "matrix") {
+        Tok arr;
+        arr.t = TArr;
+        const double id[6] = {1, 0, 0, 1, 0, 0};
+        for (int k = 0; k < 6; ++k) {
+            Tok n;
+            n.t = TNum;
+            n.num = id[k];
+            arr.kids.push_back(n);
+        }
+        stack_.push_back(arr);
+        return;
+    }
+    if (o == "currentmatrix") {
+        const double v[6] = {st_.ctm.a, st_.ctm.b, st_.ctm.c, st_.ctm.d, st_.ctm.e, st_.ctm.f};
+        Tok arr;
+        arr.t = TArr;
+        for (int k = 0; k < 6; ++k) {
+            Tok n;
+            n.t = TNum;
+            n.num = v[k];
+            arr.kids.push_back(n);
+        }
+        // PS 语义：接受一个数组并写回；这里先把旧数组吃掉，保证栈上只留一份结果
+        if (!stack_.empty() && stack_.back().t == TArr) stack_.pop_back();
+        stack_.push_back(arr);
+        return;
+    }
+    if (o == "setmatrix") {
+        double f = Num(0), e = Num(0), d = Num(1), c = Num(0), b = Num(0), a = Num(1);
+        Mat m;
+        m.a = (REAL)a;
+        m.b = (REAL)b;
+        m.c = (REAL)c;
+        m.d = (REAL)d;
+        m.e = (REAL)e;
+        m.f = (REAL)f;
+        st_.ctm = m;
+        return;
+    }
+    if (o == "currentflat" || o == "setflat" || o == "currentlinewidth") {
+        if (o == "currentflat" || o == "currentlinewidth") {
+            Tok t;
+            t.t = TNum;
+            t.num = (o == "currentflat") ? 1 : st_.lw;
+            stack_.push_back(t);
+        }
+        return;
+    }
     // ---- 路径 ----
     if (o == "newpath") {
         path_.Reset();
@@ -982,6 +1102,23 @@ void Interp::Op(const std::string& o) {
         return;
     }
     if (o == "concat") {
+        // AI procset 里 currentmatrix 存下的是矩阵数组，concat 直接吃它
+        if (!stack_.empty() && stack_.back().t == TArr && stack_.back().kids.size() >= 6) {
+            double v[6] = {1, 0, 0, 1, 0, 0};
+            Tok arr = stack_.back();
+            stack_.pop_back();
+            for (int k = 0; k < 6; ++k)
+                if (arr.kids[k].t == TNum) v[k] = arr.kids[k].num;
+            Mat mm;
+            mm.a = (REAL)v[0];
+            mm.b = (REAL)v[1];
+            mm.c = (REAL)v[2];
+            mm.d = (REAL)v[3];
+            mm.e = (REAL)v[4];
+            mm.f = (REAL)v[5];
+            st_.ctm = Mat::Mul(mm, st_.ctm);
+            return;
+        }
         double f = Num(0), e = Num(0), d = Num(1), c = Num(0), b = Num(0), a = Num(1);
         Mat m;
         m.a = (REAL)a;
@@ -1223,12 +1360,127 @@ void Interp::Op(const std::string& o) {
         stack_.clear();
         return;
     }
+    // ---- 复合对象与遍历 ----（AI procset 的 v / y 曲线要用 6 2 roll；文本描边路径要用 copy/put/forall）
+    if (o == "copy") {
+        int n = (int)Num(0);
+        if (n > 0 && (int)stack_.size() >= n) {
+            size_t base = stack_.size() - (size_t)n;
+            for (int k = 0; k < n; ++k) stack_.push_back(stack_[base + (size_t)k]);
+        }
+        return;
+    }
+    if (o == "roll") {
+        int j = (int)Num(0), n = (int)Num(0);
+        if (n <= 0 || (int)stack_.size() < n) return;
+        size_t base = stack_.size() - (size_t)n;
+        std::vector<Tok> tmp(stack_.begin() + base, stack_.end());
+        int jj = ((j % n) + n) % n;
+        std::vector<Tok> rot((size_t)n);
+        for (int k = 0; k < n; ++k) rot[(size_t)((k + jj) % n)] = tmp[(size_t)k];
+        for (int k = 0; k < n; ++k) stack_[base + (size_t)k] = rot[(size_t)k];
+        return;
+    }
+    if (o == "array") {
+        int n = (int)Num(0);
+        Tok a;
+        a.t = TArr;
+        for (int k = 0; k < n && k < 8192; ++k) {
+            Tok z;
+            z.t = TNum;
+            z.num = 0;
+            a.kids.push_back(z);
+        }
+        stack_.push_back(a);
+        return;
+    }
+    if (o == "length") {
+        Tok t;
+        t.t = TNum;
+        t.num = 0;
+        if (!stack_.empty()) {
+            Tok v = stack_.back();
+            stack_.pop_back();
+            if (v.t == TStr) t.num = (double)v.s.size();
+            else if (v.t == TArr || v.t == TProc) t.num = (double)v.kids.size();
+        }
+        stack_.push_back(t);
+        return;
+    }
+    if (o == "get") {
+        int idx = (int)Num(0);
+        Tok out;
+        out.t = TNull;
+        if (!stack_.empty()) {
+            Tok v = stack_.back();
+            stack_.pop_back();
+            if (v.t == TArr && idx >= 0 && (size_t)idx < v.kids.size()) {
+                out = v.kids[(size_t)idx];
+            } else if (v.t == TStr && idx >= 0 && idx < 256 && (size_t)idx < v.s.size()) {
+                out.t = TNum;
+                out.num = (unsigned char)v.s[(size_t)idx];
+            }
+        }
+        stack_.push_back(out);
+        return;
+    }
+    if (o == "put") {
+        Tok val;
+        if (!stack_.empty()) {
+            val = stack_.back();
+            stack_.pop_back();
+        }
+        int idx = (int)Num(0);
+        if (!stack_.empty() && stack_.back().t == TArr && idx >= 0 &&
+            (size_t)idx < stack_.back().kids.size()) {
+            stack_.back().kids[(size_t)idx] = val;   // put 不弹出数组本身
+        }
+        return;
+    }
+    if (o == "forall") {
+        Tok proc;
+        if (!stack_.empty()) {
+            proc = stack_.back();
+            stack_.pop_back();
+        }
+        Tok arr;
+        if (!stack_.empty()) {
+            arr = stack_.back();
+            stack_.pop_back();
+        }
+        if (proc.t != TProc) return;
+        if (arr.t == TArr || arr.t == TProc) {
+            for (size_t k = 0; k < arr.kids.size() && !stop_; ++k) {
+                stack_.push_back(arr.kids[k]);
+                ++depth_;
+                ExecList(proc.kids);
+                --depth_;
+            }
+        } else if (arr.t == TStr) {
+            for (char c : arr.s) {
+                Tok t;
+                t.t = TNum;
+                t.num = (unsigned char)c;
+                stack_.push_back(t);
+                ++depth_;
+                ExecList(proc.kids);
+                --depth_;
+                if (stop_) break;
+            }
+        }
+        return;
+    }
     if (o == "def") {
         std::string nm;
-        if (stack_.empty()) return;
+        if (stack_.empty()) {
+            PsTrace("def: empty stack\n");
+            return;
+        }
         Tok val = stack_.back();
         stack_.pop_back();
-        if (!PopName(nm)) return;
+        if (!PopName(nm)) {
+            PsTrace("def: no name, valtype=%d\n", (int)val.t);
+            return;
+        }
         defs_[nm] = val;
         return;
     }
@@ -1236,7 +1488,15 @@ void Interp::Op(const std::string& o) {
         std::string nm;
         if (!PopName(nm)) return;
         Tok v;
-        if (Lookup(nm, v)) stack_.push_back(v);
+        if (Lookup(nm, v)) {
+            stack_.push_back(v);
+        } else {
+            // 用户字典里没有，就把名字本身当算子交还给后续执行（/n /newpath ldef 这类别名）
+            Tok op;
+            op.t = TOp;
+            op.s = nm.size() > 1 ? nm.substr(1) : nm;
+            stack_.push_back(op);
+        }
         return;
     }
     if (o == "begin" || o == "end" || o == "dict" || o == "dictbegin" || o == "dictend" ||
