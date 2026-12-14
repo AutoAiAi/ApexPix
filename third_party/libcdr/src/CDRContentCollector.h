@@ -40,6 +40,10 @@ struct ClptDeferredUnit
   // clpt 内容是自成一套坐标（小数值）时，用它把内容缩放/平移到容器框里
   bool hasXform = false;
   double scale = 1.0, dx = 0.0, dy = 0.0;
+  // 容器框（页面坐标）。vect 列表紧跟在它的容器对象后面时，m_currentBBox 就是
+  // 容器框；渲染侧据此把内容裁到容器形状里（内容本身已在页坐标里，不缩放）。
+  bool hasFrame = false;
+  double frameX = 0.0, frameY = 0.0, frameW = 0.0, frameH = 0.0;
 };
 
 class CDRContentCollector : public CDRCollector
@@ -164,6 +168,14 @@ private:
   bool m_vectIsClpt;
   CDRBox m_clptFrameGuess;
   bool m_clptFrameGuessSet;
+  // 普通 vect 列表（非 clpt）紧跟容器对象时的容器框。libcdr 不认这种 PowerClip，
+  // 内容会掉进 orphan 流程；记下容器框让渲染侧能把它裁回容器形状里。
+  CDRBox m_orphanFrame;
+  bool m_orphanFrameSet;
+  // 最近一个页面级对象（不在 vect 里）的包围盒。容器对象的 bbox 记录有时排在
+  // 它自己的 vect 列表后面，这时 collectVect 时刻 m_currentBBox 还是空的。
+  CDRBox m_lastPlainBBox;
+  bool m_lastPlainBBoxSet;
   bool m_clptHasClip;
   double m_clptClipX, m_clptClipY, m_clptClipW, m_clptClipH;
   // 内容画布 → 容器框 的缩放/平移（有些文件的 clpt 内容自成一套小坐标）

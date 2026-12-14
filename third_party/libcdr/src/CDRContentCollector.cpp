@@ -127,6 +127,7 @@ libcdr::CDRContentCollector::CDRContentCollector(libcdr::CDRParserState &ps, lib
     m_currentFillStyleId(0),
     m_vectCanvasSet(false), m_vectCanvas(), m_clptAssignedPage((unsigned)-1),
     m_vectIsClpt(false), m_clptFrameGuess(), m_clptFrameGuessSet(false), m_clptHasClip(false), m_clptClipX(0.0), m_clptClipY(0.0), m_clptClipW(0.0), m_clptClipH(0.0),
+    m_orphanFrame(), m_orphanFrameSet(false), m_lastPlainBBox(), m_lastPlainBBoxSet(false),
     m_clptDeferred(),
     m_ps(ps)
 {
@@ -240,6 +241,13 @@ void libcdr::CDRContentCollector::_endPage()
     {
       librevenge::RVNGPropertyList clipProps;
       clipProps.insert("cdr:unit", (int)unit.spnd);
+      if (unit.hasFrame)
+      {
+        clipProps.insert("cdr:frame-x", unit.frameX);
+        clipProps.insert("cdr:frame-y", unit.frameY);
+        clipProps.insert("cdr:frame-width", unit.frameW);
+        clipProps.insert("cdr:frame-height", unit.frameH);
+      }
       m_painter->startLayer(clipProps);
       for (const auto &outputList : unit.lists)
         outputList.draw(m_painter);
@@ -450,6 +458,32 @@ void libcdr::CDRContentCollector::collectVect(unsigned level)
               m_clptFrameGuess.getMinY(), m_clptFrameGuess.getWidth(),
               m_clptFrameGuess.getHeight());
   }
+  // 普通 vect 列表同样紧跟在它的容器对象后面。libcdr 不认这种 PowerClip，内容
+  // 会掉进 orphan 流程（足球的六边形网格、扇子的荷花），以前整段丢掉。这里把
+  // 容器框记下来，渲染侧据此把内容裁回容器形状里——内容本身就在页坐标里，
+  // 只裁不缩放。只认最外层 vect，嵌套的子列表不要覆盖。
+  if (m_currentVectLevel == 0)
+  {
+    m_orphanFrameSet = false;
+    const CDRBox &src = (m_currentBBox.getWidth() > 0.0 && m_currentBBox.getHeight() > 0.0)
+                            ? m_currentBBox
+                            : (m_lastPlainBBoxSet ? m_lastPlainBBox : m_currentBBox);
+    if (src.getWidth() > 0.0 && src.getHeight() > 0.0)
+    {
+      m_orphanFrame = src;
+      m_orphanFrameSet = true;
+      if (getenv("CDR_DEBUG_VECT"))
+        fprintf(stderr, "[orphan] frame guess=(%.1f,%.1f %.1fx%.1f) fromCur=%d\n", m_orphanFrame.getMinX(),
+                m_orphanFrame.getMinY(), m_orphanFrame.getWidth(), m_orphanFrame.getHeight(),
+                (int)(m_currentBBox.getWidth() > 0.0));
+    }
+    else if (getenv("CDR_DEBUG_VECT"))
+      fprintf(stderr, "[orphan] frame guess EMPTY bbox=(%.1f,%.1f %.1fx%.1f) lastPlain=%d\n",
+              m_currentBBox.getMinX(), m_currentBBox.getMinY(), m_currentBBox.getWidth(),
+              m_currentBBox.getHeight(), (int)m_lastPlainBBoxSet);
+  }
+  else if (getenv("CDR_DEBUG_VECT"))
+    fprintf(stderr, "[orphan] frame guess skipped (nested vectLevel=%u)\n", m_currentVectLevel);
   m_currentVectLevel = level;
   m_outputElementsStack = &m_fillOutputElementsStack;
   m_outputElementsQueue = &m_fillOutputElementsQueue;
@@ -1095,6 +1129,14 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
       }
       unsigned pi = m_pageIndex ? m_pageIndex - 1 : 0;
       (void)pi;
+      if (m_orphanFrameSet && !getenv("CDR_ORPHAN_FRAME_OFF"))
+      {
+        unit.hasFrame = true;
+        unit.frameX = m_orphanFrame.getMinX();
+        unit.frameY = m_orphanFrame.getMinY();
+        unit.frameW = m_orphanFrame.getWidth();
+        unit.frameH = m_orphanFrame.getHeight();
+      }
       m_orphanUnits.push_back(std::move(unit));
     }
     m_currentVectLevel = 0;
@@ -1232,13 +1274,22 @@ void libcdr::CDRContentCollector::_fillProperties(librevenge::RVNGPropertyList &
             propList.insert("draw:border", (2.0 * (double)(m_currentFillStyle.gradient.m_edgeOffset)/100.0), librevenge::RVNG_PERCENT);
             propList.insert("draw:style", "radial");
             propList.insert("svg:cx", (double)(0.5 + m_currentFillStyle.gradient.m_centerXOffset/200.0), librevenge::RVNG_PERCENT);
-            propList.insert("svg:cy", (double)(0.5 + m_currentFillStyle.gradient.m_centerXOffset/200.0), librevenge::RVNG_PERCENT);
+            propList.insert("svg:cy", (double)(0.5 + m_currentFillStyle.gradient.m_centerYOffset/200.0), librevenge::RVNG_PERCENT);
+            // 原始偏移量（未做 /200 换算）另发一份：svg:cx/cy 的换算公式在 v1100
+            // 里对不上真实中心点，但「偏移量是否为 0」足以区分「中心在对象内」
+            // 与「中心远在对象外（整个对象落在渐变外圈 → 看上去是纯色）」。
+            propList.insert("cdr:grad-cx", (double)(int)m_currentFillStyle.gradient.m_centerXOffset);
+            propList.insert("cdr:grad-cy", (double)(int)m_currentFillStyle.gradient.m_centerYOffset);
+            propList.insert("cdr:grad-edge", (double)(int)m_currentFillStyle.gradient.m_edgeOffset);
             break;
           case 4: // square
             propList.insert("draw:border", (2.0 * (double)(m_currentFillStyle.gradient.m_edgeOffset)/100.0), librevenge::RVNG_PERCENT);
             propList.insert("draw:style", "square");
             propList.insert("svg:cx", (double)(0.5 + m_currentFillStyle.gradient.m_centerXOffset/200.0), librevenge::RVNG_PERCENT);
-            propList.insert("svg:cy", (double)(0.5 + m_currentFillStyle.gradient.m_centerXOffset/200.0), librevenge::RVNG_PERCENT);
+            propList.insert("svg:cy", (double)(0.5 + m_currentFillStyle.gradient.m_centerYOffset/200.0), librevenge::RVNG_PERCENT);
+            propList.insert("cdr:grad-cx", (double)(int)m_currentFillStyle.gradient.m_centerXOffset);
+            propList.insert("cdr:grad-cy", (double)(int)m_currentFillStyle.gradient.m_centerYOffset);
+            propList.insert("cdr:grad-edge", (double)(int)m_currentFillStyle.gradient.m_edgeOffset);
             break;
           default:
             propList.insert("draw:style", "linear");
@@ -1817,6 +1868,11 @@ void libcdr::CDRContentCollector::collectBBox(double x0, double y0, double x1, d
       m_dryPageObjBySpnd[pageKey][m_lastPlainSpnd] = bBox;
   }
   m_currentBBox = bBox;
+  if (!m_currentVectLevel)
+  {
+    m_lastPlainBBox = bBox;
+    m_lastPlainBBoxSet = true;
+  }
 }
 
 void libcdr::CDRContentCollector::collectSpnd(unsigned spnd)

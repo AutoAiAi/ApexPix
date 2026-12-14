@@ -1648,6 +1648,11 @@ void libcdr::CDRParser::readFild(librevenge::RVNGInputStream *input, unsigned le
     gradient.m_midPoint = (double)readU8(input) / 100.0;
     input->seek(1, librevenge::RVNG_SEEK_CUR);
     auto numStops = (unsigned short)(readUnsigned(input) & 0xffff);
+    if (getenv("CDR_DEBUG_GRAD"))
+      fprintf(stderr, "[grad] id=%u type=%u edge=%d angle=%.4f cx=%d cy=%d mode=%u mid=%.2f stops=%u\n",
+              fillId, (unsigned)gradient.m_type, (int)gradient.m_edgeOffset, gradient.m_angle,
+              (int)gradient.m_centerXOffset, (int)gradient.m_centerYOffset, (unsigned)gradient.m_mode,
+              gradient.m_midPoint, (unsigned)numStops);
     if (m_version >= 1300)
       input->seek(3, librevenge::RVNG_SEEK_CUR);
     for (unsigned short i = 0; i < numStops; ++i)

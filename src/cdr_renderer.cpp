@@ -875,6 +875,8 @@ struct Style
     double fillOffY = 0;
     float angle = 0;   // 度
     bool radial = false;
+    bool square = false;
+    bool squareFar = false;
     int stroke = 0;    // 0 无，1 实线，2 虚线
     Color strokeColor = Color(255, 0, 0, 0);
     float strokeW = 0;
@@ -1059,6 +1061,8 @@ public:
     double pageW(int i) const { return (i >= 0 && i < (int)pageDims_.size()) ? pageDims_[i].first : 612.0; }
     double pageH(int i) const { return (i >= 0 && i < (int)pageDims_.size()) ? pageDims_[i].second : 792.0; }
     std::vector<std::unique_ptr<Fig>>& figs() { return figs_; }
+    // 段号 → 容器框（libcdr 在 orphan 段上打的 cdr:frame-*）
+    const std::map<int, RectF>& frameHints() const { return frameHints_; }
 
     // ---------------------------------------------------------- 文档/页面
     void startDocument(const RVNGPropertyList&) override {}
@@ -1109,6 +1113,12 @@ public:
         // 组，里面的图片就丢了 cdr:unit 标记，不会被裁到容器框里
         if (!xfStack_.empty()) xf = xfStack_.back();
         if (Has(p, "cdr:unit")) xf.unit = (int)Num(p, "cdr:unit", -1.0);
+        // orphan 段的容器框：libcdr 在 collectVect 时记下的 m_currentBBox
+        if (Has(p, "cdr:frame-x") && xf.unit >= 0) {
+            RectF fr((float)Len(p, "cdr:frame-x"), (float)Len(p, "cdr:frame-y"),
+                     (float)Len(p, "cdr:frame-width"), (float)Len(p, "cdr:frame-height"));
+            if (fr.Width > 0 && fr.Height > 0) frameHints_[xf.unit] = fr;
+        }
         if (Has(p, "cdr:xf-scale")) {
             xf.has = true;
             xf.s = (float)Num(p, "cdr:xf-scale", 1.0);
@@ -1436,6 +1446,28 @@ private:
         if (Has(p, "draw:style")) {
             std::string s = Str(p, "draw:style");
             st.radial = (s == "radial" || s == "ellipsoid");
+            // Corel 的方形（square）喷色填充：中心点由 centerX/YOffset 给出，常常
+            // 远在对象外面（足球的整页底色中心就在页面左缘外），整个对象落在
+            // 渐变的外圈 → 看上去是一整块纯色。以前按线性渐变画，整页被拉成
+            // 上绿下白。中心点离对象中心超过 2 个包围盒时按「外圈色 = stops[0]」
+            // 平涂；CDR_SQUARE_OLD=1 回退，CDR_SQUARE_ALL=1 对所有方形填充平涂。
+            if (s == "square") {
+                double cx = Has(p, "svg:cx") ? Num(p, "svg:cx", 50.0) : 50.0;
+                double cy = Has(p, "svg:cy") ? Num(p, "svg:cy", 50.0) : 50.0;
+                // libcdr 给的 svg:cx/cy（0.5 + centerOffset/200）在这个版本里
+                // 对不上真实中心点（足球的真实中心在页面左缘外，值却是 0.255），
+                // 没法靠它判断「中心在不在对象里」。改用 libcdr 另发的原始偏移量
+                // cdr:grad-cx/cy：偏移量为 0 → 中心就在对象中心，是真正的同心方形
+                // 渐变（口红）；偏移量非 0 → 中心远在对象外，整个对象落在渐变外圈，
+                // 看上去就是一块纯色（足球的整页底色）。
+                int gcx = Has(p, "cdr:grad-cx") ? (int)Num(p, "cdr:grad-cx", 0.0) : 0;
+                int gcy = Has(p, "cdr:grad-cy") ? (int)Num(p, "cdr:grad-cy", 0.0) : 0;
+                st.square = !_wgetenv(L"CDR_SQUARE_OLD");
+                st.squareFar = (gcx != 0 || gcy != 0) || _wgetenv(L"CDR_SQUARE_ALL") != nullptr;
+                if (getenv("CDR_DEBUG_GRAD"))
+                    fprintf(stderr, "[square] cx=%.3f cy=%.3f raw=(%d,%d) far=%d\n", cx, cy, gcx,
+                            gcy, (int)st.squareFar);
+            }
         }
         if (Has(p, "draw:angle")) st.angle = (float)Num(p, "draw:angle");
 
@@ -1772,6 +1804,7 @@ private:
 
     Style style_;
     std::vector<std::unique_ptr<Fig>> figs_;
+    std::map<int, RectF> frameHints_;
     std::vector<RectF> clipStack_;
     struct Xf
     {
@@ -2376,6 +2409,36 @@ void DrawShapeFig(Graphics& g, Fig& f)
             if (pos.back() < 1) {
                 pos.push_back(1);
                 cols.push_back(cols.back());
+            }
+            if (st.square) {
+                if (st.squareFar) {
+                    // 方形喷色填充的中心点远在对象外面，对象整体落在渐变外圈，
+                    // 看上去就是一块纯色（取外圈色 stops[0]）。
+                    Color solid = st.stops.front().col;
+                    float a = ramp ? rampAlpha(0.0f) : st.opacity;
+                    if (a < 1.0f)
+                        solid = Color((BYTE)(255 * a + 0.5f), solid.GetRed(), solid.GetGreen(),
+                                      solid.GetBlue());
+                    SolidBrush sb(solid);
+                    g.FillPath(&sb, &f.path);
+                    return;
+                }
+                // 中心在对象内的同心方形渐变：用正方形路径的 PathGradientBrush，
+                // GDI+ 会沿路径边界向中心做等距收缩，正好是 Corel 的 square 喷色。
+                float hx = bb.Width * 0.5f, hy = bb.Height * 0.5f;
+                float ccx = bb.X + hx, ccy = bb.Y + hy;
+                float rr = std::max(hx, hy);
+                GraphicsPath sq;
+                sq.AddRectangle(RectF(ccx - rr, ccy - rr, rr * 2, rr * 2));
+                if (_wgetenv(L"CDR_SQUARE_ROT")) {
+                    Matrix m;
+                    m.RotateAt(st.angle, PointF(ccx, ccy));
+                    sq.Transform(&m);
+                }
+                PathGradientBrush pgb(&sq);
+                pgb.SetInterpolationColors(cols.data(), pos.data(), (INT)cols.size());
+                g.FillPath(&pgb, &f.path);
+                return;
             }
             if (st.radial) {
                 GraphicsPath circle;
@@ -3076,6 +3139,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     // cover 缩放进去并裁到框内。内容和框本来就在同一空间时 scale≈1。
     std::map<int, RectF> unitBox;
     std::map<int, int> unitImages;   // 段号 → 这段内容里有几张位图
+    // orphan 段（合成段号 >= 0x40000000）的内容包围盒：内容本身就在页坐标里，
+    // 只需要按容器框裁一刀，不走 cover 缩放那套落框流程。
+    std::map<int, RectF> orphanBox;
     for (auto& f : painter.figs()) {
         if (f->page != pageIndex || f->unit < 0) continue;
         RectF b;
@@ -3096,6 +3162,17 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             REAL x1 = std::max(it->second.X + it->second.Width, b.X + b.Width);
             REAL y1 = std::max(it->second.Y + it->second.Height, b.Y + b.Height);
             it->second = RectF(x0, y0, x1 - x0, y1 - y0);
+        }
+        if (f->unit >= 0x40000000) {
+            auto oi = orphanBox.find(f->unit);
+            if (oi == orphanBox.end()) {
+                orphanBox[f->unit] = b;
+            } else {
+                REAL x0 = std::min(oi->second.X, b.X), y0 = std::min(oi->second.Y, b.Y);
+                REAL x1 = std::max(oi->second.X + oi->second.Width, b.X + b.Width);
+                REAL y1 = std::max(oi->second.Y + oi->second.Height, b.Y + b.Height);
+                oi->second = RectF(x0, y0, x1 - x0, y1 - y0);
+            }
         }
     }
 
@@ -3321,6 +3398,80 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
         return best;
     };
+
+    // orphan 段（libcdr 不认的 PowerClip）→ 容器形状。内容已在页坐标里，
+    // 只需要按容器形状裁一刀。判据：libcdr 给了容器框、页面上确实有一个
+    // 包围盒与之重合的形状、且内容明显溢出这个框（否则没必要裁）。
+    std::map<int, const Fig*> orphanClipShape;
+    if (!getenv("CDR_ORPHAN_FRAME_OFF")) {
+        for (auto& kv : painter.frameHints()) {
+            if (kv.first < 0x40000000) continue;
+            const RectF& fr = kv.second;
+            if (fr.Width <= 0 || fr.Height <= 0) continue;
+            const Fig* cs = findClipShape(fr);
+            if (!cs) continue;
+            auto bi = orphanBox.find(kv.first);
+            if (bi == orphanBox.end()) continue;
+            const RectF& sb = bi->second;
+            RectF ic(0, 0, 0, 0);
+            if (!RectF::Intersect(ic, sb, fr)) continue;
+            double fa = (double)fr.Width * fr.Height;
+            double ia = (double)ic.Width * ic.Height;
+            if (fa <= 0 || ia < fa * 0.5) continue;   // 内容基本不在框里 → 框认错了
+            orphanClipShape[kv.first] = cs;
+            if (getenv("CDR_DEBUG_CLIP"))
+                fprintf(stderr, "orphan unit %d -> frame=(%.0f,%.0f %.0fx%.0f) content=(%.0f,%.0f %.0fx%.0f)\n",
+                        kv.first, fr.X, fr.Y, fr.Width, fr.Height, sb.X, sb.Y, sb.Width, sb.Height);
+        }
+        // libcdr 没给容器框（v1100 里容器对象的 bbox 记录排在 vect 列表后面，
+        // collectVect 时刻拿不到）：在页面上找一个「整个落在内容包围盒里、且比
+        // 内容小得多」的形状当容器。足球的六边形网格铺满整页、容器是那个球，
+        // 扇子的荷花也是同一路数。判据收紧到「框完全在内容里 + 内容至少大 4 倍」，
+        // 免得把随便一个零件当成容器把内容裁光。
+        double viewArea = (double)view.Width * (double)view.Height;
+        for (auto& kv : orphanBox) {
+            if (kv.first < 0x40000000 || orphanClipShape.count(kv.first)) continue;
+            // 已经被落框流程认领的段（带位图、配到了容器框）不要插手
+            if (unitFrame.count(kv.first)) continue;
+            const RectF& sb = kv.second;
+            double sa = (double)sb.Width * sb.Height;
+            if (sa <= 0) continue;
+            // 内容包围盒整个落在页面里（拼图整幅 697×523 就是页大小、中国风饮茶
+            // 的小块内容也在版心内）：这不是「内容裁进容器」，别乱认容器把内容裁掉。
+            {
+                const float ptol = 6.0f;
+                if (sb.X >= pageR.X - ptol && sb.Y >= pageR.Y - ptol &&
+                    sb.X + sb.Width <= pageR.X + pageR.Width + ptol &&
+                    sb.Y + sb.Height <= pageR.Y + pageR.Height + ptol)
+                    continue;
+            }
+            const Fig* best = nullptr;
+            double bestA = 0;
+            for (auto& s : painter.figs()) {
+                if (s->page != pageIndex || s->unit >= 0) continue;
+                if (s->kind != Fig::Shape || s->hasClip) continue;
+                if (s->st.opacity < 0.10f) continue;
+                RectF bb;
+                if (s->path.GetBounds(&bb) != Ok) continue;
+                if (bb.Width <= 0 || bb.Height <= 0) continue;
+                const float tol = 2.0f;
+                if (bb.X < sb.X - tol || bb.Y < sb.Y - tol ||
+                    bb.X + bb.Width > sb.X + sb.Width + tol ||
+                    bb.Y + bb.Height > sb.Y + sb.Height + tol)
+                    continue;   // 框必须整个落在内容里
+                double fa = (double)bb.Width * bb.Height;
+                if (fa < viewArea * 0.08) continue;   // 太小的零件不是容器
+                if (fa > sa * 0.25) continue;   // 内容至少比框大 4 倍
+                if (fa > bestA) { bestA = fa; best = s.get(); }
+            }
+            if (best) {
+                orphanClipShape[kv.first] = best;
+                if (getenv("CDR_DEBUG_CLIP"))
+                    fprintf(stderr, "orphan unit %d -> guessed container area=%.0f content=(%.0f,%.0f %.0fx%.0f)\n",
+                            kv.first, bestA, sb.X, sb.Y, sb.Width, sb.Height);
+            }
+        }
+    }
 
     // 文字排版宽度：libcdr 给的文本框常常比它所在的版块宽得多（例如 553pt 的框
     // 实际排在 340pt 的海报里），按框宽排就整行冲出画面。这里找“包含文字起点、
@@ -3787,11 +3938,22 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             if (clipShape) effectiveClip = ib;
         }
         bool clipped = f->hasClip || clipShape != nullptr;
+        // orphan 段：内容已在页坐标里，只按容器形状裁，不走 cover 落框
+        bool orphanClip = false;
+        if (f->unit >= 0x40000000) {
+            auto oi = orphanClipShape.find(f->unit);
+            if (oi != orphanClipShape.end()) {
+                clipShape = oi->second;
+                oi->second->path.GetBounds(&effectiveClip);
+                clipped = true;
+                orphanClip = true;
+            }
+        }
         // PowerClip 内容：按落框结果先裁后缩放
         bool inUnit = false;
         RectF unitR;
         float unitS = 1, unitDx = 0, unitDy = 0;
-        if (f->unit >= 0) {
+        if (f->unit >= 0 && !orphanClip) {
             // PowerClip 内容：一律按容器框「cover 缩放 + 裁到框内」来画。
             // 框优先用 libcdr 给的裁剪框；没有就用渲染侧配出来的容器框。
             RectF fb;
