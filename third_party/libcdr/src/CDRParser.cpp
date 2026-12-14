@@ -2044,6 +2044,9 @@ void libcdr::CDRParser::readLoda(librevenge::RVNGInputStream *input, unsigned le
         unsigned fillId = readU32(input);
         if (fillId)
           m_collector->collectFillStyleId(fillId);
+        if (getenv("CDR_DEBUG_FILLID"))
+          fprintf(stderr, "[fillid] base=%ld type=0x%x id=%u known=%d\n", startPosition, chunkType,
+                  fillId, m_fillStyles.count(fillId) ? 1 : 0);
       }
     }
     else if (argTypes[i] == 0x0a)
