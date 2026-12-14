@@ -2228,9 +2228,17 @@ void DrawTextFig(Graphics& g, const Fig& f, float widthLimit)
     // 拿段落数反推行距会把 6 行文字挤成 1.2em（比 CorelDRAW 密一半）。
     std::vector<std::vector<TextLine>> paras;
     size_t visualLines = 0;
+    // CorelDRAW 的「美术字」本来就是单行不折行的，libcdr 交过来的段落数就是 Corel
+    // 的真实行数。系统缺字体时替换出来的字比原字宽（华文行楷 → 微软雅黑），
+    // 按文本框宽度重新折行会把一行折成两行、整块文字比 Corel 低一个字高
+    // （新北京新奥运的 BeiJing 2008）。框高不足 1.6em 的单行文本框不折行。
+    bool noWrap = false;
+    if (f.lines.size() <= 1 && !_wgetenv(L"CDR_WRAP_OLD") && f.th > 0 && maxSize > 0 &&
+        f.th < maxSize * 1.6f)
+        noWrap = true;
     for (auto& src : f.lines) {
         std::vector<TextLine> w;
-        LayoutParagraph(g, src, widthLimit, w);
+        LayoutParagraph(g, src, noWrap ? 0.0f : widthLimit, w);
         visualLines += w.size();
         paras.push_back(std::move(w));
     }
@@ -2297,6 +2305,24 @@ void DrawTextFig(Graphics& g, const Fig& f, float widthLimit)
             }
             float totalW = 0;
             for (float w : m.widths) totalW += w;
+
+            // 单行不折行的文本框：缺字体替换后字宽比 CorelDRAW 宽时，按文本框宽度
+            // 横向压回去（和下面「字距撑满」是同一件事的两个方向），否则文字会
+            // 横着溢出文本框（区徽的 HONG KONG / MACAU）。
+            double hscale = 1.0;
+            if (noWrap && totalW > widthLimit * 1.01f && widthLimit > 0)
+                hscale = widthLimit / totalW;
+            Matrix savedT;
+            bool transformed = false;
+            if (hscale < 0.999) {
+                g.GetTransform(&savedT);
+                Matrix hm;
+                hm.Translate(f.tx, 0.0f);
+                hm.Scale((REAL)hscale, 1.0f);
+                hm.Translate(-f.tx, 0.0f);
+                g.MultiplyTransform(&hm, MatrixOrderPrepend);
+                transformed = true;
+            }
 
             // 单行拉丁文的「字距」：CorelDRAW 的 LOGO 英文常用大字符间距把字撑满文本框，
             // 而 libcdr 不输出字距，按默认间距画就缩成一小坨（东山府 DONGSHANFU）。
@@ -2369,6 +2395,7 @@ void DrawTextFig(Graphics& g, const Fig& f, float widthLimit)
                     x += m.widths[i];
                 }
             }
+            if (transformed) g.SetTransform(&savedT);
             y += pitch;
         }
     }
