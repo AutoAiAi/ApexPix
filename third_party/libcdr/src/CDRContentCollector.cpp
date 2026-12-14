@@ -124,6 +124,7 @@ libcdr::CDRContentCollector::CDRContentCollector(libcdr::CDRParserState &ps, lib
     m_outputElementsStack(nullptr), m_contentOutputElementsStack(), m_fillOutputElementsStack(),
     m_outputElementsQueue(nullptr), m_contentOutputElementsQueue(), m_fillOutputElementsQueue(),
     m_groupLevels(), m_groupTransforms(), m_splineData(), m_fillOpacity(1.0), m_fillTrStart(1.0), m_fillTrEnd(1.0), m_reverseOrder(reverseOrder),
+    m_currentFillStyleId(0),
     m_vectCanvasSet(false), m_vectCanvas(), m_clptAssignedPage((unsigned)-1),
     m_vectIsClpt(false), m_clptFrameGuess(), m_clptFrameGuessSet(false), m_clptHasClip(false), m_clptClipX(0.0), m_clptClipY(0.0), m_clptClipW(0.0), m_clptClipH(0.0),
     m_clptDeferred(),
@@ -1075,6 +1076,11 @@ void libcdr::CDRContentCollector::collectFillStyleId(unsigned id)
   std::map<unsigned, CDRFillStyle>::const_iterator iter = m_ps.m_fillStyles.find(id);
   if (iter != m_ps.m_fillStyles.end())
     m_currentFillStyle = iter->second;
+  m_currentFillStyleId = id;
+  if (getenv("CDR_DEBUG_FILLID"))
+    fprintf(stderr, "[style-id] id=%u found=%d fillType=%u stops=%zu\n", id,
+            iter != m_ps.m_fillStyles.end() ? 1 : 0, (unsigned)m_currentFillStyle.fillType,
+            m_currentFillStyle.gradient.m_stops.size());
 }
 
 void libcdr::CDRContentCollector::collectLineStyleId(unsigned id)
@@ -1170,8 +1176,8 @@ void libcdr::CDRContentCollector::_fillProperties(librevenge::RVNGPropertyList &
           propList.insert("draw:end-color", m_ps.getRGBColorString(m_currentFillStyle.gradient.m_stops[1].m_color));
           propList.insert("draw:angle", (int)angle);
           if (getenv("CDR_DEBUG_FILLID"))
-            fprintf(stderr, "[emit-grad] start=%s end=%s type=%u\n",
-                    m_ps.getRGBColorString(m_currentFillStyle.gradient.m_stops[0].m_color).cstr(),
+            fprintf(stderr, "[emit-grad] id=%u start=%s end=%s type=%u\n",
+                    m_currentFillStyleId, m_ps.getRGBColorString(m_currentFillStyle.gradient.m_stops[0].m_color).cstr(),
                     m_ps.getRGBColorString(m_currentFillStyle.gradient.m_stops[1].m_color).cstr(),
                     (unsigned)m_currentFillStyle.gradient.m_type);
           switch (m_currentFillStyle.gradient.m_type)

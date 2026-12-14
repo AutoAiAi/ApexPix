@@ -127,6 +127,7 @@ private:
   CDRPage m_page;
   unsigned m_pageIndex;
   CDRFillStyle m_currentFillStyle;
+  unsigned m_currentFillStyleId;
   CDRLineStyle m_currentLineStyle;
   unsigned m_spnd;
   unsigned m_lastPlainSpnd; // 最近一个页面对象（非 clpt 内容）的 spnd
