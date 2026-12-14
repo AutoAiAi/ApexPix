@@ -1169,6 +1169,11 @@ void libcdr::CDRContentCollector::_fillProperties(librevenge::RVNGPropertyList &
           propList.insert("draw:start-color", m_ps.getRGBColorString(m_currentFillStyle.gradient.m_stops[0].m_color));
           propList.insert("draw:end-color", m_ps.getRGBColorString(m_currentFillStyle.gradient.m_stops[1].m_color));
           propList.insert("draw:angle", (int)angle);
+          if (getenv("CDR_DEBUG_FILLID"))
+            fprintf(stderr, "[emit-grad] start=%s end=%s type=%u\n",
+                    m_ps.getRGBColorString(m_currentFillStyle.gradient.m_stops[0].m_color).cstr(),
+                    m_ps.getRGBColorString(m_currentFillStyle.gradient.m_stops[1].m_color).cstr(),
+                    (unsigned)m_currentFillStyle.gradient.m_type);
           switch (m_currentFillStyle.gradient.m_type)
           {
           case 1: // linear
