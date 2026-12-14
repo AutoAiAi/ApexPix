@@ -1453,6 +1453,10 @@ private:
         }
         if (Has(p, "svg:stroke-color")) st.strokeColor = ParseColor(Str(p, "svg:stroke-color"));
         if (Has(p, "svg:stroke-width")) st.strokeW = (float)Len(p, "svg:stroke-width");
+        {
+            const char* k = getenv("CDR_STROKE_K");
+            if (k && k[0]) st.strokeW *= (float)atof(k);
+        }
         if (Has(p, "svg:stroke-linecap")) {
             std::string c = Str(p, "svg:stroke-linecap");
             st.cap = (c == "round") ? 1 : (c == "square" || c == "projecting") ? 2 : 0;
@@ -1474,6 +1478,10 @@ private:
             }
             if (st.stroke == 0 && !st.dash.empty()) st.stroke = 2;
         }
+        if (getenv("CDR_DEBUG_STROKE") && st.stroke != 0)
+            fprintf(stderr, "[stroke] type=%d w=%.3f dash=%zu color=%d,%d,%d\n", st.stroke, st.strokeW,
+                    st.dash.size(), (int)st.strokeColor.GetRed(), (int)st.strokeColor.GetGreen(),
+                    (int)st.strokeColor.GetBlue());
         if (Has(p, "draw:opacity")) {
             double op = Num(p, "draw:opacity", 100.0);
             st.opacity = (float)(op > 1.0 ? op / 100.0 : op);
@@ -2357,6 +2365,10 @@ void DrawShapeFig(Graphics& g, Fig& f)
         Bitmap* bmp = DecodeCdrImage(st.fillImg);
         double tileW = 0, tileH = 0;
         if (!bmp) bmp = SvgFillToBitmap(st.fillImg, &tileW, &tileH);
+        if (getenv("CDR_DEBUG_FILLIMG"))
+            fprintf(stderr, "[fillimg] fill=%d bmp=%dx%d svgTile=%.2f,%.2f stTile=%.2f,%.2f off=%.3f,%.3f\n",
+                    st.fill, bmp ? (int)bmp->GetWidth() : -1, bmp ? (int)bmp->GetHeight() : -1, tileW, tileH,
+                    st.fillTileW, st.fillTileH, st.fillOffX, st.fillOffY);
         if (bmp) {
             RectF bb;
             if (f.path.GetBounds(&bb) == Ok && bb.Width > 0 && bb.Height > 0) {
@@ -2372,11 +2384,13 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 g.SetClip(&f.path);
                 if (st.fillTileW > 0 && st.fillTileH > 0) {
                     // libcdr 给了瓦片的实际尺寸和相位，按它平铺；缺了就退回 viewBox 尺寸
+                    double ox = st.fillOffX, oy = st.fillOffY;
+                    if (const char* px = getenv("CDR_TILE_PHX")) ox = atof(px);
+                    if (const char* py = getenv("CDR_TILE_PHY")) oy = atof(py);
                     TextureBrush tb(bmp, WrapModeTile);
                     Matrix m((REAL)(st.fillTileW / (double)bmp->GetWidth()), 0, 0,
                              (REAL)(st.fillTileH / (double)bmp->GetHeight()),
-                             (REAL)(-st.fillOffX * st.fillTileW),
-                             (REAL)(-st.fillOffY * st.fillTileH));
+                             (REAL)(-ox * st.fillTileW), (REAL)(-oy * st.fillTileH));
                     tb.SetTransform(&m);
                     g.FillPath(&tb, &f.path);
                 } else if (tileW > 0 && tileH > 0) {
@@ -2396,8 +2410,7 @@ void DrawShapeFig(Graphics& g, Fig& f)
         }
     }
 
-    if (st.stroke != 0 && st.strokeW > 0) {
-        Color sc = st.strokeColor;
+    if (st.stroke != 0 && st.strokeW > 0) {        Color sc = st.strokeColor;
         if (st.opacity < 1.0f)
             sc = Color((BYTE)(sc.GetAlpha() * st.opacity + 0.5f), sc.GetRed(), sc.GetGreen(), sc.GetBlue());
         Pen pen(sc, st.strokeW);
@@ -3351,6 +3364,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         if (f->page != pageIndex) continue;
         order.push_back(DFig{f.get(), drawIdx++});
     }
+    // 实验：CDR 的 z 序是否与记录顺序相反（重叠图案填充时影响极大）
+    if (getenv("CDR_ORDER_REV")) std::reverse(order.begin(), order.end());
     // 混合步色相插值（实验）：Corel 的 Blend「颜色过渡方向=彩虹」在文件里不存每步颜色，
     // 36 个步全指向同一条 #ccffff→#ffcc99 样式，而 Corel 导出的是整圈色相。
     // 判据刻意收紧：同页内样式签名完全相同的形状 ≥8 个，才当成一组混合步。
