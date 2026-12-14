@@ -3529,6 +3529,96 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 fprintf(stderr, "[blend] key=%s n=%zu\n", kv.first.c_str(), d2.size());
         }
     }
+    // 端点对混合展开（Blend「两个同形对象之间」）：Corel 只存首尾两步，中间步是运行时按
+    // 步数等分生成的，文件里没有。这里对「同点序 + 同尺寸 + 两色不同 + 无对象变换」的一对
+    // 形状做等距展开，步数按「间隙 / 自身厚度」推算（相邻步贴边，这正是条纹类底纹的做法）。
+    if (!getenv("CDR_BLEND_PAIR_OFF")) {
+        std::map<std::string, std::vector<Fig*>> pg;
+        for (auto& d : order) {
+            const Fig* fc = d.f;
+            if (fc->kind != Fig::Shape) continue;
+            if (fc->hasXf) continue;
+            INT pc0 = fc->path.GetPointCount();
+            if (pc0 < 3) continue;
+            RectF b;
+            if (fc->path.GetBounds(&b) != Ok) continue;
+            if (b.Width < 1.0 || b.Height < 1.0) continue;
+            char key[96];
+            snprintf(key, sizeof(key), "%d|%.1f|%.1f", (int)pc0, b.Width, b.Height);
+            pg[key].push_back(const_cast<Fig*>(fc));
+        }
+        std::map<const Fig*, std::vector<Fig*>> extras;
+        for (auto& kv : pg) {
+            auto& v = kv.second;
+            if (v.size() != 2) continue;
+            Fig* A = v[0];
+            Fig* B = v[1];
+            RectF ba, bb;
+            A->path.GetBounds(&ba);
+            B->path.GetBounds(&bb);
+            double dx = bb.X - ba.X, dy = bb.Y - ba.Y;
+            double dist = std::max(fabs(dx), fabs(dy));
+            double pitch = fabs(dx) >= fabs(dy) ? ba.Width : ba.Height;
+            if (pitch < 1.0 || dist < pitch * 1.2) continue;
+            // 收紧判据：这条规则真正的用武之地是「整页条纹底纹」——两个视同页面宽/高的同形块。
+            // 否则很容易把图稿里两个同尺寸的重复图形误当成混合首尾步（妈妈说 10.9→30.4 就是误触发）。
+            double spanW = (double)view.Width, spanH = (double)view.Height;
+            bool pageWide = ba.Width >= spanW * 0.7 || ba.Height >= spanH * 0.7;
+            double axisLen = fabs(dx) >= fabs(dy) ? spanW : spanH;
+            if (!pageWide || dist < axisLen * 0.5) continue;
+            double gapK = 1.5;
+            if (const char* gk = getenv("CDR_BLEND_PAIR_GAP")) gapK = atof(gk);
+            if (gapK < 0.5) gapK = 0.5;
+            int N = (int)(dist / (pitch * gapK) + 0.5) + 1;
+            if (N < 3) continue;
+            if (N > 400) continue;
+            auto colOf = [](const Fig* f) -> Color {
+                if (!f->st.stops.empty()) return f->st.stops.front().col;
+                return f->st.fillColor;
+            };
+            Color ca = colOf(A), cb = colOf(B);
+            if (ca.GetRed() == cb.GetRed() && ca.GetGreen() == cb.GetGreen() && ca.GetBlue() == cb.GetBlue())
+                continue;
+            INT pc = A->path.GetPointCount();
+            std::vector<PointF> pa((size_t)pc);
+            A->path.GetPathPoints(pa.data(), pc);
+            std::vector<Fig*> made;
+            for (int k = 1; k <= N - 2; ++k) {
+                double t = (double)k / (double)(N - 1);
+                Fig* e = new Fig();
+                e->kind = Fig::Shape;
+                e->page = pageIndex;
+                e->st = A->st;
+                e->st.fill = 1;
+                e->st.stops.clear();
+                e->st.fillColor = Color(255,
+                                        (BYTE)(ca.GetRed() + (cb.GetRed() - ca.GetRed()) * t + 0.5),
+                                        (BYTE)(ca.GetGreen() + (cb.GetGreen() - ca.GetGreen()) * t + 0.5),
+                                        (BYTE)(ca.GetBlue() + (cb.GetBlue() - ca.GetBlue()) * t + 0.5));
+                e->unit = A->unit;
+                e->path.StartFigure();
+                for (INT i = 0; i + 1 < pc; ++i) {
+                    e->path.AddLine((float)(pa[(size_t)i].X + dx * t), (float)(pa[(size_t)i].Y + dy * t),
+                                    (float)(pa[(size_t)i + 1].X + dx * t), (float)(pa[(size_t)i + 1].Y + dy * t));
+                }
+                made.push_back(e);
+                painter.figs().emplace_back(e);
+            }
+            if (!made.empty()) extras[A] = made;
+            if (getenv("CDR_DEBUG_BLEND"))
+                fprintf(stderr, "[blend-pair] n=%d dx=%.1f dy=%.1f pitch=%.1f\n", N, dx, dy, pitch);
+        }
+        if (!extras.empty()) {
+            std::vector<DFig> o2;
+            for (auto& d : order) {
+                o2.push_back(d);
+                auto it = extras.find(d.f);
+                if (it != extras.end())
+                    for (auto* e : it->second) o2.push_back(DFig{e, -1});
+            }
+            order.swap(o2);
+        }
+    }
     if (!unitFrame.empty()) {
         std::vector<DFig> A, B, C;
         double viewArea = (double)view.Width * (double)view.Height;
