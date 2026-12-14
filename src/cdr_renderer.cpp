@@ -882,6 +882,10 @@ struct Fig
 
     // 图元所属页面（解析缓存收集全部页面，渲染时按页过滤）
     int page = -1;
+    // 混合（Blend）步序号：>=0 表示这一份被判定为混合中间步，绘制时用色相环插值
+    // 得到的纯色代替文件里那份「所有步都一样」的渐变（Corel 的彩虹混合是运行时算的）
+    int blendIdx = -1;
+    int blendN = 0;
 };
 
 // 字体族缓存项（只增不减，见 PickFamily 里的说明）
@@ -2234,6 +2238,54 @@ void DrawShapeFig(Graphics& g, Fig& f)
         SolidBrush brush(c);
         g.FillPath(&brush, &f.path);
     } else if (st.fill == 2 && st.stops.size() >= 2) {
+        // 混合中间步：文件里每一步都是同一条渐变，Corel 实际按色相环绕插值出每步的颜色
+        // （蝴蝶.cdr 的彩虹翅膀）。CDR_BLEND_HUE=1 时用色相环算出的纯色替掉那条渐变。
+        if (f.blendIdx >= 0 && f.blendN > 1 && !getenv("CDR_BLEND_HUE_OFF")) {
+            auto rgbHue = [](Color c) -> double {
+                double r = c.GetRed() / 255.0, g = c.GetGreen() / 255.0, b = c.GetBlue() / 255.0;
+                double mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+                double d = mx - mn;
+                if (d <= 1e-6) return 0.0;
+                double h;
+                if (mx == r) h = 60.0 * fmod((g - b) / d, 6.0);
+                else if (mx == g) h = 60.0 * ((b - r) / d + 2.0);
+                else h = 60.0 * ((r - g) / d + 4.0);
+                if (h < 0) h += 360.0;
+                return h;
+            };
+            auto hsl2rgb = [](double h, double s, double l) -> Color {
+                double c = (1.0 - fabs(2.0 * l - 1.0)) * s;
+                double hp = h / 60.0;
+                double x = c * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
+                double r = 0, g = 0, b = 0;
+                if (hp < 1) { r = c; g = x; }
+                else if (hp < 2) { r = x; g = c; }
+                else if (hp < 3) { g = c; b = x; }
+                else if (hp < 4) { g = x; b = c; }
+                else if (hp < 5) { r = x; b = c; }
+                else { r = c; b = x; }
+                double m = l - c / 2.0;
+                return Color(255, (BYTE)((r + m) * 255 + 0.5), (BYTE)((g + m) * 255 + 0.5),
+                             (BYTE)((b + m) * 255 + 0.5));
+            };
+            Color c1 = st.stops.front().col, c2 = st.stops.back().col;
+            double h1 = rgbHue(c1), h2 = rgbHue(c2);
+            double l1 = (std::max(c1.GetRed(), std::max(c1.GetGreen(), c1.GetBlue())) +
+                         std::min(c1.GetRed(), std::min(c1.GetGreen(), c1.GetBlue()))) / 510.0;
+            double l2 = (std::max(c2.GetRed(), std::max(c2.GetGreen(), c2.GetBlue())) +
+                         std::min(c2.GetRed(), std::min(c2.GetGreen(), c2.GetBlue()))) / 510.0;
+            double t = (double)f.blendIdx / (double)f.blendN;
+            double hue = h1 - 360.0 * t;
+            while (hue < 0) hue += 360.0;
+            while (hue >= 360.0) hue -= 360.0;
+            Color solid = hsl2rgb(hue, 0.85, (l1 + l2) * 0.5);
+            float a = st.opacity;
+            if (a < 1.0f)
+                solid = Color((BYTE)(255 * a + 0.5f), solid.GetRed(), solid.GetGreen(), solid.GetBlue());
+            SolidBrush sb(solid);
+            g.FillPath(&sb, &f.path);
+            return;
+        }
         RectF bb;
         if (f.path.GetBounds(&bb) == Ok && bb.Width > 0 && bb.Height > 0) {
             std::vector<Color> cols;
@@ -3298,6 +3350,60 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     for (auto& f : painter.figs()) {
         if (f->page != pageIndex) continue;
         order.push_back(DFig{f.get(), drawIdx++});
+    }
+    // 混合步色相插值（实验）：Corel 的 Blend「颜色过渡方向=彩虹」在文件里不存每步颜色，
+    // 36 个步全指向同一条 #ccffff→#ffcc99 样式，而 Corel 导出的是整圈色相。
+    // 判据刻意收紧：同页内样式签名完全相同的形状 ≥8 个，才当成一组混合步。
+    if (getenv("CDR_BLEND_HUE")) {
+        std::map<std::string, std::vector<Fig*>> groups;
+        for (auto& d : order) {
+            Fig* f = const_cast<Fig*>(d.f);
+            if (f->kind != Fig::Shape) continue;
+            if (f->st.stops.size() != 2) continue;
+            if (!(f->st.fill == 2 || f->st.fill == 3)) continue;
+            char key[128];
+            snprintf(key, sizeof(key), "%lu,%lu,%lu|%lu,%lu,%lu|%.2f|%d",
+                     (unsigned long)f->st.stops[0].col.GetRed(), (unsigned long)f->st.stops[0].col.GetGreen(),
+                     (unsigned long)f->st.stops[0].col.GetBlue(), (unsigned long)f->st.stops[1].col.GetRed(),
+                     (unsigned long)f->st.stops[1].col.GetGreen(), (unsigned long)f->st.stops[1].col.GetBlue(),
+                     f->st.angle, f->st.radial ? 1 : 0);
+            groups[key].push_back(f);
+        }
+        for (auto& kv : groups) {
+            std::vector<Fig*>& v = kv.second;
+            if (v.size() < 8) continue;
+            double cx = 0, cy = 0;
+            std::vector<std::pair<double, Fig*>> d2;
+            for (auto* f : v) {
+                RectF b;
+                if (f->path.GetBounds(&b) != Ok) continue;
+                double x = b.X + b.Width / 2.0, y = b.Y + b.Height / 2.0;
+                cx += x;
+                cy += y;
+                d2.push_back({0.0, f});
+                d2.back().first = -1; // 占位，稍后填真实距离
+            }
+            if (d2.size() < 8) continue;
+            cx /= (double)d2.size();
+            cy /= (double)d2.size();
+            int k = 0;
+            for (auto& e : d2) {
+                RectF b;
+                e.second->path.GetBounds(&b);
+                double x = b.X + b.Width / 2.0 - cx, y = b.Y + b.Height / 2.0 - cy;
+                e.first = x * x + y * y;
+            }
+            std::sort(d2.begin(), d2.end(),
+                      [](const std::pair<double, Fig*>& a, const std::pair<double, Fig*>& b) {
+                          return a.first < b.first;
+                      });
+            for (auto& e : d2) {
+                e.second->blendIdx = k++;
+                e.second->blendN = (int)d2.size();
+            }
+            if (getenv("CDR_DEBUG_BLEND"))
+                fprintf(stderr, "[blend] key=%s n=%zu\n", kv.first.c_str(), d2.size());
+        }
     }
     if (!unitFrame.empty()) {
         std::vector<DFig> A, B, C;
