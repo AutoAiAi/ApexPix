@@ -1083,6 +1083,30 @@ struct Fig
     int blendChain = 0;
 };
 
+// 复制一个图元（GraphicsPath 不可拷贝，只能 Clone）。混合步补全时用来复制同款步。
+inline std::unique_ptr<Fig> CloneFig(const Fig* src)
+{
+    std::unique_ptr<Fig> c(new Fig());
+    c->kind = src->kind;
+    c->st = src->st;
+    c->img = src->img;
+    c->ix = src->ix; c->iy = src->iy; c->iw = src->iw; c->ih = src->ih;
+    c->rotate = src->rotate;
+    c->mirrorX = src->mirrorX; c->mirrorY = src->mirrorY;
+    c->tx = src->tx; c->ty = src->ty; c->tw = src->tw; c->th = src->th;
+    c->trot = src->trot;
+    c->lines = src->lines;
+    c->clip = src->clip;
+    c->hasClip = src->hasClip;
+    c->hasXf = src->hasXf; c->xfS = src->xfS; c->xfDx = src->xfDx; c->xfDy = src->xfDy;
+    c->unit = src->unit;
+    c->prim = src->prim;
+    c->page = src->page;
+    // GraphicsPath 的拷贝构造/赋值都是私有的，只能把子路径并进来
+    c->path.AddPath(const_cast<GraphicsPath*>(&src->path), FALSE);
+    return c;
+}
+
 // 字体族缓存项（只增不减，见 PickFamily 里的说明）
 struct FamilyEntry
 {
@@ -3755,6 +3779,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     }
     struct DFig { const Fig* f; int idx; };
     std::vector<DFig> order;
+    // 混合步补全用的克隆体：生命周期要覆盖整个绘制循环
+    std::vector<std::unique_ptr<Fig>> blendExtra;
+    auto extraFigs = &blendExtra;
     int drawIdx = 0;
     for (auto& f : painter.figs()) {
         if (f->page != pageIndex) continue;
@@ -3883,6 +3910,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                               (double)b.Width, (double)b.Height, false});
             }
             if (si.size() < 8) continue;
+            double gcx = 0, gcy = 0;
+            for (auto& e : si) { gcx += e.x; gcy += e.y; }
+            gcx /= (double)si.size(); gcy /= (double)si.size();
             int totalAssigned = 0;
             for (size_t s = 0; s < si.size(); ++s) {
                 if (si[s].used) continue;
@@ -3943,6 +3973,41 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                     f->blendHue = -360.0 * (double)i / (double)n;
                     ++totalAssigned;
                 }
+                // 步数补全（试验）：文件里每条链只存了尾巴上的一段（蝴蝶 4 条翅的扇贝边
+                // 只到翅尖那头），Corel 是把整条链从翅根铺到翅尖的。沿链首→链尾的反方向
+                // 按同一步距外推，补出靠近翅根的那几段。
+                int extra = 0;
+                if (const char* pe = getenv("CDR_BLEND_EXTRA")) extra = atoi(pe);
+                if (extra > 0 && n >= 4 && extraFigs) {
+                    double dx = chain[0]->x - chain[1]->x, dy = chain[0]->y - chain[1]->y;
+                    // 锚定模式：把缺口按「链尾→组心（身体）」均分，而不是沿用链自身的步距
+                    // 每步自转：Corel 里这一步的形状是沿混合路径转过一个角度的，我们的
+                    // dump 里所有步的渐变角都是 180（水平），说明对象级旋转没拿到。
+                    // 用链自身的走向当角度，把每一步绕自身中心转过去。
+                    if (const char* pr = getenv("CDR_BLEND_ROT")) {
+                        double ang = atan2(chain[1]->y - chain[0]->y, chain[1]->x - chain[0]->x);
+                        if (atoi(pr) < 0) ang = -ang;
+                        Matrix rm;
+                        rm.RotateAt((REAL)(ang * 180.0 / 3.141592653589793), PointF((REAL)chain[0]->x, (REAL)chain[0]->y));
+                        for (int i2 = 0; i2 < n; ++i2) chain[i2]->f->path.Transform(&rm);
+                    }
+                    if (getenv("CDR_BLEND_ANCHOR"))
+                    {
+                        dx = (gcx - chain[0]->x) / (double)(extra + 1);
+                        dy = (gcy - chain[0]->y) / (double)(extra + 1);
+                    }
+                    for (int j = 1; j <= extra; ++j) {
+                        Fig* src = chain[0]->f;
+                        std::unique_ptr<Fig> cl = CloneFig(chain[0]->f);
+                        Matrix mm;
+                        mm.Translate((REAL)(dx * j), (REAL)(dy * j));
+                        cl->path.Transform(&mm);
+                        cl->blendIdx = j;
+                        cl->blendChain = n;
+                        cl->blendHue = -360.0 * (double)(-j) / (double)n;
+                        extraFigs->push_back(std::move(cl));
+                    }
+                }
             }
             if (getenv("CDR_DEBUG_BLEND"))
                 fprintf(stderr, "[blend] group=%s n=%d assigned=%d\n", kv.first.c_str(),
@@ -3964,6 +4029,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             }
         }
     }
+    // 补出来的混合步先画（压在原步下面，翅根那段本来就在里面）
+    for (auto& e : blendExtra) order.insert(order.begin(), DFig{e.get(), -1});
     // 端点对混合展开（Blend「两个同形对象之间」）：Corel 只存首尾两步，中间步是运行时按
     // 步数等分生成的，文件里没有。这里对「同点序 + 同尺寸 + 两色不同 + 无对象变换」的一对
     // 形状做等距展开，步数按「间隙 / 自身厚度」推算（相邻步贴边，这正是条纹类底纹的做法）。
