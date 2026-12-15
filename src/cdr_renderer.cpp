@@ -1075,6 +1075,9 @@ struct Fig
     // 图元原始类型：0 路径/多边形、1 矩形、2 椭圆
     int prim = 0;
 
+    // 水印盘：文件里排在最后、实际压在底层的大色块（不重排下标，绘制时先画）
+    bool toBack = false;
+
     // 图元所属页面（解析缓存收集全部页面，渲染时按页过滤）
     int page = -1;
     // 混合（Blend）步序号：>=0 表示这一份被判定为混合中间步，绘制时用色相环插值
@@ -1101,6 +1104,7 @@ inline std::unique_ptr<Fig> CloneFig(const Fig* src)
     c->mirrorX = src->mirrorX; c->mirrorY = src->mirrorY;
     c->tx = src->tx; c->ty = src->ty; c->tw = src->tw; c->th = src->th;
     c->trot = src->trot;
+    c->toBack = src->toBack;
     c->lines = src->lines;
     c->clip = src->clip;
     c->hasClip = src->hasClip;
@@ -3425,22 +3429,33 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         for (size_t j = 0; j < v.size(); ++j) {
             auto& s = v[j];
             if (!s || s->kind != Fig::Shape || s->page != pageIndex) continue;
-            if (s->st.fill != 1 || s->st.stroke != 0) continue;
+            if (s->st.fill != 1 || s->st.stroke != 0 || s->st.opacity < 0.9f) continue;
             RectF sb;
             if (!boxOf(s, sb)) continue;
-            if (sb.Width * sb.Height < (REAL)(painter.pageW(pageIndex) * painter.pageH(pageIndex)) * 0.05f) continue;
+            const REAL blockArea = sb.Width * sb.Height;
+            if (blockArea < (REAL)(painter.pageW(pageIndex) * painter.pageH(pageIndex)) * 0.02f) continue;
             std::vector<size_t> inside;
+            size_t centres = 0;
             for (size_t i = 0; i < j; ++i) {
                 auto& img = v[i];
                 if (!img || img->kind != Fig::Image || img->page != pageIndex) continue;
                 RectF ib;
                 if (!boxOf(img, ib)) continue;
-                if (ib.Width * ib.Height > sb.Width * sb.Height * 0.6f) continue;
+                const REAL imgArea = ib.Width * ib.Height;
+                if (imgArea > blockArea * 0.6f) continue;
+                // 整张图落在实色块里，且占了块的四分之一以上 → 这块就是它的容器框
+                const bool fullyInside = ib.X >= sb.X - 1 && ib.Y >= sb.Y - 1 &&
+                                         ib.X + ib.Width <= sb.X + sb.Width + 1 &&
+                                         ib.Y + ib.Height <= sb.Y + sb.Height + 1;
+                if (fullyInside && imgArea >= blockArea * 0.25f) {
+                    inside.push_back(i);
+                    continue;
+                }
+                // 否则只数「中心落在块里」的图，够两张就当照片墙
                 const REAL cx = ib.X + ib.Width * 0.5f, cy = ib.Y + ib.Height * 0.5f;
-                if (cx < sb.X || cx > sb.X + sb.Width || cy < sb.Y || cy > sb.Y + sb.Height) continue;
-                inside.push_back(i);
+                if (cx >= sb.X && cx <= sb.X + sb.Width && cy >= sb.Y && cy <= sb.Y + sb.Height) ++centres;
             }
-            if (inside.size() >= 2) walls[j] = inside;
+            if (!inside.empty() || centres >= 2) walls[j] = inside;
         }
         if (!walls.empty()) {
             std::set<std::size_t> movedImgs;
@@ -3465,6 +3480,116 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
     }
 
+    // ---- 「水印盘」压在所有内容之上，把它沉到最底 ----
+    // 铰链板.cdr 末尾的 #92：一块 351x351 的奶油色实色盘（带 M 笔画），
+    // 文件里排在最后，照顺序画就盖住商品照与文字；Corel 里它是压在底下的水印。
+    // 判据：不透明的实色无描边盘、面积≥页面 3%、包围盒整体落在内容框内且不贴边、
+    // 与前面某张位图的交叠面积≥自身 25% → 视为水印，移到最底层。
+    if (!getenv("CDR_WM_NO") && !getenv("CDR_IMG_WALL_NO")) {
+        auto& v = painter.figs();
+        RectF cb{};
+        bool hasCb = false;
+        for (auto& f : v) {
+            if (!f || f->page != pageIndex) continue;
+            RectF b{};
+            if (f->kind == Fig::Shape) { if (f->path.GetBounds(&b) != Ok) continue; }
+            else if (f->kind == Fig::Image) b = RectF(f->ix, f->iy, f->iw, f->ih);
+            else b = RectF(f->tx, f->ty, f->tw, f->th);
+            if (b.Width <= 0 || b.Height <= 0) continue;
+            if (!hasCb) { cb = b; hasCb = true; }
+            else {
+                const REAL x1 = std::max(cb.X + cb.Width, b.X + b.Width);
+                const REAL y1 = std::max(cb.Y + cb.Height, b.Y + b.Height);
+                cb.X = std::min(cb.X, b.X); cb.Y = std::min(cb.Y, b.Y);
+                cb.Width = x1 - cb.X; cb.Height = y1 - cb.Y;
+            }
+        }
+        size_t movedWm = 0;
+        if (hasCb && cb.Width > 0 && cb.Height > 0) {
+            const REAL pageArea = (REAL)painter.pageW(pageIndex) * painter.pageH(pageIndex);
+            auto& vv = v;
+            size_t wmFrom = vv.size(), wmTo = vv.size();
+            for (size_t j = 0; j < vv.size(); ++j) {
+                auto& s = vv[j];
+                if (!s || s->kind != Fig::Shape || s->page != pageIndex) continue;
+                if (s->st.fill != 1 || s->st.stroke != 0 || s->st.opacity < 0.9f) continue;
+                RectF sb;
+                if (s->path.GetBounds(&sb) != Ok || sb.Width <= 0 || sb.Height <= 0) continue;
+                const REAL area = sb.Width * sb.Height;
+                if (area < pageArea * 0.03f) continue;
+                // 必须整体在内容框里，且两个方向都明显小于内容框（贴满宽高的通常是版块色带）
+                if (sb.Width > cb.Width * 0.8f || sb.Height > cb.Height * 0.8f) continue;
+                if (sb.X < cb.X - 1 || sb.Y < cb.Y - 1 ||
+                    sb.X + sb.Width > cb.X + cb.Width + 1 ||
+                    sb.Y + sb.Height > cb.Y + cb.Height + 1) continue;
+                REAL cover = 0;
+                size_t firstHit = vv.size();
+                for (size_t i = 0; i < j; ++i) {
+                    auto& img = vv[i];
+                    if (!img || img->page != pageIndex) continue;
+                    if (img->kind != Fig::Image && img->kind != Fig::Text) continue;
+                    RectF ib{};
+                    if (img->kind == Fig::Image) ib = RectF(img->ix, img->iy, img->iw, img->ih);
+                    else ib = RectF(img->tx, img->ty, img->tw, img->th);
+                    if (ib.Width <= 0 || ib.Height <= 0) continue;
+                    const REAL ix1 = std::min(sb.X + sb.Width, ib.X + ib.Width);
+                    const REAL iy1 = std::min(sb.Y + sb.Height, ib.Y + ib.Height);
+                    const REAL ix0 = std::max(sb.X, ib.X);
+                    const REAL iy0 = std::max(sb.Y, ib.Y);
+                    if (ix1 <= ix0 || iy1 <= iy0) continue;
+                    if (img->kind == Fig::Image) cover += (ix1 - ix0) * (iy1 - iy0);
+                    if (i < firstHit) firstHit = i;
+                }
+                if (cover < area * 0.25f) continue;
+                wmFrom = j;
+                break;
+            }
+            if (wmFrom < vv.size()) {
+                vv[wmFrom]->toBack = true;
+                movedWm = 1;
+                if (getenv("CDR_DEBUG"))
+                    fprintf(stderr, "cdr-watermark: shape #%zu flagged to back\n", wmFrom);
+            }
+        }
+    }
+
+    // ---- 位图前面那个「无填充多边形」就是它的 PowerClip 容器 ----
+    // libcdr 没把这类容器识别成 PowerClip（unit=-1、没有 cdr:unit 标记），
+    // 于是照片按整块尺寸直接画出去，糊满了版面。判据：位图前面 6 个图元内有一块
+    // 无填充无描边的路径，包围盒落在位图里（四周都留白 ≥4%）、面积占位图 15%～70%
+    // → 认定这块路径是裁剪框，按它的包围盒裁这张图。
+    if (!getenv("CDR_IMG_CLIP_NO")) {
+        size_t clipped = 0;
+        auto& v = painter.figs();
+        for (size_t j = 0; j < v.size(); ++j) {
+            auto& img = v[j];
+            if (!img || img->kind != Fig::Image || img->page != pageIndex) continue;
+            if (img->hasClip || img->unit >= 0) continue;
+            if (img->iw <= 0 || img->ih <= 0) continue;
+            const REAL ibx = img->ix, iby = img->iy, ibw = img->iw, ibh = img->ih;
+            const REAL iArea = ibw * ibh;
+            for (size_t k = j; k-- > 0 && j - k <= 6;) {
+                auto& s = v[k];
+                if (!s || s->page != pageIndex || s->kind != Fig::Shape) continue;
+                if (s->st.fill != 0 || s->st.stroke != 0) continue;
+                if (s->unit >= 0) continue;
+                RectF sb;
+                if (s->path.GetBounds(&sb) != Ok || sb.Width <= 0 || sb.Height <= 0) continue;
+                const REAL m = 0.04f;
+                if (sb.X < ibx + ibw * m || sb.Y < iby + ibh * m) continue;
+                if (sb.X + sb.Width > ibx + ibw * (1 - m) || sb.Y + sb.Height > iby + ibh * (1 - m)) continue;
+                const REAL sArea = sb.Width * sb.Height;
+                if (sArea < iArea * 0.15f || sArea > iArea * 0.70f) continue;
+                img->clip = sb;
+                img->hasClip = true;
+                ++clipped;
+                break;
+            }
+        }
+        if (clipped && getenv("CDR_DEBUG"))
+            fprintf(stderr, "cdr-imgclip: %zu image(s) clipped to a bare path\n", clipped);
+    }
+
     // 实体内容（非文本）的包围盒。文本框 libcdr 常给得比实际文字大得多
     // （一个 553pt 的框实际文字只占面板宽），先把实体内容框出来，
     // 文本框只按它与实体内容的交集参与取景，避免空框撑宽画面。
@@ -3473,12 +3598,16 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     for (auto& f : painter.figs()) {
         if (f->page != pageIndex || f->kind == Fig::Text) continue;
         if (f->unit >= 0) continue; // PowerClip 内容由落框流程统一处理
+        if (f->toBack) continue;    // 沉底的水印盘不参与取景（Corel 里它被容器裁掉超出部分）
         // 近乎不可见的图元（禁用 PowerClip 占位盘等）不参与取景，
         // 否则一个 7% 透明的大圆盘会把内容包围盒撑大几百 pt
         if (f->st.opacity < 0.10f) continue;
         RectF b;
         switch (f->kind) {
             case Fig::Shape:
+                // 无填充又无描边的路径本身不显形（多半是别的位图的裁剪框/容器），
+                // 让它参与取景会把画面撑大到它的大小
+                if (f->st.fill == 0 && f->st.stroke == 0 && f->st.fillImg.empty()) continue;
                 if (f->path.GetBounds(&b) != Ok) continue;
                 break;
             case Fig::Image:
@@ -3510,10 +3639,12 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     for (auto& f : painter.figs()) {
         if (f->page != pageIndex) continue;
         if (f->unit >= 0) continue;
+        if (f->toBack) continue;    // 沉底的水印盘不参与取景
         if (f->st.opacity < 0.10f) continue;
         RectF b;
         switch (f->kind) {
             case Fig::Shape:
+                if (f->st.fill == 0 && f->st.stroke == 0 && f->st.fillImg.empty()) continue;
                 if (f->path.GetBounds(&b) != Ok) continue;
                 break;
             case Fig::Image:
@@ -4210,6 +4341,22 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     }
     // 实验：CDR 的 z 序是否与记录顺序相反（重叠图案填充时影响极大）
     if (getenv("CDR_ORDER_REV")) std::reverse(order.begin(), order.end());
+    // 水印盘（文件里排在最后、实际在底层的大色块）先画
+    {
+        std::vector<DFig> back;
+        for (auto& d : order) if (d.f && d.f->toBack) back.push_back(d);
+        if (!back.empty()) {
+            std::vector<DFig> rest;
+            rest.reserve(order.size());
+            for (auto& d : order) if (!(d.f && d.f->toBack)) rest.push_back(d);
+            int base = 0;
+            for (auto& d : back) d.idx = base++;
+            for (auto& d : rest) d.idx = base++;
+            order.clear();
+            order.insert(order.end(), back.begin(), back.end());
+            order.insert(order.end(), rest.begin(), rest.end());
+        }
+    }
     // ---------------------------------------------------------------- 拼块占位灰
     // 一堆（≥8 个）178,178,178 的拼块 + 文件里有整张 DIB：Corel 是把照片裁进这些
     // 拼块里显示的，libcdr 只拿到占位色。这里按并集把照片贴一次、裁到拼块形状，
