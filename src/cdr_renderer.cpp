@@ -3845,8 +3845,39 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     std::vector<std::unique_ptr<Fig>> blendExtra;
     auto extraFigs = &blendExtra;
     int drawIdx = 0;
+    // Corel 的投影/羽化在文件里是一叠「同一张位图填充、位置差 0.1pt」的副本
+    // （软盘.cdr：190 + 95 + 95 张 286x286 几乎重合）。Corel 按 alpha 叠加成柔边，
+    // 我们逐张不透明地画完就是一坨黑。同图 + 尺寸差 2pt 以内、且这一组确实有
+    // ≥8 张几乎重合时，只保留第一张（数量少的重复图形是图稿本身的内容，不能删）。
+    auto stackKey = [](const Fig* f) -> std::string {
+        RectF b;
+        if (f->kind != Fig::Shape || f->st.fillImg.empty()) return std::string();
+        if (f->path.GetBounds(&b) != Ok || b.Width <= 0 || b.Height <= 0) return std::string();
+        char key[128];
+        snprintf(key, sizeof(key), "%zu|%.0f|%.0f|%.0f|%.0f", f->st.fillImg.size(), b.X / 2.0,
+                 b.Y / 2.0, b.Width / 2.0, b.Height / 2.0);
+        return std::string(key);
+    };
+    std::map<std::string, int> stackCount;
+    if (!getenv("CDR_STACK_OFF"))
+        for (auto& f : painter.figs()) {
+            if (f->page != pageIndex) continue;
+            std::string k = stackKey(f.get());
+            if (!k.empty()) ++stackCount[k];
+        }
+    std::set<std::string> seenStack;
     for (auto& f : painter.figs()) {
         if (f->page != pageIndex) continue;
+        if (!getenv("CDR_STACK_OFF") && f->kind == Fig::Shape && !f->st.fillImg.empty()) {
+            std::string k = stackKey(f.get());
+            if (!k.empty() && stackCount[k] >= 8) {
+                if (getenv("CDR_STACK_DEBUG"))
+                    fprintf(stderr, "[stack] key=%s n=%d dup=%d\n", k.c_str(), stackCount[k],
+                            (int)seenStack.count(k));
+                if (seenStack.count(k)) continue;
+                seenStack.insert(k);
+            }
+        }
         order.push_back(DFig{f.get(), drawIdx++});
     }
     // 实验：CDR 的 z 序是否与记录顺序相反（重叠图案填充时影响极大）
