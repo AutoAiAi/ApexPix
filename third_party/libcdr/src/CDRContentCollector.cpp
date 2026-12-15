@@ -362,6 +362,16 @@ void libcdr::CDRContentCollector::_endPage()
         continue;
       if (bigVectId && vectIter.first != bigVectId)
         continue;
+      // 第一段内容常常就是「整幅插画自己」的 SVG（尺寸等于全部内容并集），
+      // 它和下面 150 多段是重复的；再叠一遍只会把它按整页放大糊上去。
+      if (getenv("CDR_CLPT_DROPBIG") && haveUnion && unionBox.getWidth() > 0.0)
+      {
+        auto ci = m_ps.m_vectContent.find(vectIter.first);
+        if (ci != m_ps.m_vectContent.end() &&
+            ci->second.getWidth() * ci->second.getHeight() >=
+                unionBox.getWidth() * unionBox.getHeight() * 0.5)
+          continue;
+      }
       CDRBox box;
       bool haveBox = false;
       auto frameIter = m_ps.m_clptFrame.find(vectIter.first);
@@ -1266,6 +1276,14 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
 
 void libcdr::CDRContentCollector::collectFillStyleId(unsigned id)
 {
+  // fillId=0 表示这个对象没有自己的填充样式引用，不应该沿用上一个对象的样式
+  // （否则整页对象都会被染成「最后一次设置的那个渐变」）。
+  if (id == 0 && getenv("CDR_FILLID_RESET"))
+  {
+    m_currentFillStyle = libcdr::CDRFillStyle();
+    m_currentFillStyleId = 0;
+    return;
+  }
   std::map<unsigned, CDRFillStyle>::const_iterator iter = m_ps.m_fillStyles.find(id);
   if (iter != m_ps.m_fillStyles.end())
     m_currentFillStyle = iter->second;

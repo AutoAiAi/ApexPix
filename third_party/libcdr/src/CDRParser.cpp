@@ -2143,6 +2143,8 @@ void libcdr::CDRParser::readLoda(librevenge::RVNGInputStream *input, unsigned le
         unsigned fillId = readU32(input);
         if (fillId)
           m_collector->collectFillStyleId(fillId);
+        else if (getenv("CDR_FILLID_RESET"))
+          m_collector->collectFillStyleId(0);
         if (getenv("CDR_DEBUG_FILLID"))
           fprintf(stderr, "[fillid] base=%ld type=0x%x id=%u known=%d\n", startPosition, chunkType,
                   fillId, m_fillStyles.count(fillId) ? 1 : 0);

@@ -1340,6 +1340,20 @@ public:
             return;
         }
         f->st = st;
+        if (getenv("CDR_DEBUG_STOPS")) {
+            char b[160];
+            int n = 0;
+            if (st.stops.size() >= 2) {
+                n = snprintf(b, sizeof(b), "[pstops] n=%d c0=%02x%02x%02x c1=%02x%02x%02x rad=%d ang=%.0f",
+                             (int)st.stops.size(), st.stops[0].col.GetRed(), st.stops[0].col.GetGreen(),
+                             st.stops[0].col.GetBlue(), st.stops[1].col.GetRed(), st.stops[1].col.GetGreen(),
+                             st.stops[1].col.GetBlue(), st.radial ? 1 : 0, st.angle);
+            } else {
+                n = snprintf(b, sizeof(b), "[pstops] n=%d fill=%d col=%02x%02x%02x", (int)st.stops.size(),
+                             st.fill, st.fillColor.GetRed(), st.fillColor.GetGreen(), st.fillColor.GetBlue());
+            }
+            if (n > 0) fprintf(stderr, "%s\n", b);
+        }
     }
 
     void drawConnector(const RVNGPropertyList& p) override
