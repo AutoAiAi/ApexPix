@@ -1605,6 +1605,16 @@ private:
 
     void ApplyStyle(const RVNGPropertyList& p, Style& st)
     {
+        // 试验：props 里完全没有填充信息时，不要沿用上一个对象的填充。
+        // 以前 st 是从 style_（上一个样式）拷来的，没写 fill 的对象会继承前一个的
+        // 渐变/位图，整页出现「同一张图案」的串色（花布.cdr 的 7 层图案互相串）。
+        if (getenv("CDR_NOFILL_RESET") && !Has(p, "draw:fill") && !Has(p, "draw:fill-image") &&
+            !Has(p, "draw:fill-color") && !Has(p, "draw:start-color")) {
+            st.fill = 0;
+            st.stops.clear();
+            st.fillImg.clear();
+            st.hasAttrCol = false;
+        }
         if (Has(p, "draw:fill")) {
             std::string f = Str(p, "draw:fill");
             if (f == "solid") st.fill = 1;
