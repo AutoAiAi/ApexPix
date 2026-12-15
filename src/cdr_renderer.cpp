@@ -2887,6 +2887,7 @@ static bool IsPlaceholderWhite(Bitmap* img, float figW, float figH, int unit)
 }
 
 static std::set<const Fig*> g_reflFadeFigs;   // 需要补"倒影淡出"的图片图元（每页重算）
+static std::set<const Fig*> g_textBackdrop;  // 文字底下的纹理位图，不画
 static bool g_reflOn = false;
 
 // 倒影淡出：Corel 把物体上下翻转的位图放正下方，再压一条自上而下的透明渐变。
@@ -2922,6 +2923,7 @@ void DrawImageFig(Graphics& g, const Fig& f)
         delete img;
         return;
     }
+    if (g_textBackdrop.count(&f)) { delete img; return; }
 
     if (f.rotate != 0 || f.mirrorX || f.mirrorY) {
         float cx = f.ix + f.iw / 2.0f;
@@ -2993,6 +2995,7 @@ void DrawImageCoverClipped(Graphics& g, const Fig& f, const RectF& clip)
     Bitmap* img = DecodeCdrImage(f.img);
     if (!img) return;
     if (IsPlaceholderBlack(img) || IsPlaceholderWhite(img, f.iw, f.ih, f.unit)) { delete img; return; }
+    if (g_textBackdrop.count(&f)) { delete img; return; }
     const REAL iw = (REAL)img->GetWidth();
     const REAL ih = (REAL)img->GetHeight();
     if (iw <= 0 || ih <= 0) { delete img; return; }
@@ -3021,6 +3024,7 @@ void DrawImageClippedAt(Graphics& g, const Fig& f, const RectF& dest, const Rect
     Bitmap* img = DecodeCdrImage(f.img);
     if (!img) return;
     if (IsPlaceholderBlack(img) || IsPlaceholderWhite(img, f.iw, f.ih, f.unit)) { delete img; return; }
+    if (g_textBackdrop.count(&f)) { delete img; return; }
     const REAL iw = (REAL)img->GetWidth();
     const REAL ih = (REAL)img->GetHeight();
     if (iw <= 0 || ih <= 0) { delete img; return; }
@@ -3915,6 +3919,66 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             fprintf(stderr, "[refl] page=%d imgs=%zu refl=%zu\n", pageIndex, imgs.size(),
                     g_reflFadeFigs.size());
         g_reflOn = !g_reflFadeFigs.empty();
+    }
+    // ---------------------------------------------------------------- 文字底图
+    // 有些文件里，一块文字对象底下还压着一张同位图的位图（Corel 里是"文字的纹理填充"，
+    // 导出 PDF 时只出字形、不出这张图）。我们照打就会把整片字区盖成米色
+    // （茶叶包装的右面板整块被覆盖）。凡是位图被文本对象框住 ≥85% 的，按底图处理不画。
+    g_textBackdrop.clear();
+    if (!getenv("CDR_TEXBACK_OFF")) {
+        // 判据：位图区域里压着 ≥8 条更小的路径图元（Corel 把文字转成了曲线），
+        // 且这些图元都排在位图之后 —— 典型"文字纹理底图"，Corel 导出 PDF 时只出字形。
+        auto& figsAll = painter.figs();
+        const int minShapes = getenv("CDR_TEXBACK_N") ? atoi(getenv("CDR_TEXBACK_N")) : 8;
+        for (size_t i = 0; i < figsAll.size(); ++i) {
+            auto& f = figsAll[i];
+            if (f->page != pageIndex || f->kind != Fig::Image) continue;
+            if (f->iw <= 0 || f->ih <= 0) continue;
+            int inside = 0;
+            double areaSum = 0, maxW = 0; int ptsSum = 0;
+            for (size_t j = i + 1; j < figsAll.size(); ++j) {
+                auto& g = figsAll[j];
+                if (g->page != pageIndex || g->kind != Fig::Shape) continue;
+                RectF gb(0, 0, 0, 0);
+                if (g->path.GetPointCount() < 2) continue;
+                g->path.GetBounds(&gb);
+                if (gb.Width <= 0 || gb.Height <= 0) continue;
+                if (gb.Width > f->iw * 0.6 || gb.Height > f->ih * 0.6) continue;
+                REAL cx = gb.X + gb.Width * 0.5f, cy = gb.Y + gb.Height * 0.5f;
+                if (cx >= f->ix && cx <= f->ix + f->iw && cy >= f->iy && cy <= f->iy + f->ih) {
+                    ++inside;
+                    areaSum += (double)gb.Width * gb.Height;
+                    ptsSum += g->path.GetPointCount();
+                    if (gb.Width > maxW) maxW = gb.Width;
+                }
+            }
+            double cov = areaSum / ((double)f->iw * f->ih);
+            if (getenv("CDR_DEBUG_REFL"))
+                fprintf(stderr, "[texback-img] idx=%zu bbox=(%.1f,%.1f %.1fx%.1f) inside=%d cov=%.2f maxW=%.2f pts=%d\n",
+                        i, f->ix, f->iy, f->iw, f->ih, inside, cov, maxW, ptsSum);
+            const double covMin = getenv("CDR_TEXBACK_COV") ? atof(getenv("CDR_TEXBACK_COV")) : 0.18;
+            // 还要紧跟一块"同尺寸的空框"（PowerClip 空容器），这是文字纹理底图的固定结构
+            bool framed = false;
+            for (size_t k = i; k > 0 && k + 4 > i; --k) {
+                auto& h = figsAll[k - 1];
+                if (h->page != pageIndex || h->kind != Fig::Shape) continue;
+                if (!(h->st.fill == 0 && !h->st.stroke)) continue;
+                RectF hb(0, 0, 0, 0);
+                if (h->path.GetPointCount() < 2) continue;
+                h->path.GetBounds(&hb);
+                if (fabs(hb.X - f->ix) <= 1.0 && fabs(hb.Y - f->iy) <= 1.0 &&
+                    fabs(hb.Width - f->iw) <= 1.5 && fabs(hb.Height - f->ih) <= 1.5) { framed = true; break; }
+            }
+            if (!framed && !getenv("CDR_TEXBACK_FRAME_OFF")) continue;
+            if (inside >= minShapes && cov >= covMin && cov <= 0.9) {
+                g_textBackdrop.insert(f.get());
+                if (getenv("CDR_DEBUG_REFL"))
+                    fprintf(stderr, "[texback-hit] idx=%zu bbox=(%.1f,%.1f %.1fx%.1f) inside=%d\n",
+                            i, f->ix, f->iy, f->iw, f->ih, inside);
+            }
+        }
+        if (getenv("CDR_DEBUG_REFL"))
+            fprintf(stderr, "[texback] page=%d skip=%zu\n", pageIndex, g_textBackdrop.size());
     }
     int drawIdx = 0;
     // Corel 的投影/羽化在文件里是一叠「同一张位图填充、位置差 0.1pt」的副本
