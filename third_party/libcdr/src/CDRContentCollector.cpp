@@ -671,8 +671,27 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
     _lineProperties(style);
     outputElement.addStyle(style);
     m_currentPath.transform(m_currentTransforms);
-    if (!m_groupTransforms.empty())
+    // 试验：组变换的作用顺序 / 作用范围（默认行为不变）
+    if (!m_groupTransforms.empty() && getenv("CDR_GRP_FIRST"))
       m_currentPath.transform(m_groupTransforms.top());
+    if (!m_groupTransforms.empty() && !getenv("CDR_GRP_FIRST"))
+      m_currentPath.transform(m_groupTransforms.top());
+    if (!m_groupTransforms.empty() && getenv("CDR_GRP_LINEAR"))
+    {
+      // 只取线性部分（缩放+旋转），不取平移：组矩阵的平移在绝对坐标里会重复叠加
+      double ax = 1.0, ay = 0.0, bx = 0.0, by = 1.0;
+      m_groupTransforms.top().applyToPoint(ax, ay);
+      m_groupTransforms.top().applyToPoint(bx, by);
+      m_currentPath.transform(CDRTransform(ax, ay, 0.0, bx, by, 0.0));
+    }
+    if (!m_groupTransforms.empty() && getenv("CDR_GRP_SCALEONLY"))
+    {
+      // 只取缩放、不取平移/旋转（组矩阵的平移在绝对坐标里会重复叠加）
+      double sx = m_groupTransforms.top().getScaleX();
+      double sy = m_groupTransforms.top().getScaleY();
+      if (sx > 1e-6 && sy > 1e-6)
+        m_currentPath.transform(CDRTransform(sx, 0.0, 0.0, 0.0, sy, 0.0));
+    }
     CDRTransform tmpTrafo(1.0, 0.0, -m_page.offsetX, 0.0, 1.0, -m_page.offsetY);
     m_currentPath.transform(tmpTrafo);
     tmpTrafo = CDRTransform(1.0, 0.0, 0.0, 0.0, -1.0, m_page.height);
