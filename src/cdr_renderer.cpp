@@ -1572,6 +1572,10 @@ private:
             if (Has(p, "svg:height")) st.fillTileH = Len(p, "svg:height");
             if (Has(p, "draw:fill-image-ref-point-x")) st.fillOffX = Len(p, "draw:fill-image-ref-point-x");
             if (Has(p, "draw:fill-image-ref-point-y")) st.fillOffY = Len(p, "draw:fill-image-ref-point-y");
+            if (const char* tk = getenv("CDR_TILE_K")) {
+                double k = atof(tk);
+                if (k > 0) st.fillTileW *= k, st.fillTileH *= k;
+            }
             // 有些「位图填充」libcdr 只给出 draw:fill=solid + 一张图（球体的
             // 红色渐变瓦片就是这种），按图填而不是平涂近黑色
             
@@ -1678,6 +1682,13 @@ private:
         }
         if (Has(p, "svg:stroke-color")) st.strokeColor = ParseColor(Str(p, "svg:stroke-color"));
         if (Has(p, "svg:stroke-width")) st.strokeW = (float)Len(p, "svg:stroke-width");
+        // 有描边但没有宽度（Corel 的 hairline/「细线」）时以前按 0 处理，等于整条
+        // 轮廓不画——键盘那 1816 个键帽就是这样，白底白键没有黑边，整排键糊成
+        // 一块白。Corel 的细线实际按 1 个单位画，这里补一个默认宽度。
+        if (st.stroke != 0 && st.strokeW <= 0 && !getenv("CDR_HAIRLINE_NO")) {
+            st.strokeW = 1.0f;
+            if (const char* hk = getenv("CDR_HAIRLINE_K")) st.strokeW *= (float)atof(hk);
+        }
         {
             const char* k = getenv("CDR_STROKE_K");
             if (k && k[0]) st.strokeW *= (float)atof(k);
