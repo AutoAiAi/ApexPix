@@ -818,7 +818,7 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
     m_currentTransforms.applyToPoint(corner1x, corner1y);
     m_currentTransforms.applyToPoint(corner2x, corner2y);
     m_currentTransforms.applyToPoint(corner3x, corner3y);
-    if (!m_groupTransforms.empty())
+    if (!m_groupTransforms.empty() && !getenv("CDR_IMG_NOGRP"))
     {
       m_groupTransforms.top().applyToPoint(cx, cy);
       m_groupTransforms.top().applyToPoint(corner1x, corner1y);
