@@ -3344,6 +3344,127 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
     }
 
+    // ---- 位图底下压着同尺寸「容器框」，把位图挪到框之后 ----
+    // 刘萍展架（以及相当一批用「矩形框 + 位图」做产品图的稿子）在 libcdr 里是这么出的：
+    // 先给一张位图（fill=0 的 image 图元），后面再跟一个和它包围盒几乎完全重合的
+    // 实色矩形（就是 Corel 里的 PowerClip 容器框，框本身在 Corel 里看不到填色）。
+    // 我们照文件顺序画，颜色块压在照片上，整版照片就被盖成白块/黑块。
+    // 处理方式：找到每个位图之后「同位置的实色无描边矩形」，把位图搬到那个框后面。
+    if (!getenv("CDR_IMG_FRAME_NO")) {
+        auto& v = painter.figs();
+        auto boxOf = [](const std::unique_ptr<Fig>& f, RectF& b) {
+            if (!f) return false;
+            if (f->kind == Fig::Shape) return f->path.GetBounds(&b) == Ok && b.Width > 0 && b.Height > 0;
+            if (f->kind == Fig::Image) {
+                b = RectF(f->ix, f->iy, f->iw, f->ih);
+                return b.Width > 0 && b.Height > 0;
+            }
+            return false;
+        };
+        // 先按图元下标算好每个位图要插到哪个框后面（同一次遍历内改容器会打乱下标）
+        std::vector<std::size_t> moveAfter(v.size(), 0);   // 0 表示不动
+        size_t moved = 0;
+        for (size_t i = 0; i < v.size(); ++i) {
+            auto& img = v[i];
+            if (!img || img->kind != Fig::Image || img->page != pageIndex) continue;
+            RectF ib;
+            if (!boxOf(img, ib)) continue;
+            size_t last = 0;
+            for (size_t j = i + 1; j < v.size(); ++j) {
+                auto& s = v[j];
+                if (!s || s->kind != Fig::Shape || s->page != pageIndex) continue;
+                if (s->st.fill != 1 || s->st.stroke != 0) continue;   // 只要实色、无描边的框
+                RectF sb;
+                if (!boxOf(s, sb)) continue;
+                const float tx = ib.Width * 0.02f, ty = ib.Height * 0.02f;
+                if (fabsf(sb.X - ib.X) > tx || fabsf(sb.Y - ib.Y) > ty) continue;
+                if (fabsf(sb.Width - ib.Width) > tx || fabsf(sb.Height - ib.Height) > ty) continue;
+                last = j;
+            }
+            if (last) { moveAfter[i] = last; ++moved; }
+        }
+        if (moved) {
+            std::vector<std::unique_ptr<Fig>> out;
+            out.reserve(v.size());
+            std::map<size_t, std::unique_ptr<Fig>> pending;   // 框下标 → 要跟在它后面的位图
+            for (size_t i = 0; i < v.size(); ++i)
+                if (moveAfter[i]) pending[moveAfter[i]] = std::move(v[i]);
+            for (size_t i = 0; i < v.size(); ++i) {
+                auto it = pending.find(i);
+                if (it == pending.end()) {
+                    if (moveAfter[i]) continue;   // 已被搬走
+                    out.push_back(std::move(v[i]));
+                    continue;
+                }
+                out.push_back(std::move(v[i]));         // 先画容器框
+                out.push_back(std::move(it->second));   // 再把位图画上去
+                pending.erase(it);
+            }
+            v = std::move(out);
+            if (getenv("CDR_DEBUG"))
+                fprintf(stderr, "cdr-framebehind: moved %zu image(s) above their frame\n", moved);
+        }
+    }
+
+    // ---- 位图压在「照片墙」实色块底下，把位图挪到块之后 ----
+    // 刘萍展架右侧那一片产品图：libcdr 先给 4 张位图，再给一个 2499×1406 的黑色实色块
+    // （Corel 里它是 PowerClip 容器，本身上看不到），照顺序画就把 4 张照片全刷黑。
+    // 判据：实色块内至少包住 2 张更小位图的中心 → 视为照片墙容器，把这些位图挪到它后面。
+    if (!getenv("CDR_IMG_WALL_NO")) {
+        auto& v = painter.figs();
+        auto boxOf = [](const std::unique_ptr<Fig>& f, RectF& b) {
+            if (!f) return false;
+            if (f->kind == Fig::Shape) return f->path.GetBounds(&b) == Ok && b.Width > 0 && b.Height > 0;
+            if (f->kind == Fig::Image) {
+                b = RectF(f->ix, f->iy, f->iw, f->ih);
+                return b.Width > 0 && b.Height > 0;
+            }
+            return false;
+        };
+        std::map<size_t, std::vector<size_t>> walls;   // 实色块下标 → 要挪到它后面的位图下标
+        for (size_t j = 0; j < v.size(); ++j) {
+            auto& s = v[j];
+            if (!s || s->kind != Fig::Shape || s->page != pageIndex) continue;
+            if (s->st.fill != 1 || s->st.stroke != 0) continue;
+            RectF sb;
+            if (!boxOf(s, sb)) continue;
+            if (sb.Width * sb.Height < (REAL)(painter.pageW(pageIndex) * painter.pageH(pageIndex)) * 0.05f) continue;
+            std::vector<size_t> inside;
+            for (size_t i = 0; i < j; ++i) {
+                auto& img = v[i];
+                if (!img || img->kind != Fig::Image || img->page != pageIndex) continue;
+                RectF ib;
+                if (!boxOf(img, ib)) continue;
+                if (ib.Width * ib.Height > sb.Width * sb.Height * 0.6f) continue;
+                const REAL cx = ib.X + ib.Width * 0.5f, cy = ib.Y + ib.Height * 0.5f;
+                if (cx < sb.X || cx > sb.X + sb.Width || cy < sb.Y || cy > sb.Y + sb.Height) continue;
+                inside.push_back(i);
+            }
+            if (inside.size() >= 2) walls[j] = inside;
+        }
+        if (!walls.empty()) {
+            std::set<std::size_t> movedImgs;
+            std::vector<std::unique_ptr<Fig>> out;
+            out.reserve(v.size());
+            size_t movedW = 0;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (movedImgs.count(i)) continue;      // 已经跟着某个实色块挪过
+                auto w = walls.find(i);
+                if (w == walls.end()) { out.push_back(std::move(v[i])); continue; }
+                out.push_back(std::move(v[i]));        // 先画实色块
+                for (size_t img : w->second) {
+                    if (movedImgs.count(img) || img >= v.size() || !v[img]) continue;
+                    movedImgs.insert(img);
+                    out.push_back(std::move(v[img]));  // 再把照片压上去
+                    ++movedW;
+                }
+            }
+            v = std::move(out);
+            if (getenv("CDR_DEBUG"))
+                fprintf(stderr, "cdr-imgwall: moved %zu image(s) above photo-wall blocks\n", movedW);
+        }
+    }
+
     // 实体内容（非文本）的包围盒。文本框 libcdr 常给得比实际文字大得多
     // （一个 553pt 的框实际文字只占面板宽），先把实体内容框出来，
     // 文本框只按它与实体内容的交集参与取景，避免空框撑宽画面。
