@@ -4063,6 +4063,30 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                         cl->blendHue = -360.0 * (double)(extra - j) / (double)(n + extra);
                         extraFigs->push_back(std::move(cl));
                     }
+                    // 试验：把这条弧按垂直方向复制成若干排（Corel 的翅膀是几排扇贝叠出来的，
+                    // 文件里只存一排）。行距取链自身步距的 0.9 倍，色相跟随原步。
+                    int rows = 1; double rowK = 0.40;
+                    if (const char* pr = getenv("CDR_BLEND_ROWS")) rows = atoi(pr);
+                    if (const char* pk2 = getenv("CDR_BLEND_ROWK")) rowK = atof(pk2);
+                    if (rows > 0) {
+                        double ddx = pts[1].first - pts[0].first, ddy = pts[1].second - pts[0].second;
+                        double len = sqrt(ddx * ddx + ddy * ddy);
+                        if (len > 1e-6) {
+                            double ux = -ddy / len, uy = ddx / len; // 法向
+                            for (int rr = 1; rr <= rows; ++rr) {
+                                for (int i = 0; i < n; ++i) {
+                                    std::unique_ptr<Fig> cl = CloneFig(chain[i]->f);
+                                    Matrix mm;
+                                    mm.Translate((REAL)(ux * len * rowK * rr), (REAL)(uy * len * rowK * rr));
+                                    cl->path.Transform(&mm);
+                                    cl->blendIdx = 0;
+                                    cl->blendChain = n;
+                                    cl->blendHue = chain[i]->f->blendHue;
+                                    extraFigs->push_back(std::move(cl));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if (getenv("CDR_DEBUG_BLEND"))
