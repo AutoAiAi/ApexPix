@@ -727,3 +727,28 @@ Corel 是按 alpha 一张张叠成柔边的投影，我们逐张不透明地画�
 扫参结果（都比基线差）：`CDR_TILE_K=0.9` → 64.0，`1.1` → 64.4，`CDR_STROKE_K=0.6` → 61.7，
 `CDR_HAIRLINE_NO=1` → 60.0（无变化）。下一步要拿到 `draw:fill-image-ref-point` 的真实含义，
 把相位统一到页面原点而不是每个形状的外框。
+
+### 第九步（定位）：组变换在流里，但「应用顺序」错了
+
+软盘的 `[xt]` 记录一共 **396 条**，每条都带完整矩阵，例如：
+
+```
+[xt] objLevel=0 groupLevels=2 consider=0 scale=(0.495 0.495) trans=(2.77 -1.75) mat=(3.264 -1.754 2.769 -1.259)
+```
+
+scale 0.495 正好解释了我们画大了一倍（1/0.495 ≈ 2.0），mat 的四个分量也不是单位阵，说明旋转确实在里面。
+但 `consider=0`，`collectTransform` 的两个分支都不接（objLevel 为 0 不进对象变换，consider 为 0 不进组变换），
+这条变换就被丢掉了。
+
+试了「只要在组里就收」的开关 `CDR_GRP_ALWAYS`：软盘 **52.2 → 54.3（更差）**。
+说明变换本身没问题，是**应用顺序**错了——`_flushCurrentPath` 里先 `m_currentPath.transform(m_currentTransforms)`
+再 `transform(m_groupTransforms.top())`，而 CDR 的组变换是相对「组坐标系」的，
+套在已经绝对化的路径上就会把对象甩出去。下一步要先把矩阵的语义（相对/绝对、行列序）对清楚，
+再改应用点，不能靠开关硬开。
+
+### 苹果 36.4 不是渲染问题，是「这条文件里没有图元」
+
+`苹果.cdr` 只有 16728 字节，libcdr 只吐出 **20 条 loda 记录**，且全是 57–59 字节的文档级记录
+（type 0xc/0x11/0x0/0xb，尾部是 GBK 中文串，如 `c1c2c222b5bccfdf`），**一条图元都没有**（figs=0）。
+现在的 36.4 分来自兜底逻辑：把文件自带的 96×96 缩略图放大铺满页面（`ApplyCdrPreviewFallback`）。
+要真正画对，得让这个 X3 期格式（RIFF）的矢量记录进得来，属于另一条解析线。

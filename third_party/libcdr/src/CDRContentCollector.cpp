@@ -1021,6 +1021,12 @@ void libcdr::CDRContentCollector::collectTransform(const CDRTransforms &transfor
     m_currentTransforms = transforms;
   else if (!m_groupLevels.empty() && considerGroupTransform)
     m_groupTransforms.top() = transforms;
+  else if (!m_groupLevels.empty() && getenv("CDR_GRP_ALWAYS"))
+  {
+    // 试验：v1100 里大部分「组内联变换」记录的 consider 是 0，按老逻辑直接被丢掉，
+    // 对象既不缩放也不旋转（软盘的四张盘本该 scale 0.495 + 旋转 -30°）。
+    m_groupTransforms.top() = transforms;
+  }
 }
 
 void libcdr::CDRContentCollector::collectFillTransform(const CDRTransforms &fillTrafos)
