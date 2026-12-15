@@ -3869,6 +3869,14 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         if (f->kind != Fig::Shape || f->st.fillImg.empty()) return std::string();
         if (f->path.GetBounds(&b) != Ok || b.Width <= 0 || b.Height <= 0) return std::string();
         char key[128];
+        if (!getenv("CDR_STACK_TIGHT")) {
+            // 投影/羽化那一叠的尺寸会从 286 连续漂到 234，2pt 量化会把它拆成几十个小桶，
+            // 去重逻辑就等于没生效。放宽到「同一张位图 + 中心 20pt / 尺寸 60pt 以内」算一叠。
+            const double cx = b.X + b.Width / 2.0, cy = b.Y + b.Height / 2.0;
+            snprintf(key, sizeof(key), "%zu|%.0f|%.0f|%.0f", f->st.fillImg.size(),
+                     cx / 20.0, cy / 20.0, (b.Width + b.Height) / 2.0 / 60.0);
+            return std::string(key);
+        }
         snprintf(key, sizeof(key), "%zu|%.0f|%.0f|%.0f|%.0f", f->st.fillImg.size(), b.X / 2.0,
                  b.Y / 2.0, b.Width / 2.0, b.Height / 2.0);
         return std::string(key);
@@ -3891,6 +3899,21 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                             (int)seenStack.count(k));
                 // 试验：整叠都不画（验证这一叠到底是柔边还是实体内容）
                 if (getenv("CDR_STACK_DROP")) continue;
+                if (getenv("CDR_STACK_TIGHT")) {
+                    if (seenStack.count(k)) continue;
+                    seenStack.insert(k);
+                    order.push_back(DFig{f.get(), drawIdx++});
+                    continue;
+                }
+                {
+                    // 按 1/n 的透明度把整叠叠上去：Corel 用 alpha 累积成柔边，我们这样近似
+                    const int n = stackCount[k];
+                    float kk = 0.45f;
+                    if (const char* a = getenv("CDR_STACK_ALPHA")) kk = (float)atof(a);
+                    if (n > 1) f->st.opacity *= (kk / (float)n);
+                    order.push_back(DFig{f.get(), drawIdx++});
+                    continue;
+                }
                 if (seenStack.count(k)) continue;
                 seenStack.insert(k);
             }
