@@ -3991,15 +3991,25 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     // ≥8 张几乎重合时，只保留第一张（数量少的重复图形是图稿本身的内容，不能删）。
     auto stackKey = [](const Fig* f) -> std::string {
         RectF b;
-        if (f->kind != Fig::Shape || f->st.fillImg.empty()) return std::string();
+        // 默认只认「位图填充」的叠；CDR_STACK_SOLID 打开后，同色纯色填充的叠
+        // （Corel 的立体化/斜角会把一个方块复制成上百份微微错位的同色副本）也算
+        if (f->st.fillImg.empty()) {
+            if (!getenv("CDR_STACK_SOLID")) return std::string();
+            if (f->st.fill != 1 || !f->st.stops.empty()) return std::string();
+        }
         if (f->path.GetBounds(&b) != Ok || b.Width <= 0 || b.Height <= 0) return std::string();
         char key[128];
         if (!getenv("CDR_STACK_TIGHT")) {
             // 投影/羽化那一叠的尺寸会从 286 连续漂到 234，2pt 量化会把它拆成几十个小桶，
             // 去重逻辑就等于没生效。放宽到「同一张位图 + 中心 20pt / 尺寸 60pt 以内」算一叠。
             const double cx = b.X + b.Width / 2.0, cy = b.Y + b.Height / 2.0;
-            snprintf(key, sizeof(key), "%zu|%.0f|%.0f|%.0f", f->st.fillImg.size(),
-                     cx / 20.0, cy / 20.0, (b.Width + b.Height) / 2.0 / 60.0);
+            if (f->st.fillImg.empty())
+                snprintf(key, sizeof(key), "solid|%d,%d,%d|%.0f|%.0f|%.0f", (int)f->st.fillColor.GetR(),
+                         (int)f->st.fillColor.GetG(), (int)f->st.fillColor.GetB(), cx / 20.0, cy / 20.0,
+                         (b.Width + b.Height) / 2.0 / 60.0);
+            else
+                snprintf(key, sizeof(key), "%zu|%.0f|%.0f|%.0f", f->st.fillImg.size(), cx / 20.0, cy / 20.0,
+                         (b.Width + b.Height) / 2.0 / 60.0);
             return std::string(key);
         }
         snprintf(key, sizeof(key), "%zu|%.0f|%.0f|%.0f|%.0f", f->st.fillImg.size(), b.X / 2.0,
@@ -4024,7 +4034,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     std::set<std::string> seenStack;
     for (auto& f : painter.figs()) {
         if (f->page != pageIndex) continue;
-        if (!getenv("CDR_STACK_OFF") && f->kind == Fig::Shape && !f->st.fillImg.empty()) {
+        if (!getenv("CDR_STACK_OFF") && f->kind == Fig::Shape &&
+            (!f->st.fillImg.empty() || getenv("CDR_STACK_SOLID"))) {
             std::string k = stackKey(f.get());
             if (!k.empty() && stackCount[k] >= 8) {
                 if (getenv("CDR_STACK_DEBUG"))
