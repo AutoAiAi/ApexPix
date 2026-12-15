@@ -1046,6 +1046,12 @@ void libcdr::CDRContentCollector::collectTransform(const CDRTransforms &transfor
     // 对象既不缩放也不旋转（软盘的四张盘本该 scale 0.495 + 旋转 -30°）。
     m_groupTransforms.top() = transforms;
   }
+  else if (getenv("CDR_XF_ASOBJ") && !m_currentObjectLevel)
+  {
+    // 试验：这些记录是「每对象一条」的，把它当成本对象的变换用（而不是盖到组上，
+    // 盖到组上会让整组都用最后一条记录）。
+    m_currentTransforms = transforms;
+  }
 }
 
 void libcdr::CDRContentCollector::collectFillTransform(const CDRTransforms &fillTrafos)
