@@ -4209,6 +4209,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             if (N < 3) continue;
             if (N > 400) continue;
             auto colOf = [](const Fig* f) -> Color {
+                // 有对象自带色参时优先用它：挂在 props 上的渐变列表是全页共享的，
+                // 不能代表这一对端点对象真正该用的颜色。
+                if (f->st.hasAttrCol) return f->st.attrA;
                 if (!f->st.stops.empty()) return f->st.stops.front().col;
                 return f->st.fillColor;
             };
