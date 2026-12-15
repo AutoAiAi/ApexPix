@@ -4007,11 +4007,19 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         return std::string(key);
     };
     std::map<std::string, int> stackCount;
+    std::map<std::string, double> stackMin;
     if (!getenv("CDR_STACK_OFF"))
         for (auto& f : painter.figs()) {
             if (f->page != pageIndex) continue;
             std::string k = stackKey(f.get());
-            if (!k.empty()) ++stackCount[k];
+            if (k.empty()) continue;
+            ++stackCount[k];
+            RectF b;
+            if (f->path.GetBounds(&b) == Ok) {
+                double d = (double)b.Width + b.Height;
+                auto it = stackMin.find(k);
+                if (it == stackMin.end() || d < it->second) stackMin[k] = d;
+            }
         }
     std::set<std::string> seenStack;
     for (auto& f : painter.figs()) {
@@ -4024,6 +4032,27 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                             (int)seenStack.count(k));
                 // 试验：整叠都不画（验证这一叠到底是柔边还是实体内容）
                 if (getenv("CDR_STACK_DROP")) continue;
+                const char* mode = getenv("CDR_STACK_MODE");
+                if (mode && strcmp(mode, "last") == 0) {
+                    // 只留这一叠里最后画的那张（最上层、最可能是真正的对象本体）
+                    int seen = (int)seenStack.count(k);
+                    if (stackCount[k] > 1 && seen >= stackCount[k] - 1) {
+                        order.push_back(DFig{f.get(), drawIdx++});
+                        continue;
+                    }
+                    continue;
+                }
+                if (mode && strcmp(mode, "min") == 0) {
+                    // 只留尺寸最小的一张（投影/羽化叠从大到小漂，最小那张才是本体）
+                    RectF b;
+                    if (f->path.GetBounds(&b) != Ok) continue;
+                    double d = (double)b.Width + b.Height;
+                    auto it = stackMin.find(k);
+                    if (it != stackMin.end() && fabs(d - it->second) > 0.5) continue;
+                    if (!seenStack.insert(k).second) continue;
+                    order.push_back(DFig{f.get(), drawIdx++});
+                    continue;
+                }
                 if (getenv("CDR_STACK_TIGHT")) {
                     if (seenStack.count(k)) continue;
                     seenStack.insert(k);
