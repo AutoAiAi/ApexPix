@@ -3889,6 +3889,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 if (getenv("CDR_STACK_DEBUG"))
                     fprintf(stderr, "[stack] key=%s n=%d dup=%d\n", k.c_str(), stackCount[k],
                             (int)seenStack.count(k));
+                // 试验：整叠都不画（验证这一叠到底是柔边还是实体内容）
+                if (getenv("CDR_STACK_DROP")) continue;
                 if (seenStack.count(k)) continue;
                 seenStack.insert(k);
             }
