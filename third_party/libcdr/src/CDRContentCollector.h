@@ -176,6 +176,18 @@ private:
   // 它自己的 vect 列表后面，这时 collectVect 时刻 m_currentBBox 还是空的。
   CDRBox m_lastPlainBBox;
   bool m_lastPlainBBoxSet;
+  // 延迟认领容器框：clpt 内容 id -> 容器对象 id。容器对象的 bbox 记录排在
+  // 它自己的 vect 列表之后，所以等列表关掉后收到的第一个同 spnd 的页面级
+  // bbox 才是容器框（CDR_CLPT_LATE）。
+  unsigned m_clptLateVectSpnd;
+  unsigned m_clptLateContainerSpnd;
+  // 页面级对象 spnd -> 包围盒。v1100 里整页对象的 bbox 记录全部排在 vect
+  // 列表之前，等 153 段 clpt 内容依次出现时，容器框早已可用，按 spnd 直接取。
+  std::map<unsigned, CDRBox> m_plainBoxBySpnd;
+  unsigned m_currentObjSpnd;
+  CDRBox m_vectUnion;
+  bool m_vectUnionSet;
+  CDRBox m_vectFirstBox;
   bool m_clptHasClip;
   double m_clptClipX, m_clptClipY, m_clptClipW, m_clptClipH;
   // 内容画布 → 容器框 的缩放/平移（有些文件的 clpt 内容自成一套小坐标）

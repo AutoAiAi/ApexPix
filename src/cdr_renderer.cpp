@@ -1317,6 +1317,9 @@ public:
             // 之后再作为图片交给渲染器，这里按 SVG 解一次
             double tw = 0, th = 0;
             Bitmap* svgBmp = SvgFillToBitmap(raw, &tw, &th);
+            if (getenv("CDR_DEBUG_IMFIG"))
+                fprintf(stderr, "[svgimg] %s len=%zu %gx%g\n", svgBmp ? "ok" : "FAIL",
+                        raw.size(), tw, th);
             if (!svgBmp) return;
             img = svgBmp;
         }

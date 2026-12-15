@@ -235,7 +235,27 @@ Node* ParseXml(const std::wstring& s) {
         }
         if (s.compare(i, 2, L"</") == 0) {
             size_t e = s.find(L'>', i);
-            if (!stack.empty()) stack.pop_back();
+            std::wstring name = (e == std::wstring::npos) ? std::wstring()
+                                                         : Trim(s.substr(i + 2, e - i - 2));
+            // libcdr 生成的 SVG 常有孤立的结束标签（PowerClip 分组在开始标签之前
+            // 就写了一个 </g>）。以前无论遇到什么都直接弹栈，会把 <svg> 自己弹掉，
+            // 后面所有图元都挂在一棵接不回根上的子树上——整段内容渲染成空白
+            // （北国风情画 152 段内容全是 alpha=0）。这里只在栈里确实找得到同名
+            // 开始标签时才按它回退，找不到就忽略这个结束标签。
+            if (!name.empty()) {
+                size_t found = stack.size();
+                for (size_t d = stack.size(); d > 0; --d) {
+                    if (stack[d - 1]->tag == name) {
+                        found = d - 1;
+                        break;
+                    }
+                }
+                if (found < stack.size()) {
+                    while (stack.size() > found) stack.pop_back();
+                }
+            } else if (!stack.empty()) {
+                stack.pop_back();
+            }
             i = (e == std::wstring::npos) ? s.size() : e + 1;
             continue;
         }

@@ -39,6 +39,9 @@ public:
   // vect/clpt 内容的画布框（页面坐标），页面收尾时把没被 10 号填充引用的内容
   // 当图片贴回页面用
   std::map<unsigned, CDRBox> m_vectBoxes;
+  // 每段 clpt 内容里所有图元包围盒的并集（内容自身的坐标空间）。
+  // 老版文件里它就是这段内容的实际落位，和生成的 SVG viewBox 一致。
+  std::map<unsigned, CDRBox> m_vectContent;
   std::vector<CDRPage> m_pages;
   std::map<unsigned, CDRColor> m_documentPalette;
   std::map<unsigned, std::vector<CDRTextLine> > m_texts;

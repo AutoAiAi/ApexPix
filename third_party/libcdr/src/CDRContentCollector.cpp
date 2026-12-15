@@ -128,6 +128,7 @@ libcdr::CDRContentCollector::CDRContentCollector(libcdr::CDRParserState &ps, lib
     m_vectCanvasSet(false), m_vectCanvas(), m_clptAssignedPage((unsigned)-1),
     m_vectIsClpt(false), m_clptFrameGuess(), m_clptFrameGuessSet(false), m_clptHasClip(false), m_clptClipX(0.0), m_clptClipY(0.0), m_clptClipW(0.0), m_clptClipH(0.0),
     m_orphanFrame(), m_orphanFrameSet(false), m_lastPlainBBox(), m_lastPlainBBoxSet(false),
+    m_clptLateVectSpnd(0), m_clptLateContainerSpnd(0), m_plainBoxBySpnd(), m_currentObjSpnd(0), m_vectUnion(), m_vectUnionSet(false), m_vectFirstBox(),
     m_clptDeferred(),
     m_ps(ps)
 {
@@ -255,7 +256,7 @@ void libcdr::CDRContentCollector::_endPage()
     }
     m_orphanUnits.clear();
   }
-  if (m_painter && getenv("CDR_CLPT_FRAME"))
+  if (m_painter && (getenv("CDR_CLPT_FRAME") || getenv("CDR_CLPT_LATE") || getenv("CDR_CLPT_CONTENT")))
   {
     // PowerClip（以及其它没有被 10 号填充引用的 vect 内容）：libcdr 已经把它
     // 转成一份内联 SVG 存在 m_vects 里，但页面没有任何消费者。这里按容器框
@@ -268,10 +269,39 @@ void libcdr::CDRContentCollector::_endPage()
               (unsigned long)m_ps.m_vects.size(), (unsigned long)m_ps.m_usedVectIds.size(),
               (unsigned long)m_ps.m_clptFrame.size(), (unsigned long)m_ps.m_vectBoxes.size(),
               m_painter ? 1 : 0, m_pageIndex);
+    if (getenv("CDR_DEBUG_VECT"))
+      for (size_t i = 0; i < m_ps.m_pages.size(); i++)
+        fprintf(stderr, "[clpt] page[%lu] %.1fx%.1f off=(%.1f,%.1f)\n", (unsigned long)i,
+                m_ps.m_pages[i].width, m_ps.m_pages[i].height,
+                m_ps.m_pages[i].offsetX, m_ps.m_pages[i].offsetY);
     // CDR_CLPT_UNIONFIT=1：把所有 clpt 内容框的并集整体铺进页面（等比 cover）。
     // 老版文件里内容是一套局部坐标、容器框缺失，用并集反推整体变换。
     CDRBox unionBox;
     bool haveUnion = false;
+    // CDR_CLPT_BIGONLY：整幅插画其实就是一个自洽的 SVG（viewBox 覆盖全部内容），
+    // 其余 150 多段是它内部的子分组。只画最大的那一段，按页面 fit 贴。
+    unsigned bigVectId = 0;
+    if (getenv("CDR_CLPT_BIGONLY"))
+    {
+      double bestArea = 0.0;
+      for (auto &vb : m_ps.m_vectContent)
+      {
+        if (m_ps.m_usedVectIds.count(vb.first)) continue;
+        const CDRBox &b = vb.second;
+        const double area = b.getWidth() * b.getHeight();
+        if (area > bestArea)
+        {
+          bestArea = area;
+          bigVectId = vb.first;
+          unionBox = b;
+          haveUnion = true;
+        }
+      }
+      if (getenv("CDR_DEBUG_VECT"))
+        fprintf(stderr, "[clpt] BIGONLY id=%u (%.2f,%.2f %.2fx%.2f)\n", bigVectId,
+                unionBox.getMinX(), unionBox.getMinY(), unionBox.getWidth(),
+                unionBox.getHeight());
+    }
     if (getenv("CDR_CLPT_PAGEFIT"))
     {
       // 没有容器框时：把所有未被引用的 vect 内容框求并集，再整体等比 cover 到页面。
@@ -279,7 +309,14 @@ void libcdr::CDRContentCollector::_endPage()
       for (auto &vb : m_ps.m_vectBoxes)
       {
         if (m_ps.m_usedVectIds.count(vb.first)) continue;
-        const CDRBox &b = vb.second;
+        CDRBox b = vb.second;
+        if (getenv("CDR_CLPT_CONTENT"))
+        {
+          auto cIter = m_ps.m_vectContent.find(vb.first);
+          if (cIter != m_ps.m_vectContent.end() && cIter->second.getWidth() > 0.0 &&
+              cIter->second.getHeight() > 0.0)
+            b = cIter->second;
+        }
         if (b.getWidth() <= 0.0 || b.getHeight() <= 0.0) continue;
         if (!haveUnion) { unionBox = b; haveUnion = true; }
         else
@@ -323,6 +360,8 @@ void libcdr::CDRContentCollector::_endPage()
     {
       if (m_ps.m_usedVectIds.count(vectIter.first))
         continue;
+      if (bigVectId && vectIter.first != bigVectId)
+        continue;
       CDRBox box;
       bool haveBox = false;
       auto frameIter = m_ps.m_clptFrame.find(vectIter.first);
@@ -334,11 +373,48 @@ void libcdr::CDRContentCollector::_endPage()
       }
       else if (paintAll || getenv("CDR_CLPT_PAGEFIT"))
       {
-        auto boxIter = m_ps.m_vectBoxes.find(vectIter.first);
-        if (boxIter == m_ps.m_vectBoxes.end())
-          continue;
-        box = boxIter->second;
-        haveBox = box.getWidth() > 0 && box.getHeight() > 0;
+        if (getenv("CDR_CLPT_CONTENT"))
+        {
+          // 用「这段内容自己的图元并集」当落框，比第一个图元的框准得多
+          auto cIter = m_ps.m_vectContent.find(vectIter.first);
+          if (cIter != m_ps.m_vectContent.end())
+          {
+            box = cIter->second;
+            haveBox = box.getWidth() > 0 && box.getHeight() > 0;
+          }
+        }
+        if (!haveBox)
+        {
+          auto boxIter = m_ps.m_vectBoxes.find(vectIter.first);
+          if (boxIter == m_ps.m_vectBoxes.end())
+            continue;
+          box = boxIter->second;
+          haveBox = box.getWidth() > 0 && box.getHeight() > 0;
+        }
+      }
+      if (!haveBox && getenv("CDR_CLPT_CONTENT"))
+      {
+        // 老版文件：内容自带一套以页面中心为原点、单位=英寸的坐标，容器框根本没
+        // 存下来。每段内容自己所有图元包围盒的并集就是它的实际落位。
+        auto cIter = m_ps.m_vectContent.find(vectIter.first);
+        if (cIter != m_ps.m_vectContent.end() && !m_ps.m_pages.empty())
+        {
+          const CDRBox &c = cIter->second;
+          const unsigned pi = m_pageIndex ? m_pageIndex - 1 : 0;
+          const CDRPage &pg = m_ps.m_pages[pi < m_ps.m_pages.size() ? pi : m_ps.m_pages.size() - 1];
+          const double unit = 72.0;
+          const double halfW = (pg.width / unit) * 0.5;
+          const double halfH = (pg.height / unit) * 0.5;
+          const double y0 = getenv("CDR_CLPT_NOFLIPY") ? c.getMinY()
+                                                      : (-c.getMinY() - c.getHeight());
+          box = CDRBox((c.getMinX() + halfW) * unit, (y0 + halfH) * unit,
+                       (c.getMinX() + c.getWidth() + halfW) * unit,
+                       (y0 + c.getHeight() + halfH) * unit);
+          haveBox = true;
+          if (getenv("CDR_DEBUG_VECT"))
+            fprintf(stderr, "[clpt] content box id=%u (%.1f,%.1f %.1fx%.1f)\n", vectIter.first,
+                    box.getMinX(), box.getMinY(), box.getWidth(), box.getHeight());
+        }
       }
       if (!haveBox)
         continue;
@@ -352,13 +428,15 @@ void libcdr::CDRContentCollector::_endPage()
         if (!m_ps.m_pages.empty())
         {
           const CDRPage &pg = m_ps.m_pages[pi < m_ps.m_pages.size() ? pi : m_ps.m_pages.size() - 1];
-          const double unit = getenv("CDR_CLPT_UNIT_IN") ? 72.0 : (72.0 / 2.54);
-          const double halfW = (pg.width / unit) * 0.5;
-          const double halfH = (pg.height / unit) * 0.5;
-          CDRBox nb((box.getMinX() + halfW) * unit, (box.getMinY() + halfH) * unit,
-                    (box.getMinX() + box.getWidth() + halfW) * unit,
-                    (box.getMinY() + box.getHeight() + halfH) * unit);
-          box = nb;
+          // 页面尺寸在 v1100 里就是英寸（8.3x11.7），offset 是页面左下角。
+          // 内容坐标 y 向上，页面坐标 y 向下，所以纵向要翻过来。
+          const bool inches = pg.width < 40.0;
+          const double s = inches ? 72.0 : 1.0;
+          const double topY = pg.offsetY + pg.height;
+          box = CDRBox((box.getMinX() - pg.offsetX) * s,
+                       (topY - box.getMinY() - box.getHeight()) * s,
+                       (box.getMinX() + box.getWidth() - pg.offsetX) * s,
+                       (topY - box.getMinY()) * s);
         }
       }
       if (haveUnion)
@@ -367,14 +445,19 @@ void libcdr::CDRContentCollector::_endPage()
         if (!m_ps.m_pages.empty())
         {
           const CDRPage &pg = m_ps.m_pages[pi < m_ps.m_pages.size() ? pi : m_ps.m_pages.size() - 1];
-          const double s = std::max(pg.width / unionBox.getWidth(),
-                                    pg.height / unionBox.getHeight());
+          const double s = getenv("CDR_CLPT_FITMIN")
+                               ? std::min(pg.width / unionBox.getWidth(),
+                                          pg.height / unionBox.getHeight())
+                               : std::max(pg.width / unionBox.getWidth(),
+                                          pg.height / unionBox.getHeight());
           const double ox = (pg.width - unionBox.getWidth() * s) * 0.5;
           const double oy = (pg.height - unionBox.getHeight() * s) * 0.5;
-          box = CDRBox((box.getMinX() - unionBox.getMinX()) * s + ox,
-                       (box.getMinY() - unionBox.getMinY()) * s + oy,
-                       (box.getMinX() - unionBox.getMinX()) * s + ox + box.getWidth() * s,
-                       (box.getMinY() - unionBox.getMinY()) * s + oy + box.getHeight() * s);
+          // 页面尺寸和内容框在这个文件里都是英寸；渲染侧会再按 72 换算成页面 pt
+          const double k = 1.0;
+          box = CDRBox(((box.getMinX() - unionBox.getMinX()) * s + ox) * k,
+                       ((box.getMinY() - unionBox.getMinY()) * s + oy) * k,
+                       ((box.getMinX() - unionBox.getMinX()) * s + ox + box.getWidth() * s) * k,
+                       ((box.getMinY() - unionBox.getMinY()) * s + oy + box.getHeight() * s) * k);
         }
       }
       librevenge::RVNGPropertyList props;
@@ -449,6 +532,10 @@ void libcdr::CDRContentCollector::collectVect(unsigned level)
   m_vectIsClpt = m_pendingClpt;
   m_pendingClpt = false;
   m_clptFrameGuessSet = false;
+  m_clptLateVectSpnd = 0;
+  m_clptLateContainerSpnd = m_vectIsClpt ? m_lastPlainSpnd : 0;
+  m_vectUnion = CDRBox();
+  m_vectUnionSet = false;
   if (m_vectIsClpt && m_currentBBox.getWidth() > 0.0 && m_currentBBox.getHeight() > 0.0)
   {
     m_clptFrameGuess = m_currentBBox;
@@ -1051,6 +1138,32 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
         m_ps.m_vectBoxes[m_spnd] = CDRBox(m_page.offsetX, m_page.offsetY,
                                           m_page.offsetX + m_page.width,
                                           m_page.offsetY + m_page.height);
+        if (m_vectUnionSet)
+        {
+          CDRBox uBox = m_vectUnion;
+          // 一段内容的真实尺寸就是它生成的 SVG 自己的宽高（英寸）。bbox 窗口里
+          // 常常混进相邻对象的框，用并集会把它放大好几倍。CDR_CLPT_SVGSIZE 时
+          // 尺寸取 SVG 头，位置取窗口里第一个 bbox 的左上角。
+          if (getenv("CDR_CLPT_SVGSIZE"))
+          {
+            const char *svgText = svgOutput[0].cstr();
+            double wIn = 0.0, hIn = 0.0;
+            const char *pw = strstr(svgText, "width=\"");
+            const char *ph = strstr(svgText, "height=\"");
+            if (pw) wIn = atof(pw + 7);
+            if (ph) hIn = atof(ph + 8);
+            if (wIn > 0.0 && hIn > 0.0)
+              uBox = CDRBox(m_vectFirstBox.getMinX(), m_vectFirstBox.getMinY(),
+                            m_vectFirstBox.getMinX() + wIn, m_vectFirstBox.getMinY() + hIn);
+          }
+          m_ps.m_vectContent[m_spnd] = uBox;
+          if (getenv("CDR_DEBUG_VECT"))
+            fprintf(stderr, "[clpt] content union id=%u (%.3f,%.3f %.3fx%.3f)\n", m_spnd,
+                    uBox.getMinX(), uBox.getMinY(), uBox.getWidth(), uBox.getHeight());
+          // 这段内容的图元已经吃掉，后面的 bbox 属于下一段
+          m_vectUnion = CDRBox();
+          m_vectUnionSet = false;
+        }
         if (const char *svgDir = getenv("CDR_CLPT_SVG"))
         {
           char path[1024];
@@ -1831,6 +1944,21 @@ void libcdr::CDRContentCollector::collectFillTransparencyRange(double start, dou
 void libcdr::CDRContentCollector::collectBBox(double x0, double y0, double x1, double y1)
 {
   CDRBox bBox(x0, y0, x1, y1);
+  // CDR_CLPT_LATE：clpt 内容自己的列表先出现，容器对象的页面级 bbox 后到。
+  // 列表关掉后收到的第一个「容器 spnd 的」页面级 bbox 就是容器框。
+  if (getenv("CDR_CLPT_LATE") && !m_currentVectLevel && m_clptLateVectSpnd &&
+      m_lastPlainSpnd == m_clptLateContainerSpnd &&
+      m_ps.m_clptFrame.find(m_clptLateVectSpnd) == m_ps.m_clptFrame.end() &&
+      bBox.getWidth() > 0.0 && bBox.getHeight() > 0.0)
+  {
+    m_ps.m_clptFrame[m_clptLateVectSpnd] = bBox;
+    if (getenv("CDR_DEBUG_VECT"))
+      fprintf(stderr, "[clpt] late frame id=%u owner=%u (%.1f,%.1f %.1fx%.1f)\n",
+              m_clptLateVectSpnd, m_clptLateContainerSpnd, bBox.getMinX(), bBox.getMinY(),
+              bBox.getWidth(), bBox.getHeight());
+    m_clptLateVectSpnd = 0;
+    m_clptLateContainerSpnd = 0;
+  }
   // PowerClip 里的每个对象都带一个 bbox。老版文件里容器框拿不到，但内容对象
   // 自己的框有可能就是它在页面上的落位（Corel 会把内容按页面坐标存）。
   // 记第一份，供 CDR_CLPT_FRAME 实验用。
@@ -1877,10 +2005,35 @@ void libcdr::CDRContentCollector::collectBBox(double x0, double y0, double x1, d
       m_dryPageObjBySpnd[pageKey][m_lastPlainSpnd] = bBox;
   }
   m_currentBBox = bBox;
+  // 累加当前 clpt 内容里所有图元的包围盒并集（内容自己的坐标空间）
+  if (m_currentVectLevel && bBox.getWidth() > 0.0 && bBox.getHeight() > 0.0)
+  {
+    if (!m_vectUnionSet)
+    {
+      m_vectUnion = bBox;
+      m_vectUnionSet = true;
+      m_vectFirstBox = bBox;
+    }
+    else
+    {
+      const double ux0 = std::min(m_vectUnion.getMinX(), bBox.getMinX());
+      const double uy0 = std::min(m_vectUnion.getMinY(), bBox.getMinY());
+      const double ux1 = std::max(m_vectUnion.getMinX() + m_vectUnion.getWidth(),
+                                  bBox.getMinX() + bBox.getWidth());
+      const double uy1 = std::max(m_vectUnion.getMinY() + m_vectUnion.getHeight(),
+                                  bBox.getMinY() + bBox.getHeight());
+      m_vectUnion = CDRBox(ux0, uy0, ux1, uy1);
+    }
+  }
+  // 等 153 段 clpt 内容依次出现时，容器框早已可用，按 spnd 直接取。
+  if (m_currentObjSpnd && bBox.getWidth() > 0.0 && bBox.getHeight() > 0.0)
+    m_plainBoxBySpnd[m_currentObjSpnd] = bBox;
   if (!m_currentVectLevel)
   {
     m_lastPlainBBox = bBox;
     m_lastPlainBBoxSet = true;
+    if (m_lastPlainSpnd)
+      m_plainBoxBySpnd[m_lastPlainSpnd] = bBox;
   }
 }
 
@@ -1890,11 +2043,33 @@ void libcdr::CDRContentCollector::collectSpnd(unsigned spnd)
     fprintf(stderr, "[vect] spnd=%u vectLevel=%u obj=%u grp=%zu page=%u\n", spnd,
             m_currentVectLevel, m_currentObjectLevel, m_groupLevels.size(),
             m_currentPageLevel);
+  m_currentObjSpnd = spnd;
   if (!m_currentVectLevel)
     m_lastPlainSpnd = spnd; // 页面对象，clpt 内容的容器就在这类对象里
   if (m_currentVectLevel && !m_spnd)
   {
     m_spnd = spnd;
+    if (m_clptLateContainerSpnd)
+      m_clptLateVectSpnd = spnd;
+    // v1100：页面对象的 bbox 全部排在 vect 列表之前，PowerClip 内容列表的
+    // spnd 与它的容器对象相同，按 spnd 直接把容器框取回来。
+    if (getenv("CDR_CLPT_LATE") && m_vectIsClpt &&
+        m_ps.m_clptFrame.find(spnd) == m_ps.m_clptFrame.end())
+    {
+      auto pb = m_plainBoxBySpnd.find(spnd);
+      if (pb != m_plainBoxBySpnd.end() && pb->second.getWidth() > 0.0 &&
+          pb->second.getHeight() > 0.0)
+      {
+        m_ps.m_clptFrame[spnd] = pb->second;
+        if (getenv("CDR_DEBUG_VECT"))
+          fprintf(stderr, "[clpt] frame by spnd id=%u (%.3f,%.3f %.3fx%.3f)\n", spnd,
+                  pb->second.getMinX(), pb->second.getMinY(), pb->second.getWidth(),
+                  pb->second.getHeight());
+      }
+      else if (getenv("CDR_DEBUG_VECT"))
+        fprintf(stderr, "[clpt] frame MISS id=%u plain=%lu\n", spnd,
+                (unsigned long)m_plainBoxBySpnd.size());
+    }
     if (m_ps.m_clptDryRun)
     {
       // 记下容器对象的框（页面坐标），用来认领页面/裁剪区
