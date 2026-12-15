@@ -3410,10 +3410,13 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
     }
 
-    // ---- 位图压在「照片墙」实色块底下，把位图挪到块之后 ----
-    // 刘萍展架右侧那一片产品图：libcdr 先给 4 张位图，再给一个 2499×1406 的黑色实色块
-    // （Corel 里它是 PowerClip 容器，本身上看不到），照顺序画就把 4 张照片全刷黑。
-    // 判据：实色块内至少包住 2 张更小位图的中心 → 视为照片墙容器，把这些位图挪到它后面。
+    // ---- 位图压在实色大块底下，把位图挪到块之后 ----
+    // 刘萍展架：libcdr 先给位图、后给版面底板（2268×5102 的咖啡色块）和照片框
+    // （2499×1406 的黑块），Corel 里底板/框在照片后面，照顺序画就把照片全盖住。
+    // 判据（以位图为主视角，取「最后一个合格的大块」）：
+    //   · 块不透明实色无描边、面积 ≥ 页面 25%（版面底板 / 照片框这类大件）
+    //   · 位图整张落在块里 → 认定块在它后面；或位图与块交叠 ≥ 自身 85%
+    //     且位图面积 ≤ 块面积 60%（块本身就是它的容器，只是压边了几十 pt）
     if (!getenv("CDR_IMG_WALL_NO")) {
         auto& v = painter.figs();
         auto boxOf = [](const std::unique_ptr<Fig>& f, RectF& b) {
@@ -3425,58 +3428,66 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             }
             return false;
         };
-        std::map<size_t, std::vector<size_t>> walls;   // 实色块下标 → 要挪到它后面的位图下标
-        for (size_t j = 0; j < v.size(); ++j) {
-            auto& s = v[j];
-            if (!s || s->kind != Fig::Shape || s->page != pageIndex) continue;
-            if (s->st.fill != 1 || s->st.stroke != 0 || s->st.opacity < 0.9f) continue;
-            RectF sb;
-            if (!boxOf(s, sb)) continue;
-            const REAL blockArea = sb.Width * sb.Height;
-            if (blockArea < (REAL)(painter.pageW(pageIndex) * painter.pageH(pageIndex)) * 0.02f) continue;
-            std::vector<size_t> inside;
-            size_t centres = 0;
-            for (size_t i = 0; i < j; ++i) {
-                auto& img = v[i];
-                if (!img || img->kind != Fig::Image || img->page != pageIndex) continue;
-                RectF ib;
-                if (!boxOf(img, ib)) continue;
-                const REAL imgArea = ib.Width * ib.Height;
-                if (imgArea > blockArea * 0.6f) continue;
-                // 整张图落在实色块里，且占了块的四分之一以上 → 这块就是它的容器框
-                const bool fullyInside = ib.X >= sb.X - 1 && ib.Y >= sb.Y - 1 &&
-                                         ib.X + ib.Width <= sb.X + sb.Width + 1 &&
-                                         ib.Y + ib.Height <= sb.Y + sb.Height + 1;
-                if (fullyInside && imgArea >= blockArea * 0.25f) {
-                    inside.push_back(i);
-                    continue;
+        const REAL pageArea = (REAL)painter.pageW(pageIndex) * painter.pageH(pageIndex);
+        std::map<size_t, std::vector<size_t>> after;   // 大块下标 → 要压在它上面的位图
+        std::set<size_t> movedImgs;
+        for (size_t i = 0; i < v.size(); ++i) {
+            auto& img = v[i];
+            if (!img || img->kind != Fig::Image || img->page != pageIndex) continue;
+            if (img->unit >= 0) continue;      // PowerClip 内容由落框流程统一处理
+            RectF ib;
+            if (!boxOf(img, ib)) continue;
+            const REAL imgArea = ib.Width * ib.Height;
+            size_t last = SIZE_MAX;
+            RectF lastBox{};
+            for (size_t j = i + 1; j < v.size(); ++j) {
+                auto& s = v[j];
+                if (!s || s->kind != Fig::Shape || s->page != pageIndex) continue;
+                if (s->st.fill != 1 || s->st.stroke != 0 || s->st.opacity < 0.9f) continue;
+                if (s->unit >= 0) continue;
+                RectF sb;
+                if (!boxOf(s, sb)) continue;
+                const REAL blockArea = sb.Width * sb.Height;
+                if (blockArea < pageArea * 0.25f) continue;
+                if (imgArea > blockArea * 0.95f) continue;
+                const REAL ix1 = std::min(ib.X + ib.Width, sb.X + sb.Width);
+                const REAL iy1 = std::min(ib.Y + ib.Height, sb.Y + sb.Height);
+                const REAL ix0 = std::max(ib.X, sb.X);
+                const REAL iy0 = std::max(ib.Y, sb.Y);
+                const REAL inter = (ix1 > ix0 && iy1 > iy0) ? (ix1 - ix0) * (iy1 - iy0) : 0;
+                const bool fullyInside = inter >= imgArea * 0.99f;
+                if (fullyInside || (inter >= imgArea * 0.85f && imgArea <= blockArea * 0.6f)) {
+                    last = j;
+                    lastBox = sb;
                 }
-                // 否则只数「中心落在块里」的图，够两张就当照片墙
-                const REAL cx = ib.X + ib.Width * 0.5f, cy = ib.Y + ib.Height * 0.5f;
-                if (cx >= sb.X && cx <= sb.X + sb.Width && cy >= sb.Y && cy <= sb.Y + sb.Height) ++centres;
             }
-            if (!inside.empty() || centres >= 2) walls[j] = inside;
+            if (last != SIZE_MAX) {
+                after[last].push_back(i);
+                movedImgs.insert(i);
+                // 大块就是这张图的容器框：位图压到块上之后按块裁一刀，
+                // 否则超出框的那部分会糊到旁边的文字上（刘萍展架的建筑照就是这样）
+                RectF clipR(0, 0, 0, 0);
+                if (RectF::Intersect(clipR, ib, lastBox) && clipR.Width > 0 && clipR.Height > 0) {
+                    img->clip = clipR;
+                    img->hasClip = true;
+                }
+            }
         }
-        if (!walls.empty()) {
-            std::set<std::size_t> movedImgs;
+        if (!after.empty()) {
             std::vector<std::unique_ptr<Fig>> out;
             out.reserve(v.size());
-            size_t movedW = 0;
             for (size_t i = 0; i < v.size(); ++i) {
-                if (movedImgs.count(i)) continue;      // 已经跟着某个实色块挪过
-                auto w = walls.find(i);
-                if (w == walls.end()) { out.push_back(std::move(v[i])); continue; }
-                out.push_back(std::move(v[i]));        // 先画实色块
-                for (size_t img : w->second) {
-                    if (movedImgs.count(img) || img >= v.size() || !v[img]) continue;
-                    movedImgs.insert(img);
-                    out.push_back(std::move(v[img]));  // 再把照片压上去
-                    ++movedW;
-                }
+                auto it = after.find(i);
+                if (movedImgs.count(i) && it == after.end()) continue;
+                out.push_back(std::move(v[i]));
+                if (it == after.end()) continue;
+                for (size_t img : it->second)
+                    if (img < v.size() && v[img]) out.push_back(std::move(v[img]));
             }
             v = std::move(out);
             if (getenv("CDR_DEBUG"))
-                fprintf(stderr, "cdr-imgwall: moved %zu image(s) above photo-wall blocks\n", movedW);
+                fprintf(stderr, "cdr-imgwall: %zu image(s) moved above big solid blocks\n",
+                        movedImgs.size());
         }
     }
 
