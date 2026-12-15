@@ -8,6 +8,7 @@
  */
 
 #include "CDROutputElementList.h"
+#include <cmath>
 
 namespace libcdr
 {
@@ -122,6 +123,10 @@ public:
   CDRPathOutputElement(const librevenge::RVNGPropertyList &propList);
   ~CDRPathOutputElement() override {}
   void draw(librevenge::RVNGDrawingInterface *painter) override;
+  librevenge::RVNGPropertyList &getPropList()
+  {
+    return m_propList;
+  }
 private:
   librevenge::RVNGPropertyList m_propList;
 };
@@ -133,6 +138,10 @@ public:
   CDRGraphicObjectOutputElement(const librevenge::RVNGPropertyList &propList);
   ~CDRGraphicObjectOutputElement() override {}
   void draw(librevenge::RVNGDrawingInterface *painter) override;
+  librevenge::RVNGPropertyList &getPropList()
+  {
+    return m_propList;
+  }
 private:
   librevenge::RVNGPropertyList m_propList;
 };
@@ -341,6 +350,74 @@ void CDRStartLayerOutputElement::draw(librevenge::RVNGDrawingInterface *painter)
     painter->startLayer(m_propList);
 }
 
+
+void CDROutputElementList::transformPaths(double m0, double m1, double t0,
+                                          double m3, double m4, double t1)
+{
+  for (const auto &element : m_elements)
+  {
+    CDRPathOutputElement *pathElement = dynamic_cast<CDRPathOutputElement *>(element.get());
+    CDRGraphicObjectOutputElement *imgElement =
+      pathElement ? nullptr : dynamic_cast<CDRGraphicObjectOutputElement *>(element.get());
+    if (!pathElement && !imgElement)
+      continue;
+    librevenge::RVNGPropertyList &props = pathElement ? pathElement->getPropList() : imgElement->getPropList();
+    if (!pathElement)
+    {
+      // 位图图元：只能改位置与尺寸（旋转在这一层表达不了）
+      if (!props["svg:x"] || !props["svg:y"])
+        continue;
+      const double x = props["svg:x"]->getDouble();
+      const double y = props["svg:y"]->getDouble();
+      const double w = props["svg:width"] ? props["svg:width"]->getDouble() : 0.0;
+      const double h = props["svg:height"] ? props["svg:height"]->getDouble() : 0.0;
+      props.insert("svg:x", m0 * x + m1 * y + t0);
+      props.insert("svg:y", m3 * x + m4 * y + t1);
+      if (w > 0.0 && h > 0.0)
+      {
+        const double sx = std::sqrt(m0 * m0 + m3 * m3);
+        const double sy = std::sqrt(m1 * m1 + m4 * m4);
+        props.insert("svg:width", w * sx);
+        props.insert("svg:height", h * sy);
+      }
+      continue;
+    }
+    const librevenge::RVNGPropertyListVector *srcVec = props.child("svg:d");
+    if (!srcVec)
+      continue;
+    librevenge::RVNGPropertyListVector outVec;
+    for (librevenge::RVNGPropertyListVector::Iter it(*srcVec); it.next();)
+    {
+      librevenge::RVNGPropertyList node = it();
+      const bool hasPoint = node["svg:x"] && node["svg:y"];
+      if (hasPoint)
+      {
+        double x = node["svg:x"]->getDouble();
+        double y = node["svg:y"]->getDouble();
+        const double nx = m0 * x + m1 * y + t0;
+        const double ny = m3 * x + m4 * y + t1;
+        node.insert("svg:x", nx);
+        node.insert("svg:y", ny);
+      }
+      if (node["svg:x1"] && node["svg:y1"])
+      {
+        double x = node["svg:x1"]->getDouble();
+        double y = node["svg:y1"]->getDouble();
+        node.insert("svg:x1", m0 * x + m1 * y + t0);
+        node.insert("svg:y1", m3 * x + m4 * y + t1);
+      }
+      if (node["svg:x2"] && node["svg:y2"])
+      {
+        double x = node["svg:x2"]->getDouble();
+        double y = node["svg:y2"]->getDouble();
+        node.insert("svg:x2", m0 * x + m1 * y + t0);
+        node.insert("svg:y2", m3 * x + m4 * y + t1);
+      }
+      outVec.append(node);
+    }
+    props.insert("svg:d", outVec);
+  }
+}
 
 CDROutputElementList::CDROutputElementList()
   : m_elements()

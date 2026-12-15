@@ -123,7 +123,7 @@ libcdr::CDRContentCollector::CDRContentCollector(libcdr::CDRParserState &ps, lib
     m_currentTransforms(), m_fillTransforms(), m_polygon(), m_isInPolygon(false), m_isInSpline(false),
     m_outputElementsStack(nullptr), m_contentOutputElementsStack(), m_fillOutputElementsStack(),
     m_outputElementsQueue(nullptr), m_contentOutputElementsQueue(), m_fillOutputElementsQueue(),
-    m_groupLevels(), m_groupTransforms(), m_splineData(), m_fillOpacity(1.0), m_fillTrStart(1.0), m_fillTrEnd(1.0), m_reverseOrder(reverseOrder),
+    m_groupLevels(), m_groupTransforms(), m_splineData(), m_fillOpacity(1.0), m_fillTrStart(1.0), m_fillTrEnd(1.0), m_reverseOrder(reverseOrder), m_lastPushedStack(false),
     m_currentFillStyleId(0),
     m_vectCanvasSet(false), m_vectCanvas(), m_clptAssignedPage((unsigned)-1),
     m_vectIsClpt(false), m_clptFrameGuess(), m_clptFrameGuessSet(false), m_clptHasClip(false), m_clptClipX(0.0), m_clptClipY(0.0), m_clptClipW(0.0), m_clptClipH(0.0),
@@ -1015,6 +1015,7 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
       m_outputElementsStack->push(outputElement);
     else
       m_outputElementsQueue->push(outputElement);
+    m_lastPushedStack = (m_reverseOrder != 0);
   }
   m_currentTransforms.clear();
   m_fillTransforms = libcdr::CDRTransforms();
@@ -1036,6 +1037,28 @@ void libcdr::CDRContentCollector::collectTransform(const CDRTransforms &transfor
             transforms.getScaleX(), transforms.getScaleY(), transforms.getTranslateX(), transforms.getTranslateY(),
             ax, ay, bx, by);
   }
+  if (getenv("CDR_XF_RETRO2"))
+  {
+    // 假设：trfd 是「紧跟在上一个图元之后」的，变换属于刚刚画完的那个对象。
+    // 那就把它补到队尾那个待画图元上，不再存进 m_currentTransforms（那会把它
+    // 留给下一个对象，形成整体错位一格）。
+    double ox2 = m_page.offsetX, H2 = m_page.height;
+    double tx2 = 0.0, ty2 = 0.0, ax2 = 1.0, ay2 = 0.0, bx2 = 0.0, by2 = 1.0;
+    transforms.applyToPoint(tx2, ty2);
+    transforms.applyToPoint(ax2, ay2);
+    transforms.applyToPoint(bx2, by2);
+    const double a2 = ax2 - tx2, c2 = ay2 - ty2, b2 = bx2 - tx2, d2 = by2 - ty2;
+    const double n0 = a2, n1 = -b2, p0 = a2 * ox2 + b2 * H2 + tx2 - ox2;
+    const double n3 = -c2, n4 = d2, p1 = H2 - (c2 * ox2 + d2 * H2 + ty2);
+    if (m_lastPushedStack)
+    {
+      if (!m_contentOutputElementsStack.empty())
+        m_contentOutputElementsStack.top().transformPaths(n0, n1, p0, n3, n4, p1);
+    }
+    else if (!m_contentOutputElementsQueue.empty())
+      m_contentOutputElementsQueue.back().transformPaths(n0, n1, p0, n3, n4, p1);
+    return;
+  }
   if (m_currentObjectLevel && !getenv("CDR_NO_OBJTRAFO"))
     m_currentTransforms = transforms;
   else if (!m_groupLevels.empty() && considerGroupTransform)
@@ -1046,11 +1069,34 @@ void libcdr::CDRContentCollector::collectTransform(const CDRTransforms &transfor
     // 对象既不缩放也不旋转（软盘的四张盘本该 scale 0.495 + 旋转 -30°）。
     m_groupTransforms.top() = transforms;
   }
-  else if (getenv("CDR_XF_ASOBJ") && !m_currentObjectLevel)
+  else if (getenv("CDR_XF_RETRO") && !m_currentObjectLevel)
   {
-    // 试验：这些记录是「每对象一条」的，把它当成本对象的变换用（而不是盖到组上，
-    // 盖到组上会让整组都用最后一条记录）。
-    m_currentTransforms = transforms;
+    // trfd 排在 loda 之后，图元已经进了待画队列（page 末尾才真正画出去）。
+    // 这里把队列里那批路径的坐标改写一遍，等于「补上迟到的变换」。
+    double ox = m_page.offsetX, H = m_page.height;
+    double tx = 0.0, ty = 0.0, ax = 1.0, ay = 0.0, bx = 0.0, by = 1.0;
+    transforms.applyToPoint(tx, ty);
+    transforms.applyToPoint(ax, ay);
+    transforms.applyToPoint(bx, by);
+    const double a = ax - tx, c = ay - ty, b = bx - tx, d = by - ty;
+    // 队列里的坐标已经做过 (x-ox, H-y) 翻转，矩阵要换算到同一个坐标系：
+    // M' = F·M·F⁻¹
+    const double m0 = a;
+    const double m1 = -b;
+    const double t0 = a * ox + b * H + tx - ox;
+    const double m3 = -c;
+    const double m4 = d;
+    const double t1 = H - (c * ox + d * H + ty);
+    if (getenv("CDR_DEBUG_TRAFO"))
+      fprintf(stderr, "[retro] a=%.3f b=%.3f c=%.3f d=%.3f tx=%.2f ty=%.2f stack=%d\n",
+              a, b, c, d, tx, ty, (int)m_lastPushedStack);
+    if (m_lastPushedStack)
+    {
+      if (!m_contentOutputElementsStack.empty())
+        m_contentOutputElementsStack.top().transformPaths(m0, m1, t0, m3, m4, t1);
+    }
+    else if (!m_contentOutputElementsQueue.empty())
+      m_contentOutputElementsQueue.back().transformPaths(m0, m1, t0, m3, m4, t1);
   }
 }
 

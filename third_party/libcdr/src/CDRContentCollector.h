@@ -160,6 +160,7 @@ private:
   double m_fillTrStart;
   double m_fillTrEnd;
   bool m_reverseOrder;
+  bool m_lastPushedStack; // 最近一次入队的图元进了 stack 还是 queue（CDR_XF_RETRO 用）
 
   // PowerClip direct drawing (CDRParserState::m_clptDirect), see above.
   bool m_vectCanvasSet;
