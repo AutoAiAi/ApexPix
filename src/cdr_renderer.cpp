@@ -4078,7 +4078,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
     }
     // 补出来的混合步先画（压在原步下面，翅根那段本来就在里面）
-    for (auto& e : blendExtra) order.insert(order.begin(), DFig{e.get(), -1});
+    for (auto& e : blendExtra) order.push_back(DFig{e.get(), -1});
     // 端点对混合展开（Blend「两个同形对象之间」）：Corel 只存首尾两步，中间步是运行时按
     // 步数等分生成的，文件里没有。这里对「同点序 + 同尺寸 + 两色不同 + 无对象变换」的一对
     // 形状做等距展开，步数按「间隙 / 自身厚度」推算（相邻步贴边，这正是条纹类底纹的做法）。
