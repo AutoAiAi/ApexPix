@@ -415,6 +415,61 @@ static void ReadRiffBitmaps(const std::wstring& path, std::vector<BYTE>& out)
     }
 }
 
+// 老版 CDR 的「把整张照片裁进一堆拼块 / 相框」：Corel 只存占位灰（178,178,178），
+// 照片本体是 RIFF cmpr 块里一块裸 24bpp DIB（宽高/步长/长度都在 bmp 头里）。这里
+// 把它捞出来，按所有灰色拼块的并集裁一次，就等于 Corel 的拼图效果。
+Bitmap* g_riffPhoto = nullptr;
+bool g_riffPhotoTried = false;
+
+Bitmap* RiffPhoto()
+{
+    if (g_riffPhotoTried) return g_riffPhoto;
+    g_riffPhotoTried = true;
+    if (g_cdrPath.empty()) return nullptr;
+    std::vector<BYTE> buf;
+    ReadRiffBitmaps(g_cdrPath, buf);
+    if (getenv("CDR_DEBUG_MASK"))
+        fprintf(stderr, "[photo] riff buffer %zu bytes\n", buf.size());
+    if (buf.size() < 4096) return nullptr;
+    // bmp 头：u32 w, u32 h, u32 planes=1, u32 bpp, u32 stride, u32 len，像素在 +56
+    for (size_t i = 0; i + 60 < buf.size(); ++i)
+    {
+        const BYTE *p = &buf[i];
+        const uint32_t w = Rd32(p), h = Rd32(p + 4);
+        const uint32_t planes = Rd32(p + 8), bpp = Rd32(p + 12);
+        const uint32_t stride = Rd32(p + 16), dlen = Rd32(p + 20);
+        if (w < 64 || h < 64 || w > 8000 || h > 8000) continue;
+        if (planes != 1 || (bpp != 24 && bpp != 32)) continue;
+        if (stride < w * (bpp / 8) || dlen != (uint32_t)((size_t)stride * h)) continue;
+        const size_t dataOff = i + 56;
+        if (dataOff + dlen > buf.size()) continue;
+        Bitmap *bmp = new Bitmap((INT)w, (INT)h, PixelFormat32bppPARGB);
+        if (!bmp || bmp->GetLastStatus() != Ok) { delete bmp; return nullptr; }
+        BitmapData bd;
+        Rect lock(0, 0, (INT)w, (INT)h);
+        if (bmp->LockBits(&lock, ImageLockModeWrite, PixelFormat32bppPARGB, &bd) != Ok) {
+            delete bmp;
+            return nullptr;
+        }
+        for (uint32_t y = 0; y < h; ++y) {
+            const BYTE *src = &buf[dataOff + (size_t)(h - 1 - y) * stride];  // DIB 自下而上
+            BYTE *dst = (BYTE *)bd.Scan0 + (size_t)y * bd.Stride;
+            for (uint32_t x = 0; x < w; ++x) {
+                dst[x * 4 + 0] = src[x * 3 + 0];
+                dst[x * 4 + 1] = src[x * 3 + 1];
+                dst[x * 4 + 2] = src[x * 3 + 2];
+                dst[x * 4 + 3] = 255;
+            }
+        }
+        bmp->UnlockBits(&bd);
+        if (getenv("CDR_DEBUG_MASK"))
+            fprintf(stderr, "[photo] dib %ux%u bpp=%u at %zu\n", w, h, bpp, i);
+        g_riffPhoto = bmp;
+        return bmp;
+    }
+    return nullptr;
+}
+
 const std::vector<BYTE>* CdrAlphaPlane(int w, int h)
 {
     if (g_cdrPath.empty()) return nullptr;
@@ -3705,6 +3760,47 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     }
     // 实验：CDR 的 z 序是否与记录顺序相反（重叠图案填充时影响极大）
     if (getenv("CDR_ORDER_REV")) std::reverse(order.begin(), order.end());
+    // ---------------------------------------------------------------- 拼块占位灰
+    // 一堆（≥8 个）178,178,178 的拼块 + 文件里有整张 DIB：Corel 是把照片裁进这些
+    // 拼块里显示的，libcdr 只拿到占位色。这里按并集把照片贴一次、裁到拼块形状，
+    // 占位灰本身不画（块与块之间的白缝就是没被裁进去的部分）。
+    std::set<const Fig*> mosaicFigs;
+    GraphicsPath mosaicPath;
+    RectF mosaicBox;
+    Bitmap* mosaicPhoto = nullptr;
+    bool mosaicDrawn = false;
+    if (!getenv("CDR_MOSAIC_NO")) {
+        std::vector<const Fig*> grays;
+        float mx0 = 1e9f, my0 = 1e9f, mx1 = -1e9f, my1 = -1e9f;
+        for (auto& d : order) {
+            const Fig* f = d.f;
+            if (f->kind != Fig::Shape || f->st.fill != 1 || !f->st.stops.empty()) continue;
+            const Color c = f->st.fillColor;
+            if (c.GetRed() != 178 || c.GetGreen() != 178 || c.GetBlue() != 178) continue;
+            if (f->path.GetPointCount() < 5) continue;
+            RectF b;
+            if (f->path.GetBounds(&b) != Ok) continue;
+            grays.push_back(f);
+            mx0 = std::min(mx0, b.X);
+            my0 = std::min(my0, b.Y);
+            mx1 = std::max(mx1, b.X + b.Width);
+            my1 = std::max(my1, b.Y + b.Height);
+        }
+        if (grays.size() >= 8) {
+            mosaicPhoto = RiffPhoto();
+            if (mosaicPhoto) {
+                mosaicPath.Reset();
+                for (auto* f : grays) {
+                    mosaicPath.AddPath(const_cast<GraphicsPath*>(&f->path), false);
+                    mosaicFigs.insert(f);
+                }
+                mosaicBox = RectF(mx0, my0, mx1 - mx0, my1 - my0);
+                if (getenv("CDR_DEBUG_CLIP"))
+                    fprintf(stderr, "[mosaic] n=%zu box=(%.1f,%.1f %.1fx%.1f)\n", grays.size(),
+                            mx0, my0, mx1 - mx0, my1 - my0);
+            }
+        }
+    }
     // 实验：同色多副本的「淡色叠印」。小蚁雄兵 14 个六边形、北国雪花这类，
     // 文件里每个副本都是同一个饱和实色，Corel 显示的是大面积淡色（对象级透明度
     // 不存在于 v1100 记录里）。判据收紧：同页 ≥N 个形状用完全相同的实色填充，
@@ -4050,6 +4146,16 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         if (idxInList(hideList, myIdx)) continue;
         if (containerFigs.count(f)) continue; // 容器形状让位给照片
         if (whiteFrames.count(f)) continue;   // 白色 PowerClip 相框：露出底下的内容
+        if (!mosaicFigs.empty() && mosaicFigs.count(f)) {
+            if (mosaicPhoto && !mosaicDrawn) {
+                mosaicDrawn = true;
+                GraphicsState gsm = g.Save();
+                g.SetClip(&mosaicPath, CombineModeReplace);
+                g.DrawImage(mosaicPhoto, mosaicBox);
+                g.Restore(gsm);
+            }
+            continue;   // 占位灰不画
+        }
         // 图片没带裁剪框、但页面上有与之完全重合的容器形状（CorelDRAW 里
         // “把图片放进框”的老做法），按容器形状裁一刀，否则图片四角会糊出框外
         RectF effectiveClip;
