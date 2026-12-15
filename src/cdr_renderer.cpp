@@ -3429,6 +3429,28 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             return false;
         };
         const REAL pageArea = (REAL)painter.pageW(pageIndex) * painter.pageH(pageIndex);
+        // 版面常常比页面大得多（这批稿子页面是 A4、稿面铺到上万 pt），
+        // 所以「大块」的门槛还要跟整幅稿面的面积挂钩，否则 288×472 的奖杯底座
+        // 也算大块（房地产喜报就是这么把海报底图塞进奖杯里的）
+        REAL artArea = 0;
+        {
+            RectF ab{};
+            bool has = false;
+            for (auto& f : v) {
+                if (!f || f->page != pageIndex) continue;
+                RectF b{};
+                if (!boxOf(f, b) || b.Width <= 0 || b.Height <= 0) continue;
+                if (!has) { ab = b; has = true; }
+                else {
+                    const REAL x1 = std::max(ab.X + ab.Width, b.X + b.Width);
+                    const REAL y1 = std::max(ab.Y + ab.Height, b.Y + b.Height);
+                    ab.X = std::min(ab.X, b.X); ab.Y = std::min(ab.Y, b.Y);
+                    ab.Width = x1 - ab.X; ab.Height = y1 - ab.Y;
+                }
+            }
+            if (has) artArea = ab.Width * ab.Height;
+        }
+        const REAL minBlock = std::max(pageArea * 0.25f, artArea * 0.05f);
         std::map<size_t, std::vector<size_t>> after;   // 大块下标 → 要压在它上面的位图
         std::set<size_t> movedImgs;
         for (size_t i = 0; i < v.size(); ++i) {
@@ -3448,7 +3470,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 RectF sb;
                 if (!boxOf(s, sb)) continue;
                 const REAL blockArea = sb.Width * sb.Height;
-                if (blockArea < pageArea * 0.25f) continue;
+                if (blockArea < minBlock) continue;
                 if (imgArea > blockArea * 0.95f) continue;
                 const REAL ix1 = std::min(ib.X + ib.Width, sb.X + sb.Width);
                 const REAL iy1 = std::min(ib.Y + ib.Height, sb.Y + sb.Height);
@@ -3459,6 +3481,58 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 if (fullyInside || (inter >= imgArea * 0.85f && imgArea <= blockArea * 0.6f)) {
                     last = j;
                     lastBox = sb;
+                }
+            }
+            if (last == SIZE_MAX) {
+                // 反向情形：位图比某个版块大得多、且把这个版块整个包住 →
+                // 这张图就是该版块的内容，Corel 是把它按 cover 缩放铺进框里的。
+                // 房地产喜报：#284（3401×8834）在 Corel 里被铺进 2807×5092 的海报板，
+                // 我们按原坐标画就成了夹在两张海报中间的一块红板。
+                size_t best = SIZE_MAX;
+                RectF bestBox{};
+                REAL bestArea = 0;
+                for (size_t j = 0; j < v.size(); ++j) {
+                    auto& s = v[j];
+                    if (!s || s->kind != Fig::Shape || s->page != pageIndex) continue;
+                    if (s->st.fill == 0 || s->st.opacity < 0.9f) continue;
+                    if (s->unit >= 0) continue;
+                    RectF sb;
+                    if (!boxOf(s, sb)) continue;
+                    const REAL blockArea = sb.Width * sb.Height;
+                    if (blockArea < minBlock) continue;
+                    if (imgArea < blockArea * 1.1f) continue;
+                    // 版块整个落在位图里（四角都在）
+                    if (sb.X < ib.X - 1 || sb.Y < ib.Y - 1 ||
+                        sb.X + sb.Width > ib.X + ib.Width + 1 ||
+                        sb.Y + sb.Height > ib.Y + ib.Height + 1) continue;
+                    if (best == SIZE_MAX || blockArea < bestArea) {
+                        best = j; bestBox = sb; bestArea = blockArea;
+                    }
+                }
+                if (best != SIZE_MAX) {
+                    // 同框的那个大色块是 Corel 里的容器占位（#283 与 #284 完全同框，
+                    // 它带着黑色渐变，压在框上就把照片糊成黑板），一并隐藏
+                    for (size_t k = i; k-- > 0 && i - k <= 3;) {
+                        auto& s2 = v[k];
+                        if (!s2 || s2->kind != Fig::Shape || s2->page != pageIndex) continue;
+                        RectF sb2;
+                        if (s2->path.GetBounds(&sb2) != Ok) continue;
+                        if (fabsf(sb2.X - ib.X) > ib.Width * 0.02f ||
+                            fabsf(sb2.Y - ib.Y) > ib.Height * 0.02f ||
+                            fabsf(sb2.Width - ib.Width) > ib.Width * 0.02f ||
+                            fabsf(sb2.Height - ib.Height) > ib.Height * 0.02f) continue;
+                        s2->st.opacity = 0.f;
+                        break;
+                    }
+                    img->ix = bestBox.X; img->iy = bestBox.Y;
+                    img->iw = bestBox.Width; img->ih = bestBox.Height;
+                    img->clip = bestBox;
+                    img->hasClip = true;
+                    after[best].push_back(i);
+                    movedImgs.insert(i);
+                    if (getenv("CDR_DEBUG"))
+                        fprintf(stderr, "cdr-imgwall: image #%zu fitted into plate #%zu\n", i, best);
+                    continue;
                 }
             }
             if (last != SIZE_MAX) {
