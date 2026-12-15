@@ -2560,6 +2560,14 @@ void DrawShapeFig(Graphics& g, Fig& f)
                     if (h < 0) h += 360.0;
                 }
                 double l = (mx + mn) * 0.5, sat = d <= 1e-6 ? 0.0 : d / (1.0 - fabs(2.0 * l - 1.0) + 1e-9);
+                // 混合步的颜色是 Corel 在色相环里插值出来的，饱和度/明度会被拉到同一档；
+                // 直接沿用源渐变的淡色会让整只蝴蝶发灰（实测 36.4 -> 35.4）。
+                {
+                    double a = 0.42, b = 0.73;
+                    if (const char* ps = getenv("CDR_BLEND_SAT")) sscanf(ps, "%lf,%lf", &a, &b);
+                    sat = a;
+                    l = b;
+                }
                 h = fmod(h + f.blendHue + 720.0, 360.0);
                 double cc = (1.0 - fabs(2.0 * l - 1.0)) * sat;
                 double hp = h / 60.0, x = cc * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
@@ -2568,7 +2576,7 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 else if (hp < 3) { g2 = cc; b2 = x; } else if (hp < 4) { g2 = x; b2 = cc; }
                 else if (hp < 5) { rr = x; b2 = cc; } else { rr = cc; b2 = x; }
                 double m = l - cc * 0.5;
-                blendCols.push_back(Color(s.col.GetAlpha(), (BYTE)((rr + m) * 255 + 0.5),
+                blendCols.push_back(Color(getenv("CDR_BLEND_OPAQUE") ? 255 : s.col.GetAlpha(), (BYTE)((rr + m) * 255 + 0.5),
                                          (BYTE)((g2 + m) * 255 + 0.5), (BYTE)((b2 + m) * 255 + 0.5)));
             }
         }
