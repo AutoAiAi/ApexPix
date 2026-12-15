@@ -2720,6 +2720,8 @@ void DrawShapeFig(Graphics& g, Fig& f)
             }
         }
     } else if (!st.fillImg.empty() && (st.fill == 3 || upgradeImg)) {
+        if (getenv("CDR_TILE_DBG"))
+            fprintf(stderr, "[fill3] bytes=%zu fill=%d up=%d\n", st.fillImg.size(), st.fill, (int)upgradeImg);
         // 位图填充。libcdr 有时只给 draw:fill=solid + 一张图（球体的红色渐变
         // 瓦片就是这样），也有只给位图不给 fill 类型的，凡是有图就按图填。
         // CDR_FILLIMG_DUMP=<目录> 时把原始字节落盘，便于查为什么解不出来
@@ -2774,6 +2776,9 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 if (st.fillTileW > 0 && st.fillTileH > 0) {
                     // libcdr 给了瓦片的实际尺寸和相位，按它平铺；缺了就退回 viewBox 尺寸
                     double ox = st.fillOffX, oy = st.fillOffY;
+                    if (getenv("CDR_TILE_DBG"))
+                        fprintf(stderr, "[tile] tile=%.2fx%.2f off=(%.3f,%.3f) bbox=(%.1f,%.1f)\n",
+                                st.fillTileW, st.fillTileH, ox, oy, bb.X, bb.Y);
                     if (const char* px = getenv("CDR_TILE_PHX")) ox = atof(px);
                     if (const char* py = getenv("CDR_TILE_PHY")) oy = atof(py);
                     TextureBrush tb(tileBmp, WrapModeTile);
