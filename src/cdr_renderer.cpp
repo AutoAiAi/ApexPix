@@ -2555,6 +2555,7 @@ void DrawShapeFig(Graphics& g, Fig& f)
         g.FillPath(&brush, &f.path);
     } else if (st.fill == 2 && st.stops.size() >= 2) {
         std::vector<Color> blendCols;
+
         // 混合中间步：文件里每一步都是同一条渐变，Corel 实际在运行时按色相环绕插值出
         // 每步的颜色（蝴蝶.cdr 的彩虹翅膀）。这里保留这条渐变本身（步内仍是从 A 到 B 的
         // 过渡），只把整条渐变的色相按「步序号 / 链长」旋转 —— Corel 的彩虹模式是
@@ -2593,6 +2594,16 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 blendCols.push_back(Color(getenv("CDR_BLEND_OPAQUE") ? 255 : s.col.GetAlpha(), (BYTE)((rr + m) * 255 + 0.5),
                                          (BYTE)((g2 + m) * 255 + 0.5), (BYTE)((b2 + m) * 255 + 0.5)));
             }
+        }
+        // 试验：形状自带的实色和它拿到的渐变色标差得远，说明这条渐变不是它自己的
+        // （blend 生成的步共用一条渐变），用实色兜底。
+        if (getenv("CDR_STOP_FROM_COL") && st.stops.size() >= 2 && blendCols.empty()) {
+            auto s0 = st.stops[0];
+            auto fc = st.fillColor;
+            int d = abs((int)fc.GetRed() - (int)s0.col.GetRed()) +
+                    abs((int)fc.GetGreen() - (int)s0.col.GetGreen()) +
+                    abs((int)fc.GetBlue() - (int)s0.col.GetBlue());
+            if (d > 120) for (size_t k = 0; k < st.stops.size(); ++k) blendCols.push_back(fc);
         }
         RectF bb;
         if (f.path.GetBounds(&bb) == Ok && bb.Width > 0 && bb.Height > 0) {
