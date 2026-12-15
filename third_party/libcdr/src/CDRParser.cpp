@@ -846,6 +846,11 @@ bool libcdr::CDRParser::parseRecord(librevenge::RVNGInputStream *input, const st
 void libcdr::CDRParser::readRecord(unsigned fourCC, unsigned length, librevenge::RVNGInputStream *input)
 {
   long recordStart = input->tell();
+  // 诊断：按到达顺序打印记录（看 trfd 是在对象之前还是之后到的）
+  if (getenv("CDR_DEBUG_TREE"))
+    fprintf(stderr, "[rec] %c%c%c%c len=%u @%ld\n",
+            (char)(fourCC & 0xff), (char)((fourCC >> 8) & 0xff), (char)((fourCC >> 16) & 0xff),
+            (char)((fourCC >> 24) & 0xff), length, recordStart);
   switch (fourCC)
   {
   case CDR_FOURCC_DISP:
