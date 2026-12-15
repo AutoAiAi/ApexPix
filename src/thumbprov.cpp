@@ -103,12 +103,20 @@ static std::wstring GuessExtFromFile(const std::wstring& path) {
 }
 
 // 跑一次 --thumb-png，把缩略图 PNG 写出来
+// 大文件（>64MB）在高分辨率下会慢十几秒（134MB 的家具协会 CDR 512px 要 12.3s），
+// 超过等待窗口就直接失败、Explorer 显示成"文件坏了"。这类文件按 1 倍边长出图。
 static bool RenderThumb(const std::wstring& file, const std::wstring& png, UINT cx) {
     EnsureExePath();
     if (GetFileAttributesW(g_exePath.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
 
     std::wstring cmd = L"\"" + g_exePath + L"\" --thumb-png \"" + file + L"\" \"" + png + L"\" " +
                        std::to_wstring(cx);
+
+    // 大文件给更长的等待；超大工程文件在高倍边长下可能十几秒
+    DWORD waitMs = 8000;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fad))
+        if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > (64u << 20)) waitMs = 20000;
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -120,7 +128,7 @@ static bool RenderThumb(const std::wstring& file, const std::wstring& png, UINT 
     if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
                         nullptr, &si, &pi))
         return false;
-    DWORD wait = WaitForSingleObject(pi.hProcess, 8000);
+    DWORD wait = WaitForSingleObject(pi.hProcess, waitMs);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     if (wait != WAIT_OBJECT_0) return false;
@@ -242,7 +250,13 @@ class ThumbProvider : public IThumbnailProvider,
         wsprintfW(png, L"%sivthumb_%lu_%llu.png", dir, GetCurrentProcessId(),
                   (unsigned long long)GetTickCount64());
 
-        bool ok = RenderThumb(path_, png, cx * 2);  // 给 2 倍，缩放更清楚
+        // 大文件按 1 倍边长出图：2 倍边长会慢到十几秒，超时后 Explorer 就当没有缩略图
+        UINT reqCx = cx * 2;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(path_.c_str(), GetFileExInfoStandard, &fad))
+            if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > (64u << 20)) reqCx = cx;
+
+        bool ok = RenderThumb(path_, png, reqCx);
         LogTp(L"thumb ok=" + std::to_wstring(ok ? 1 : 0));
         if (!ok) {
             DeleteFileW(png);
