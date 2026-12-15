@@ -1019,6 +1019,12 @@ struct Style
     float trA = 1.0f;
     float trB = 1.0f;
     bool evenOdd = true;
+    // 对象实参里的渐变两端色（draw:start-color / draw:end-color）。blend 生成的一整组
+    // 图元共用挂在 props 上的那条渐变列表，每个对象真正该用的颜色只在这两个实参里
+    // （蝴蝶身体的上下圆帽：实参是 #cc6600→#ff9900，列表却是全页那条淡渐变）。
+    bool hasAttrCol = false;
+    Color attrA = Color(255, 0, 0, 0);
+    Color attrB = Color(255, 0, 0, 0);
 };
 
 struct TextRun
@@ -1702,6 +1708,22 @@ private:
             s1.col = b;
             st.stops.push_back(s0);
             st.stops.push_back(s1);
+        }
+        // 试验：libcdr 的 draw:start-color / draw:end-color 是每个对象自己的实参，
+        // 而挂在 props 上的渐变定义列表可能是别处共享的（蝴蝶的身体圆帽就是这样：
+        // 实参是 #cc6600→#ff9900，渐变列表却是全页那条淡渐变）。
+        if (Has(p, "draw:start-color") && Has(p, "draw:end-color")) {
+            st.hasAttrCol = true;
+            st.attrA = ParseColor(Str(p, "draw:start-color"));
+            st.attrB = ParseColor(Str(p, "draw:end-color"));
+            if (getenv("CDR_STOP_FROM_ATTR")) {
+                st.stops.clear();
+                GradStop q0; q0.off = 0; q0.col = st.attrA;
+                GradStop q1; q1.off = 1; q1.col = st.attrB;
+                st.stops.push_back(q0);
+                st.stops.push_back(q1);
+                st.fill = 2;
+            }
         }
         // 老版 CDR 的 fountain fill 里经常出现「两个色标颜色完全相同」的情况
         // （色标表没被解析出来，留下的默认黑色）。这种填充在 Corel 里其实等价于
@@ -2594,6 +2616,13 @@ void DrawShapeFig(Graphics& g, Fig& f)
                 blendCols.push_back(Color(getenv("CDR_BLEND_OPAQUE") ? 255 : s.col.GetAlpha(), (BYTE)((rr + m) * 255 + 0.5),
                                          (BYTE)((g2 + m) * 255 + 0.5), (BYTE)((b2 + m) * 255 + 0.5)));
             }
+        }
+        // 不在混合链上的图元：颜色用对象实参，不用那条共用渐变列表
+        // （蝴蝶身体的上下圆帽：实参 #cc6600→#ff9900，列表却是全页淡渐变）。
+        if (!getenv("CDR_ATTR_OFF") && blendCols.empty() && st.hasAttrCol &&
+            st.stops.size() == 2) {
+            blendCols.push_back(st.attrA);
+            blendCols.push_back(st.attrB);
         }
         // 试验：形状自带的实色和它拿到的渐变色标差得远，说明这条渐变不是它自己的
         // （blend 生成的步共用一条渐变），用实色兜底。
