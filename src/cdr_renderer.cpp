@@ -3446,6 +3446,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         bool typical = (inter.Width > 0 && inter.Height > 0 && interArea >= pageArea * 0.15);
         view = typical ? pageR : contentB;
     }
+    // 调试/对拍用：强制按内容包围盒取景，对齐 Corel「按选区导出」的取景方式
+    if (getenv("CDR_VIEW_CONTENT") && hasContent) view = contentB;
     if (view.Width <= 0 || view.Height <= 0) view = (hasContent ? contentB : pageR);
     if (view.Width <= 0 || view.Height <= 0) return false;
 
