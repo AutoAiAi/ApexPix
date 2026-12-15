@@ -2898,16 +2898,20 @@ static void ApplyReflFade(Graphics& g, const Fig& f, const RectF& bb, const Rect
 {
     if (!g_reflOn || !g_reflFadeFigs.count(&f)) return;
     if (bb.Width <= 0 || bb.Height <= 0 || vis.Width <= 0 || vis.Height <= 0) return;
-    float k = 0.3f;
+    float k = 0.45f;
     if (const char* rk = getenv("CDR_REFL_K")) k = (float)atof(rk);
-    float e = 0.62f;   // 淡出到全白的高度比例
+    float e = 0.80f;   // 淡出到全白的高度比例
     if (const char* re = getenv("CDR_REFL_END")) e = (float)atof(re);
+    e = std::min(0.95f, std::max(0.05f, e));
     // 注意 GDI+ 的 Color 构造是 (a, r, g, b)，写成 (255,255,255,0) 会得到不透明的黄色
-    Color cols[4] = {Color(0, 255, 255, 255), Color((BYTE)(int)std::min(255.0f, 70 * k), 255, 255, 255),
-                     Color((BYTE)(int)std::min(255.0f, 200 * k), 255, 255, 255), Color(255, 255, 255, 255)};
-    REAL pos[4] = {0.0f, 0.22f, 0.55f, std::min(1.0f, std::max(0.6f, e))};
-    LinearGradientBrush lgb(bb, cols[0], cols[3], 90.0f, TRUE);
-    lgb.SetInterpolationColors(cols, pos, 4);
+    Color cols[5] = {Color(0, 255, 255, 255), Color((BYTE)(int)std::min(255.0f, 70 * k), 255, 255, 255),
+                     Color((BYTE)(int)std::min(255.0f, 200 * k), 255, 255, 255), Color(255, 255, 255, 255),
+                     Color(255, 255, 255, 255)};
+    // GDI+ 要求插值色标从 0.0 排到 1.0，末位必须 1.0；之前末位写成 e 会让
+    // SetInterpolationColors 直接失败、退回"透明→实白"的两点线性，参数全失效。
+    REAL pos[5] = {0.0f, 0.5f * e, 0.85f * e, e, 1.0f};
+    LinearGradientBrush lgb(bb, cols[0], cols[4], 90.0f, TRUE);
+    lgb.SetInterpolationColors(cols, pos, 5);
     g.FillRectangle(&lgb, vis);
 }
 
