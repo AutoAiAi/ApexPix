@@ -1075,6 +1075,12 @@ struct Fig
     // 得到的纯色代替文件里那份「所有步都一样」的渐变（Corel 的彩虹混合是运行时算的）
     int blendIdx = -1;
     int blendN = 0;
+    // 混合步的色相偏移（度）：Corel 的 Blend 每步颜色是运行时按色相环插值出来的，
+    // 文件里所有步共用同一条渐变，所以只能按「步序号/总步数」自己算。
+    double blendHue = 0.0;
+    // 该步在链里的序号与链长（链=沿混合路径的一串同尺寸同渐变的步）
+    int blendSeq = 0;
+    int blendChain = 0;
 };
 
 // 字体族缓存项（只增不减，见 PickFamily 里的说明）
@@ -2510,60 +2516,45 @@ void DrawShapeFig(Graphics& g, Fig& f)
         SolidBrush brush(c);
         g.FillPath(&brush, &f.path);
     } else if (st.fill == 2 && st.stops.size() >= 2) {
-        // 混合中间步：文件里每一步都是同一条渐变，Corel 实际按色相环绕插值出每步的颜色
-        // （蝴蝶.cdr 的彩虹翅膀）。CDR_BLEND_HUE=1 时用色相环算出的纯色替掉那条渐变。
-        if (f.blendIdx >= 0 && f.blendN > 1 && !getenv("CDR_BLEND_HUE_OFF")) {
-            auto rgbHue = [](Color c) -> double {
-                double r = c.GetRed() / 255.0, g = c.GetGreen() / 255.0, b = c.GetBlue() / 255.0;
-                double mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+        std::vector<Color> blendCols;
+        // 混合中间步：文件里每一步都是同一条渐变，Corel 实际在运行时按色相环绕插值出
+        // 每步的颜色（蝴蝶.cdr 的彩虹翅膀）。这里保留这条渐变本身（步内仍是从 A 到 B 的
+        // 过渡），只把整条渐变的色相按「步序号 / 链长」旋转 —— Corel 的彩虹模式是
+        // 每步转 -360/n 度，n 步走完 (n-1)/n 圈。
+        if (f.blendIdx >= 0 && f.blendChain > 1 && f.blendHue != 0.0 &&
+            !getenv("CDR_BLEND_HUE_OFF")) {
+            for (auto s : st.stops) {
+                double r = s.col.GetRed() / 255.0, gg = s.col.GetGreen() / 255.0,
+                       bb = s.col.GetBlue() / 255.0;
+                double mx = std::max(r, std::max(gg, bb)), mn = std::min(r, std::min(gg, bb));
                 double d = mx - mn;
-                if (d <= 1e-6) return 0.0;
-                double h;
-                if (mx == r) h = 60.0 * fmod((g - b) / d, 6.0);
-                else if (mx == g) h = 60.0 * ((b - r) / d + 2.0);
-                else h = 60.0 * ((r - g) / d + 4.0);
-                if (h < 0) h += 360.0;
-                return h;
-            };
-            auto hsl2rgb = [](double h, double s, double l) -> Color {
-                double c = (1.0 - fabs(2.0 * l - 1.0)) * s;
-                double hp = h / 60.0;
-                double x = c * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
-                double r = 0, g = 0, b = 0;
-                if (hp < 1) { r = c; g = x; }
-                else if (hp < 2) { r = x; g = c; }
-                else if (hp < 3) { g = c; b = x; }
-                else if (hp < 4) { g = x; b = c; }
-                else if (hp < 5) { r = x; b = c; }
-                else { r = c; b = x; }
-                double m = l - c / 2.0;
-                return Color(255, (BYTE)((r + m) * 255 + 0.5), (BYTE)((g + m) * 255 + 0.5),
-                             (BYTE)((b + m) * 255 + 0.5));
-            };
-            Color c1 = st.stops.front().col, c2 = st.stops.back().col;
-            double h1 = rgbHue(c1), h2 = rgbHue(c2);
-            double l1 = (std::max(c1.GetRed(), std::max(c1.GetGreen(), c1.GetBlue())) +
-                         std::min(c1.GetRed(), std::min(c1.GetGreen(), c1.GetBlue()))) / 510.0;
-            double l2 = (std::max(c2.GetRed(), std::max(c2.GetGreen(), c2.GetBlue())) +
-                         std::min(c2.GetRed(), std::min(c2.GetGreen(), c2.GetBlue()))) / 510.0;
-            double t = (double)f.blendIdx / (double)f.blendN;
-            double hue = h1 - 360.0 * t;
-            while (hue < 0) hue += 360.0;
-            while (hue >= 360.0) hue -= 360.0;
-            Color solid = hsl2rgb(hue, 0.85, (l1 + l2) * 0.5);
-            float a = st.opacity;
-            if (a < 1.0f)
-                solid = Color((BYTE)(255 * a + 0.5f), solid.GetRed(), solid.GetGreen(), solid.GetBlue());
-            SolidBrush sb(solid);
-            g.FillPath(&sb, &f.path);
-            return;
+                double h = 0.0;
+                if (d > 1e-6) {
+                    if (mx == r) h = 60.0 * fmod((gg - bb) / d, 6.0);
+                    else if (mx == gg) h = 60.0 * ((bb - r) / d + 2.0);
+                    else h = 60.0 * ((r - gg) / d + 4.0);
+                    if (h < 0) h += 360.0;
+                }
+                double l = (mx + mn) * 0.5, sat = d <= 1e-6 ? 0.0 : d / (1.0 - fabs(2.0 * l - 1.0) + 1e-9);
+                h = fmod(h + f.blendHue + 720.0, 360.0);
+                double cc = (1.0 - fabs(2.0 * l - 1.0)) * sat;
+                double hp = h / 60.0, x = cc * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
+                double rr = 0, g2 = 0, b2 = 0;
+                if (hp < 1) { rr = cc; g2 = x; } else if (hp < 2) { rr = x; g2 = cc; }
+                else if (hp < 3) { g2 = cc; b2 = x; } else if (hp < 4) { g2 = x; b2 = cc; }
+                else if (hp < 5) { rr = x; b2 = cc; } else { rr = cc; b2 = x; }
+                double m = l - cc * 0.5;
+                blendCols.push_back(Color(s.col.GetAlpha(), (BYTE)((rr + m) * 255 + 0.5),
+                                         (BYTE)((g2 + m) * 255 + 0.5), (BYTE)((b2 + m) * 255 + 0.5)));
+            }
         }
         RectF bb;
         if (f.path.GetBounds(&bb) == Ok && bb.Width > 0 && bb.Height > 0) {
             std::vector<Color> cols;
             std::vector<REAL> pos;
-            for (auto& s : st.stops) {
-                Color col = s.col;
+            for (size_t si2 = 0; si2 < st.stops.size(); ++si2) {
+                const auto& s = st.stops[si2];
+                Color col = (!blendCols.empty() && blendCols.size() == st.stops.size()) ? blendCols[si2] : s.col;
                 float p = (s.off < 0) ? 0 : (s.off > 1 ? 1 : s.off);
                 float a = ramp ? rampAlpha(p) : st.opacity;
                 if (a < 1.0f)
@@ -3881,161 +3872,96 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         for (auto& kv : groups) {
             std::vector<Fig*>& v = kv.second;
             if (v.size() < 8) continue;
-            double cx = 0, cy = 0;
-            std::vector<std::pair<double, Fig*>> d2;
+            // 先把同尺寸同渐变的步按「最近邻成链」串起来：蝴蝶的 4 条翅各是一串，
+            // 按离中心的距离排序会把 4 串交叠在一起，色相就散了。
+            struct StepInfo { Fig* f; double x, y, sx, sy; bool used; };
+            std::vector<StepInfo> si;
             for (auto* f : v) {
                 RectF b;
-                if (f->path.GetBounds(&b) != Ok) continue;
-                double x = b.X + b.Width / 2.0, y = b.Y + b.Height / 2.0;
-                cx += x;
-                cy += y;
-                d2.push_back({0.0, f});
-                d2.back().first = -1; // 占位，稍后填真实距离
+                if (f->path.GetBounds(&b) != Ok || b.Width <= 0 || b.Height <= 0) continue;
+                si.push_back({f, b.X + b.Width / 2.0, b.Y + b.Height / 2.0,
+                              (double)b.Width, (double)b.Height, false});
             }
-            if (d2.size() < 8) continue;
-            cx /= (double)d2.size();
-            cy /= (double)d2.size();
-            int k = 0;
-            for (auto& e : d2) {
-                RectF b;
-                e.second->path.GetBounds(&b);
-                double x = b.X + b.Width / 2.0 - cx, y = b.Y + b.Height / 2.0 - cy;
-                e.first = x * x + y * y;
-            }
-            std::sort(d2.begin(), d2.end(),
-                      [](const std::pair<double, Fig*>& a, const std::pair<double, Fig*>& b) {
-                          return a.first < b.first;
-                      });
-            for (auto& e : d2) {
-                e.second->blendIdx = k++;
-                e.second->blendN = (int)d2.size();
-            }
-            // 混合器（Blend）引擎：文件里存的是 N 个「同款」中间步（位置/朝向都不对，
-            // Corel 是运行时沿混合路径重新排布的）。这里以首尾两个步为端点，把中间步
-            // 重新参数化：几何按 t 线性插值、颜色沿色相环绕插值，得到一条真正的过渡链。
-            if (getenv("CDR_BLEND_ENGINE") && d2.size() >= 8) {
-                Fig* A = d2.front().second;
-                Fig* B = d2.back().second;
-                INT pcA = A->path.GetPointCount(), pcB = B->path.GetPointCount();
-                if (pcA == pcB && pcA > 2) {
-                    std::vector<PointF> pa((size_t)pcA), pb((size_t)pcA);
-                    A->path.GetPathPoints(pa.data(), pcA);
-                    B->path.GetPathPoints(pb.data(), pcA);
-                    double hA = 0, hB = 0;
-                    if (!A->st.stops.empty() && !B->st.stops.empty()) {
-                        Color ca = A->st.stops.front().col, cb = B->st.stops.front().col;
-                        double mx = std::max(ca.GetRed(), std::max(ca.GetGreen(), ca.GetBlue()));
-                        double mn = std::min(ca.GetRed(), std::min(ca.GetGreen(), ca.GetBlue()));
-                        hA = mx == mn ? 0
-                                      : (mx == ca.GetRed()
-                                             ? 60 * fmod((ca.GetGreen() - ca.GetBlue()) / (mx - mn), 6)
-                                             : (mx == ca.GetGreen()
-                                                    ? 60 * ((ca.GetBlue() - ca.GetRed()) / (mx - mn) + 2)
-                                                    : 60 * ((ca.GetRed() - ca.GetGreen()) / (mx - mn) + 4)));
-                        mx = std::max(cb.GetRed(), std::max(cb.GetGreen(), cb.GetBlue()));
-                        mn = std::min(cb.GetRed(), std::min(cb.GetGreen(), cb.GetBlue()));
-                        hB = mx == mn ? 0
-                                      : (mx == cb.GetRed()
-                                             ? 60 * fmod((cb.GetGreen() - cb.GetBlue()) / (mx - mn), 6)
-                                             : (mx == cb.GetGreen()
-                                                    ? 60 * ((cb.GetBlue() - cb.GetRed()) / (mx - mn) + 2)
-                                                    : 60 * ((cb.GetRed() - cb.GetGreen()) / (mx - mn) + 4)));
-                        if (hA < 0) hA += 360;
-                        if (hB < 0) hB += 360;
-                    }
-                    double sweep = 0.0;
-                    if (const char* sw = getenv("CDR_BLEND_SWEEP")) sweep = atof(sw);
-                    for (size_t kk = 1; kk + 1 < d2.size(); ++kk) {
-                        double t = (double)kk / (double)(d2.size() - 1);
-                        Fig* f = d2[kk].second;
-                        // 扫掠旋转：Corel 把中间步沿混合路径重新排布，文件里不存朝向。
-                        // 近似做法是绕组心按步序旋转（t-0.5 让两端对称），转角由
-                        // CDR_BLEND_SWEEP 给总扫掠（度）。
-                        double ta = (t - 0.5) * sweep;
-                        double ca2 = cos(ta * 3.141592653589793 / 180.0), sa2 = sin(ta * 3.141592653589793 / 180.0);
-                        f->path.Reset();
-                        f->path.StartFigure();
-                        for (INT i2 = 0; i2 + 1 < pcA; ++i2) {
-                            float ax = pa[(size_t)i2].X + (pb[(size_t)i2].X - pa[(size_t)i2].X) * (float)t;
-                            float ay = pa[(size_t)i2].Y + (pb[(size_t)i2].Y - pa[(size_t)i2].Y) * (float)t;
-                            float bx = pa[(size_t)i2 + 1].X + (pb[(size_t)i2 + 1].X - pa[(size_t)i2 + 1].X) * (float)t;
-                            float by = pa[(size_t)i2 + 1].Y + (pb[(size_t)i2 + 1].Y - pa[(size_t)i2 + 1].Y) * (float)t;
-                            if (sweep != 0.0) {
-                                double rx = ax - cx, ry = ay - cy;
-                                ax = (float)(cx + rx * ca2 - ry * sa2);
-                                ay = (float)(cy + rx * sa2 + ry * ca2);
-                                rx = bx - cx;
-                                ry = by - cy;
-                                bx = (float)(cx + rx * ca2 - ry * sa2);
-                                by = (float)(cy + rx * sa2 + ry * ca2);
-                            }
-                            f->path.AddLine(ax, ay, bx, by);
+            if (si.size() < 8) continue;
+            int totalAssigned = 0;
+            for (size_t s = 0; s < si.size(); ++s) {
+                if (si[s].used) continue;
+                // 起点优先取「邻居最少」的那个（链的端头），这样链方向稳定
+                size_t start = s;
+                int bestDeg = 1 << 30;
+                for (int pass = 0; pass < 2 && pass >= 0; ++pass) {
+                    double lim = 1.9 * std::max(si[s].sx, si[s].sy);
+                    for (size_t i = 0; i < si.size(); ++i) {
+                        if (si[i].used) continue;
+                        if (std::fabs(si[i].sx - si[s].sx) > 0.6 || std::fabs(si[i].sy - si[s].sy) > 0.6)
+                            continue;
+                        int deg = 0;
+                        for (size_t j = 0; j < si.size(); ++j) {
+                            if (j == i || si[j].used) continue;
+                            double dx = si[i].x - si[j].x, dy = si[i].y - si[j].y;
+                            if (dx * dx + dy * dy <= lim * lim) ++deg;
                         }
-                        // 已就地重建
-                        double hue = hA - 360.0 * t;
-                        while (hue < 0) hue += 360.0;
-                        while (hue >= 360.0) hue -= 360.0;
-                        double c = 0.85, l = 0.62;
-                        double hp = hue / 60.0, x = c * (1 - fabs(fmod(hp, 2) - 1));
-                        double r = 0, gg = 0, b2 = 0;
-                        if (hp < 1) { r = c; gg = x; } else if (hp < 2) { r = x; gg = c; }
-                        else if (hp < 3) { gg = c; b2 = x; } else if (hp < 4) { gg = x; b2 = c; }
-                        else if (hp < 5) { r = x; b2 = c; } else { r = c; b2 = x; }
-                        double m2 = l - c / 2;
-                        f->st.fill = 1;
-                        f->st.stops.clear();
-                        f->st.fillColor = Color(255, (BYTE)((r + m2) * 255 + 0.5), (BYTE)((gg + m2) * 255 + 0.5),
-                                                (BYTE)((b2 + m2) * 255 + 0.5));
+                        if (deg < bestDeg) { bestDeg = deg; start = i; }
+                        if (pass == 1) break;
                     }
-                    if (getenv("CDR_DEBUG_BLEND"))
-                        fprintf(stderr, "[blend-engine] n=%zu pts=%d hA=%.0f hB=%.0f\n", d2.size(), pcA, hA, hB);
-                } else {
-                    // 端点点数不一致（文件里各步几何本来就不同款）：退化为只做扫掠旋转，
-                    // 每个步绕自身组心按步序转 (t-0.5)*sweep 度，模拟沿弧排布。
-                    if (getenv("CDR_DEBUG_BLEND"))
-                        fprintf(stderr, "[blend-engine] n=%zu pts mismatch A=%d B=%d -> rotate only\n", d2.size(), pcA, pcB);
-                    double sweep2 = 0.0;
-                    if (const char* sw = getenv("CDR_BLEND_SWEEP")) sweep2 = atof(sw);
-                    for (size_t kk = 1; kk + 1 < d2.size(); ++kk) {
-                        double t = (double)kk / (double)(d2.size() - 1);
-                        Fig* f = d2[kk].second;
-                        INT pcn = f->path.GetPointCount();
-                        if (pcn < 2) continue;
-                        std::vector<PointF> pts((size_t)pcn);
-                        f->path.GetPathPoints(pts.data(), pcn);
-                        double ta = (t - 0.5) * sweep2;
-                        double ca2 = cos(ta * 3.141592653589793 / 180.0), sa2 = sin(ta * 3.141592653589793 / 180.0);
-                        float ocx = 0, ocy = 0;
-                        {
-                            float x0 = pts[0].X, x1 = x0, y0 = pts[0].Y, y1 = y0;
-                            for (INT i2 = 1; i2 < pcn; ++i2) {
-                                x0 = std::min(x0, pts[(size_t)i2].X); x1 = std::max(x1, pts[(size_t)i2].X);
-                                y0 = std::min(y0, pts[(size_t)i2].Y); y1 = std::max(y1, pts[(size_t)i2].Y);
-                            }
-                            ocx = (x0 + x1) * 0.5f;
-                            ocy = (y0 + y1) * 0.5f;
-                        }
-                        f->path.Reset();
-                        f->path.StartFigure();
-                        for (INT i2 = 0; i2 + 1 < pcn; ++i2) {
-                            float ax = pts[(size_t)i2].X, ay = pts[(size_t)i2].Y;
-                            float bx = pts[(size_t)i2 + 1].X, by = pts[(size_t)i2 + 1].Y;
-                            if (sweep2 != 0.0) {
-                                double rx = ax - ocx, ry = ay - ocy;
-                                ax = (float)(ocx + rx * ca2 - ry * sa2);
-                                ay = (float)(ocy + rx * sa2 + ry * ca2);
-                                rx = bx - ocx;
-                                ry = by - ocy;
-                                bx = (float)(ocx + rx * ca2 - ry * sa2);
-                                by = (float)(ocy + rx * sa2 + ry * ca2);
-                            }
-                            f->path.AddLine(ax, ay, bx, by);
-                        }
+                    if (pass == 0) break;
+                }
+                std::vector<StepInfo*> chain;
+                StepInfo* cur = &si[start];
+                std::vector<bool> taken(si.size(), false);
+                (void)taken;
+                std::vector<int> inChain;
+                inChain.push_back((int)(cur - &si[0]));
+                si[start].used = true;
+                chain.push_back(cur);
+                while (true) {
+                    double lim = 1.9 * std::max(cur->sx, cur->sy);
+                    int ni = -1;
+                    double nd = 1e18;
+                    for (size_t j = 0; j < si.size(); ++j) {
+                        if (si[j].used) continue;
+                        if (std::fabs(si[j].sx - cur->sx) > 0.6 || std::fabs(si[j].sy - cur->sy) > 0.6)
+                            continue;
+                        double dx = si[j].x - cur->x, dy = si[j].y - cur->y;
+                        double dd = dx * dx + dy * dy;
+                        if (dd <= lim * lim && dd < nd) { nd = dd; ni = (int)j; }
                     }
+                    if (ni < 0) break;
+                    si[ni].used = true;
+                    chain.push_back(&si[ni]);
+                    cur = &si[ni];
+                }
+                int n = (int)chain.size();
+                if (n < 3) continue;
+                for (int i = 0; i < n; ++i) {
+                    Fig* f = chain[i]->f;
+                    f->blendIdx = i;
+                    f->blendN = n;
+                    f->blendSeq = i;
+                    f->blendChain = n;
+                    // Corel 的彩虹混合：n 步覆盖 (n-1)/n 圈，步进 = -360/n 度
+                    f->blendHue = -360.0 * (double)i / (double)n;
+                    ++totalAssigned;
                 }
             }
             if (getenv("CDR_DEBUG_BLEND"))
-                fprintf(stderr, "[blend] key=%s n=%zu\n", kv.first.c_str(), d2.size());
+                fprintf(stderr, "[blend] group=%s n=%d assigned=%d\n", kv.first.c_str(),
+                        (int)si.size(), totalAssigned);
+            // 试验：把整组混合步朝组心收拢（Corel 的步是沿混合路径排布的，文件里存的是
+            // 「还没被收进路径」的原始位置，表现为几条带子甩到画面四角）。
+            if (const char* pk = getenv("CDR_BLEND_K")) {
+                double k2 = atof(pk);
+                double gx = 0, gy = 0;
+                int cnt = 0;
+                for (auto& e : si) { gx += e.x; gy += e.y; ++cnt; }
+                if (cnt) { gx /= cnt; gy /= cnt; }
+                for (auto& e : si) {
+                    if (e.f->blendIdx < 0) continue;
+                    Matrix mm;
+                    mm.Translate((REAL)((gx - e.x) * (1.0 - k2)), (REAL)((gy - e.y) * (1.0 - k2)));
+                    e.f->path.Transform(&mm);
+                }
+            }
         }
     }
     // 端点对混合展开（Blend「两个同形对象之间」）：Corel 只存首尾两步，中间步是运行时按

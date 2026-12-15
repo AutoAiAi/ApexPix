@@ -1691,6 +1691,10 @@ void libcdr::CDRParser::readFild(librevenge::RVNGInputStream *input, unsigned le
       if (m_version >= 1300)
         input->seek(3, librevenge::RVNG_SEEK_CUR);
       gradient.m_stops.push_back(stop);
+      if (getenv("CDR_DEBUG_GRAD"))
+        fprintf(stderr, "[stop] id=%u i=%u model=%u pal=%u val=0x%06x off=%.2f\n", fillId, (unsigned)i,
+                (unsigned)stop.m_color.m_colorModel, (unsigned)stop.m_color.m_colorPalette,
+                stop.m_color.m_colorValue, stop.m_offset);
     }
   }
   break;
