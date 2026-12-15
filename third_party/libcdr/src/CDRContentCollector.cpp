@@ -1810,6 +1810,15 @@ void libcdr::CDRContentCollector::collectPpdt(const std::vector<std::pair<double
 
 void libcdr::CDRContentCollector::collectFillOpacity(double opacity)
 {
+  if (getenv("CDR_DEBUG_OPD"))
+    fprintf(stderr, "[opd] depth=%zu op=%.3f\n", m_groupLevels.size(), opacity);
+  // 组内对象上的「均匀透明度」是组透明度继承下来的副本：CorelDRAW 把整组当一层
+  // 合成一次，而不是每个成员各减一次。蓝色海洋星 208 个花瓣都写着 50%/20%，
+  // Corel 导出的 PDF 里却只有 104 个 /ca .5（其余 1305 个是 1.0）；逐对象套用会
+  // 把整朵花洗成灰蓝（MAD 5.0 -> 11.5）。组级合成还没实现，组内先按不透明画。
+  // 户型图(简) 那 6 个半透明地板都在组外（depth=0），照旧生效。
+  if (!m_groupLevels.empty() && !getenv("CDR_OP_GROUP"))
+    opacity = 1.0;
   m_fillOpacity = opacity;
 }
 

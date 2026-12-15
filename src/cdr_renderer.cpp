@@ -2604,6 +2604,24 @@ void DrawShapeFig(Graphics& g, Fig& f)
                         {0, 0, 0, st.opacity, 0}, {0, 0, 0, 0, 1}}};
                     ia.SetColorMatrix(&cm);
                 }
+                // TextureBrush + FillPath 不接受 ImageAttributes，平铺分支必须先把
+                // 瓦片位图的 alpha 乘上不透明度，否则半透明的位图填充会被画成实心
+                // （户型图(简) 的地板/格纹：Corel 的 /ca .3/.5/.38 全被无视）。
+                Bitmap* tileBmp = bmp;
+                Bitmap* alphaTile = nullptr;
+                if (st.opacity < 0.999f && st.opacity > 0.0f) {
+                    alphaTile = new Bitmap(bmp->GetWidth(), bmp->GetHeight(), PixelFormat32bppARGB);
+                    Graphics ag(alphaTile);
+                    ag.SetCompositingMode(CompositingModeSourceCopy);
+                    ImageAttributes aia;
+                    ColorMatrix acm = {{
+                        {1, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0},
+                        {0, 0, 0, st.opacity, 0}, {0, 0, 0, 0, 1}}};
+                    aia.SetColorMatrix(&acm);
+                    ag.DrawImage(bmp, RectF(0, 0, (REAL)bmp->GetWidth(), (REAL)bmp->GetHeight()),
+                                 0, 0, (INT)bmp->GetWidth(), (INT)bmp->GetHeight(), UnitPixel, &aia);
+                    tileBmp = alphaTile;
+                }
                 // Save/Restore 而不是 ResetClip：外层可能还有 PowerClip 裁剪
                 GraphicsState gs = g.Save();
                 g.SetClip(&f.path);
@@ -2612,24 +2630,25 @@ void DrawShapeFig(Graphics& g, Fig& f)
                     double ox = st.fillOffX, oy = st.fillOffY;
                     if (const char* px = getenv("CDR_TILE_PHX")) ox = atof(px);
                     if (const char* py = getenv("CDR_TILE_PHY")) oy = atof(py);
-                    TextureBrush tb(bmp, WrapModeTile);
-                    Matrix m((REAL)(st.fillTileW / (double)bmp->GetWidth()), 0, 0,
-                             (REAL)(st.fillTileH / (double)bmp->GetHeight()),
+                    TextureBrush tb(tileBmp, WrapModeTile);
+                    Matrix m((REAL)(st.fillTileW / (double)tileBmp->GetWidth()), 0, 0,
+                             (REAL)(st.fillTileH / (double)tileBmp->GetHeight()),
                              (REAL)(-ox * st.fillTileW), (REAL)(-oy * st.fillTileH));
                     tb.SetTransform(&m);
                     g.FillPath(&tb, &f.path);
                 } else if (tileW > 0 && tileH > 0) {
                     // 矢量图案填充：按 viewBox 尺寸当瓷砖平铺，原点对齐到形状外框
-                    TextureBrush tb(bmp, WrapModeTile);
-                    Matrix m((REAL)(tileW / (double)bmp->GetWidth()), 0, 0,
-                             (REAL)(tileH / (double)bmp->GetHeight()), 0, 0);
+                    TextureBrush tb(tileBmp, WrapModeTile);
+                    Matrix m((REAL)(tileW / (double)tileBmp->GetWidth()), 0, 0,
+                             (REAL)(tileH / (double)tileBmp->GetHeight()), 0, 0);
                     tb.SetTransform(&m);
                     g.FillPath(&tb, &f.path);
                 } else {
-                    g.DrawImage(bmp, bb, 0, 0, (REAL)bmp->GetWidth(), (REAL)bmp->GetHeight(),
+                    g.DrawImage(tileBmp, bb, 0, 0, (REAL)tileBmp->GetWidth(), (REAL)tileBmp->GetHeight(),
                                 UnitPixel, &ia);
                 }
                 g.Restore(gs);
+                if (alphaTile) delete alphaTile;
             }
             delete bmp;
         }

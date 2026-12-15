@@ -931,6 +931,29 @@ void libcdr::CDRParser::readRecord(unsigned fourCC, unsigned length, librevenge:
   default:
     if (getenv("CDR_DEBUG_SKIP"))
       fprintf(stderr, "[skip-rec] fourcc=0x%08x len=%u\n", fourCC, length);
+    if (getenv("CDR_DEBUG_REC") && length <= 512)
+    {
+      const char *envTag = getenv("CDR_DEBUG_REC");
+      const unsigned v = fourCC;
+      char tag[5] = { (char)(v & 0xff), (char)((v >> 8) & 0xff), (char)((v >> 16) & 0xff),
+                      (char)((v >> 24) & 0xff), 0 };
+      bool want = (envTag[0] == '1' && envTag[1] == 0) || strstr(envTag, tag) != nullptr;
+      if (want)
+      {
+        fprintf(stderr, "[rec] tag=%s len=%u at=%ld hex=", tag, length, recordStart);
+        const long save = input->tell();
+        input->seek(recordStart, librevenge::RVNG_SEEK_SET);
+        for (unsigned k = 0; k < length; ++k)
+        {
+          unsigned long got = 0;
+          const unsigned char *p = input->read(1, got);
+          if (!got || !p) break;
+          fprintf(stderr, "%02x", (unsigned)p[0]);
+        }
+        input->seek(save, librevenge::RVNG_SEEK_SET);
+        fprintf(stderr, "\n");
+      }
+    }
     break;
   }
   input->seek(recordStart + length, librevenge::RVNG_SEEK_CUR);
@@ -2237,7 +2260,20 @@ void libcdr::CDRParser::readLoda(librevenge::RVNGInputStream *input, unsigned le
     else if (argTypes[i] == 0x2af8)
       readPolygonTransform(input);
     else if (argTypes[i] == 0x1f40)
+    {
+      if (getenv("CDR_DEBUG_OP"))
+      {
+        unsigned argEnd = (i + 1 < argOffsets.size()) ? argOffsets[i + 1] : chunkLength;
+        fprintf(stderr, "[op-raw] base=%ld type=0x%x arg=%u end=%u n=%u hex=", startPosition,
+                chunkType, argOffsets[i], argEnd, argEnd > argOffsets[i] ? argEnd - argOffsets[i] : 0);
+        const long save = input->tell();
+        for (unsigned k = argOffsets[i]; k < argEnd && !input->isEnd(); ++k)
+          fprintf(stderr, "%02x", (unsigned)readU8(input));
+        fprintf(stderr, "\n");
+        input->seek(save, librevenge::RVNG_SEEK_SET);
+      }
       readOpacity(input, length);
+    }
     else if (argTypes[i] == 0x64)
     {
       if (m_version < 400)
@@ -2432,21 +2468,48 @@ void libcdr::CDRParser::readOpacity(librevenge::RVNGInputStream *input, unsigned
     m_collector->collectFillOpacity(1.0);
     return;
   }
-  input->seek(argStart, librevenge::RVNG_SEEK_SET);
-  // 老版（<1900）这条记录里 readU16/1000 读出来的值并不可靠：趋势最前线.cdr 里每个
-  // 对象都被读成 0.4，而 CorelDRAW 对整份文档报告的透明度全是 0（COM 核对过 22 个
-  // 对象）——照搬会把整页白底洗成半透明。默认按不透明画，需要时用 CDR_OP_LEGACY=1
-  // 把老逻辑打开对比。
-  if (!getenv("CDR_OP_LEGACY")) {
-    m_collector->collectFillOpacity(1.0);
-    return;
+
+  // ---- X3/X4 及更早（<1900）：0x1f40 是一条二进制样式记录 ----
+  // v1100 实测版式（120 字节）：
+  //   +0  u32  记录版本（实测 5）
+  //   +4  u32  样式 id
+  //   +8  u32
+  //   +64 double  透明度百分比（0 = 不透明，100 = 全透明）
+  //   +72 double  100（百分比量程，用来校验版式对不对）
+  //   +84 u32  透明度类型（2 = 均匀）
+  // 户型图(简) 的六个位图填充对象在这里正好读出 70/50/62%，与 CorelDRAW
+  // 导出的 PDF ExtGState /ca .3/.5/.38 一一对应。
+  // 版式校验：+76 必须正好是 100，否则不认这条记录（旧版把 +10 处的
+  // u16 当透明度，趋势最前线 22 个对象全被误读成 0.4）。
+  if (!getenv("CDR_OP_OLD"))
+  {
+    try
+    {
+      input->seek(argStart + 64, librevenge::RVNG_SEEK_SET);
+      double trPct = readDouble(input);
+      input->seek(argStart + 72, librevenge::RVNG_SEEK_SET);
+      double rangePct = readDouble(input);
+      if (getenv("CDR_DEBUG_OP"))
+        fprintf(stderr, "[op-probe] arg@%ld trPct=%.6g rangePct=%.6g\n", argStart, trPct, rangePct);
+      if (trPct >= 0.0 && trPct <= 100.0 && rangePct > 99.9 && rangePct < 100.1)
+      {
+        double opacity = 1.0 - trPct / 100.0;
+        if (opacity < 0.0)
+          opacity = 0.0;
+        if (opacity > 1.0)
+          opacity = 1.0;
+        if (getenv("CDR_DEBUG_OP"))
+          fprintf(stderr, "[op] arg@%ld pct=%.2f range=%.1f -> opacity=%.4f\n", argStart, trPct,
+                  rangePct, opacity);
+        m_collector->collectFillOpacity(opacity);
+        return;
+      }
+    }
+    catch (...)
+    {
+    }
   }
-  if (m_version < 1300)
-    input->seek(10, librevenge::RVNG_SEEK_CUR);
-  else
-    input->seek(14, librevenge::RVNG_SEEK_CUR);
-  double opacity = (double)readU16(input) / 1000.0;
-  m_collector->collectFillOpacity(opacity);
+  m_collector->collectFillOpacity(1.0);
 }
 
 void libcdr::CDRParser::readBmpf(librevenge::RVNGInputStream *input, unsigned length)
