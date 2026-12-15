@@ -3881,7 +3881,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     // 混合步色相插值（实验）：Corel 的 Blend「颜色过渡方向=彩虹」在文件里不存每步颜色，
     // 36 个步全指向同一条 #ccffff→#ffcc99 样式，而 Corel 导出的是整圈色相。
     // 判据刻意收紧：同页内样式签名完全相同的形状 ≥8 个，才当成一组混合步。
-    if (getenv("CDR_BLEND_HUE")) {
+    if (!getenv("CDR_BLEND_OFF")) {
         std::map<std::string, std::vector<Fig*>> groups;
         for (auto& d : order) {
             Fig* f = const_cast<Fig*>(d.f);
@@ -3962,7 +3962,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                     cur = &si[ni];
                 }
                 int n = (int)chain.size();
-                if (n < 3) continue;
+                int minn = 3;
+                if (const char* pm = getenv("CDR_BLEND_MINN")) minn = atoi(pm);
+                if (n < minn) continue;
                 for (int i = 0; i < n; ++i) {
                     Fig* f = chain[i]->f;
                     f->blendIdx = i;
@@ -3973,38 +3975,84 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                     f->blendHue = -360.0 * (double)i / (double)n;
                     ++totalAssigned;
                 }
-                // 步数补全（试验）：文件里每条链只存了尾巴上的一段（蝴蝶 4 条翅的扇贝边
-                // 只到翅尖那头），Corel 是把整条链从翅根铺到翅尖的。沿链首→链尾的反方向
-                // 按同一步距外推，补出靠近翅根的那几段。
-                int extra = 0;
+                // 步数补全（试验）：文件里每条链只存了靠近翅尖的一段，Corel 是从翅根
+                // 一路加密铺到翅尖的。这里用链自身 8 个点拟合圆，沿圆弧往外推（比直线
+                // 外推更接近 Corel 的「沿路径混合」），并让每个补出来的步跟着切线转向。
+                int extra = 10;
                 if (const char* pe = getenv("CDR_BLEND_EXTRA")) extra = atoi(pe);
                 if (extra > 0 && n >= 4 && extraFigs) {
-                    double dx = chain[0]->x - chain[1]->x, dy = chain[0]->y - chain[1]->y;
-                    // 锚定模式：把缺口按「链尾→组心（身体）」均分，而不是沿用链自身的步距
-                    // 每步自转：Corel 里这一步的形状是沿混合路径转过一个角度的，我们的
-                    // dump 里所有步的渐变角都是 180（水平），说明对象级旋转没拿到。
-                    // 用链自身的走向当角度，把每一步绕自身中心转过去。
-                    if (const char* pr = getenv("CDR_BLEND_ROT")) {
-                        double ang = atan2(chain[1]->y - chain[0]->y, chain[1]->x - chain[0]->x);
-                        if (atoi(pr) < 0) ang = -ang;
-                        Matrix rm;
-                        rm.RotateAt((REAL)(ang * 180.0 / 3.141592653589793), PointF((REAL)chain[0]->x, (REAL)chain[0]->y));
-                        for (int i2 = 0; i2 < n; ++i2) chain[i2]->f->path.Transform(&rm);
+                    std::vector<std::pair<double, double>> pts;
+                    for (auto* c : chain) pts.push_back({c->x, c->y});
+                    double d0 = (pts[0].first - gcx) * (pts[0].first - gcx) + (pts[0].second - gcy) * (pts[0].second - gcy);
+                    double dN = (pts[n - 1].first - gcx) * (pts[n - 1].first - gcx) + (pts[n - 1].second - gcy) * (pts[n - 1].second - gcy);
+                    // 离组心近的那头是翅根；把链统一成「翅根在前」
+                    if (d0 > dN) std::reverse(pts.begin(), pts.end());
+                    // Kasa 圆拟合：x²+y² + D x + E y + F = 0
+                    double Sx = 0, Sy = 0, Sxx = 0, Syy = 0, Sxy = 0, Sxz = 0, Syz = 0, Sz = 0;
+                    for (auto& q : pts) {
+                        double x = q.first, y = q.second, z = x * x + y * y;
+                        Sx += x; Sy += y; Sxx += x * x; Syy += y * y; Sxy += x * y;
+                        Sxz += x * z; Syz += y * z; Sz += z;
                     }
-                    if (getenv("CDR_BLEND_ANCHOR"))
-                    {
-                        dx = (gcx - chain[0]->x) / (double)(extra + 1);
-                        dy = (gcy - chain[0]->y) / (double)(extra + 1);
+                    double m2 = (double)pts.size();
+                    double det = Sxx * (Syy * m2 - Sy * Sy) - Sxy * (Sxy * m2 - Sy * Sx) + Sx * (Sxy * Sy - Syy * Sx);
+                    double Oc = 0, Ocy = 0, Rr = 0;
+                    bool arc = false;
+                    if (std::fabs(det) > 1e-9) {
+                        double a1 = Sxz, b1 = Syz, c1 = Sz;
+                        // 解 [Sxx Sxy Sx; Sxy Syy Sy; Sx Sy m] [A B C]' = [-a1 -b1 -c1]'
+                        double AA[3][4] = {{Sxx, Sxy, Sx, -a1}, {Sxy, Syy, Sy, -b1}, {Sx, Sy, m2, -c1}};
+                        for (int i = 0; i < 3; ++i) {
+                            int piv = i;
+                            for (int k = i + 1; k < 3; ++k)
+                                if (std::fabs(AA[k][i]) > std::fabs(AA[piv][i])) piv = k;
+                            if (std::fabs(AA[piv][i]) < 1e-12) { arc = false; break; }
+                            if (piv != i) for (int j = 0; j < 4; ++j) std::swap(AA[i][j], AA[piv][j]);
+                            for (int k = 0; k < 3; ++k) {
+                                if (k == i) continue;
+                                double f = AA[k][i] / AA[i][i];
+                                for (int j = i; j < 4; ++j) AA[k][j] -= f * AA[i][j];
+                            }
+                        }
+                        double A = AA[0][3] / AA[0][0], B = AA[1][3] / AA[1][1], C = AA[2][3] / AA[2][2];
+                        Oc = -A * 0.5; Ocy = -B * 0.5;
+                        double r2 = Oc * Oc + Ocy * Ocy - C;
+                        if (r2 > 0) { Rr = sqrt(r2); arc = Rr < 1e5; }
                     }
+                    // 补完之后的整条链才是 Corel 眼里的 n 步：色相要按总步数重排，
+                    // 否则 4 步的链每步会转 90°，彩虹直接打乱。
+                    for (int i = 0; i < n; ++i)
+                        chain[i]->f->blendHue = -360.0 * (double)(i + extra) / (double)(n + extra);
+                    double th0 = arc ? atan2(pts[0].second - Ocy, pts[0].first - Oc) : 0.0;
+                    double th1 = arc ? atan2(pts[1].second - Ocy, pts[1].first - Oc) : 0.0;
+                    double dth = arc ? (th1 - th0) : 0.0;
+                    while (dth > 3.141592653589793) dth -= 2 * 3.141592653589793;
+                    while (dth < -3.141592653589793) dth += 2 * 3.141592653589793;
+                    if (getenv("CDR_DEBUG_BLEND"))
+                        fprintf(stderr, "[blend-extra] n=%d R=%.1f O=(%.1f,%.1f) dth=%.3f arc=%d extra=%d\n",
+                                n, Rr, Oc, Ocy, dth, arc ? 1 : 0, extra);
                     for (int j = 1; j <= extra; ++j) {
-                        Fig* src = chain[0]->f;
+                        double tx, ty;
+                        if (arc) {
+                            double th = th0 - dth * j;
+                            tx = Oc + Rr * cos(th);
+                            ty = Ocy + Rr * sin(th);
+                        } else {
+                            tx = pts[0].first + (pts[0].first - pts[1].first) * j;
+                            ty = pts[0].second + (pts[0].second - pts[1].second) * j;
+                        }
                         std::unique_ptr<Fig> cl = CloneFig(chain[0]->f);
                         Matrix mm;
-                        mm.Translate((REAL)(dx * j), (REAL)(dy * j));
+                        mm.Translate((REAL)(tx - pts[0].first), (REAL)(ty - pts[0].second));
                         cl->path.Transform(&mm);
+                        if (arc) {
+                            Matrix rm;
+                            rm.RotateAt((REAL)(-dth * j * 180.0 / 3.141592653589793), PointF((REAL)tx, (REAL)ty));
+                            cl->path.Transform(&rm);
+                        }
                         cl->blendIdx = j;
                         cl->blendChain = n;
-                        cl->blendHue = -360.0 * (double)(-j) / (double)n;
+                        cl->blendHue = -360.0 * (double)(extra - j) / (double)(n + extra);
                         extraFigs->push_back(std::move(cl));
                     }
                 }
