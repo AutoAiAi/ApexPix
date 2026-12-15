@@ -2886,6 +2886,30 @@ static bool IsPlaceholderWhite(Bitmap* img, float figW, float figH, int unit)
     return opaque > 0 && minV > 246;
 }
 
+static std::set<const Fig*> g_reflFadeFigs;   // 需要补"倒影淡出"的图片图元（每页重算）
+static bool g_reflOn = false;
+
+// 倒影淡出：Corel 把物体上下翻转的位图放正下方，再压一条自上而下的透明渐变。
+// 位图不带 alpha（32bpp 第 4 字节恒为 0），淡出只存在于对象效果里，libcdr 取不到，
+// 我们就会把倒影画成实心的一幅。这里按几何关系认出这些倒影，用白色渐变盖上去近似。
+// bb = 位图本身的矩形（渐变按它算），vis = 实际可见区域（只在这块里作画）。
+static void ApplyReflFade(Graphics& g, const Fig& f, const RectF& bb, const RectF& vis)
+{
+    if (!g_reflOn || !g_reflFadeFigs.count(&f)) return;
+    if (bb.Width <= 0 || bb.Height <= 0 || vis.Width <= 0 || vis.Height <= 0) return;
+    float k = 0.3f;
+    if (const char* rk = getenv("CDR_REFL_K")) k = (float)atof(rk);
+    float e = 0.62f;   // 淡出到全白的高度比例
+    if (const char* re = getenv("CDR_REFL_END")) e = (float)atof(re);
+    // 注意 GDI+ 的 Color 构造是 (a, r, g, b)，写成 (255,255,255,0) 会得到不透明的黄色
+    Color cols[4] = {Color(0, 255, 255, 255), Color((BYTE)(int)std::min(255.0f, 70 * k), 255, 255, 255),
+                     Color((BYTE)(int)std::min(255.0f, 200 * k), 255, 255, 255), Color(255, 255, 255, 255)};
+    REAL pos[4] = {0.0f, 0.22f, 0.55f, std::min(1.0f, std::max(0.6f, e))};
+    LinearGradientBrush lgb(bb, cols[0], cols[3], 90.0f, TRUE);
+    lgb.SetInterpolationColors(cols, pos, 4);
+    g.FillRectangle(&lgb, vis);
+}
+
 void DrawImageFig(Graphics& g, const Fig& f)
 {
     Bitmap* img = DecodeCdrImage(f.img);
@@ -2912,6 +2936,7 @@ void DrawImageFig(Graphics& g, const Fig& f)
     }
     g.DrawImage(img, RectF(f.ix, f.iy, f.iw, f.ih));
     delete img;
+    ApplyReflFade(g, f, RectF(f.ix, f.iy, f.iw, f.ih), RectF(f.ix, f.iy, f.iw, f.ih));
 }
 
 // PowerClip 内的图片：libcdr 只给出图片的原始尺寸和左上角，容器框往往比它小得多。
@@ -2983,6 +3008,7 @@ void DrawImageCoverClipped(Graphics& g, const Fig& f, const RectF& clip)
                 vis.X, vis.Y, vis.Width, vis.Height);
     g.DrawImage(img, vis, sx, sy, sw, sh, UnitPixel);
     delete img;
+    ApplyReflFade(g, f, RectF(f.ix, f.iy, f.iw, f.ih), vis);
 }
 
 // 已经是目标矩形（内容已按容器框缩放/平移）的图片，再裁到容器框范围内
@@ -3859,6 +3885,37 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     // 混合步补全用的克隆体：生命周期要覆盖整个绘制循环
     std::vector<std::unique_ptr<Fig>> blendExtra;
     auto extraFigs = &blendExtra;
+    // ---------------------------------------------------------------- 倒影淡出
+    // Corel 的倒影做法：把物体上下翻转的位图放在正下方，再压一条自上而下的透明渐变。
+    // 位图里没有 alpha（32bpp 第 4 字节恒为 0），淡出只存在于对象效果，libcdr 取不到，
+    // 于是我们把这些倒影画成了实心第四幅。这里按几何关系识别它们并补一条白色渐变。
+    g_reflFadeFigs.clear();
+    g_reflOn = false;
+    if (!getenv("CDR_REFL_OFF")) {
+        std::vector<const Fig*> imgs;
+        for (auto& f : painter.figs()) {
+            if (f->page != pageIndex || f->kind != Fig::Image) continue;
+            if (f->iw <= 0 || f->ih <= 0) continue;
+            imgs.push_back(f.get());
+        }
+        for (const Fig* r : imgs) {
+            for (const Fig* p : imgs) {
+                if (p == r || p->ih <= 0) continue;
+                if (r->ih <= p->ih * 1.2) continue;                    // 倒影比面板更高
+                if (fabs(p->iw - r->iw) > p->iw * 0.35) continue;      // 宽度接近
+                REAL dcx = fabs((p->ix + p->iw / 2) - (r->ix + r->iw / 2));
+                if (dcx > p->iw * 0.20) continue;                      // 同一条竖线上
+                REAL pbot = p->iy + p->ih;
+                if (r->iy < pbot - 25 || r->iy > pbot + 150) continue;  // 紧接在面板下方
+                g_reflFadeFigs.insert(r);
+                break;
+            }
+        }
+        if (getenv("CDR_DEBUG_REFL"))
+            fprintf(stderr, "[refl] page=%d imgs=%zu refl=%zu\n", pageIndex, imgs.size(),
+                    g_reflFadeFigs.size());
+        g_reflOn = !g_reflFadeFigs.empty();
+    }
     int drawIdx = 0;
     // Corel 的投影/羽化在文件里是一叠「同一张位图填充、位置差 0.1pt」的副本
     // （软盘.cdr：190 + 95 + 95 张 286x286 几乎重合）。Corel 按 alpha 叠加成柔边，
