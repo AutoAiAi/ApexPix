@@ -4194,24 +4194,11 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     }
 
     RectF view = pageR;
-    if (hasContent) {
-        RectF inter(0, 0, 0, 0);
-        RectF::Intersect(inter, pageR, contentB);
-        double pageArea = (double)pageR.Width * pageR.Height;
-        double contArea = (double)contentB.Width * contentB.Height;
-        double interArea = (double)inter.Width * inter.Height;
-        // 内容基本落在页面里 → 按页面取景（和 CorelDRAW 的打印区域一致）；
-        // 内容明显跑到页面外（libcdr 坐标偏移，或对象散在画板各处）→ 按内容取景，
-        // 否则会得到一张白纸。
-        // 判据只看「内容与页面的重叠占页面多大」：以前还要求内容面积不超过页面
-        // 1.5 倍，导致一个跑到页外的散件就把整页撑成横向长条（机器猫的内容框被
-        // x=1602 的散件拉到 1618pt 宽，页面才 595pt）。散件本来就被页面边界裁掉，
-        // 不该影响取景。
-        bool typical = (inter.Width > 0 && inter.Height > 0 && interArea >= pageArea * 0.15);
-        view = typical ? pageR : contentB;
-    }
-    // 调试/对拍用：强制按内容包围盒取景，对齐 Corel「按选区导出」的取景方式
-    if (getenv("CDR_VIEW_CONTENT") && hasContent) view = contentB;
+    // 默认按内容包围盒取景（与 CorelDRAW 实际画稿范围一致）：libcdr 对这些稿件读到的
+    // 页面尺寸常是 A4 默认值，内容虽和页面有重叠、实际却铺在页面外，按 pageR 取景会把
+    // 画稿裁成只剩一角（展厅施工、房地产喜报）。只有显式设 CDR_VIEW_PAGE 才按页面取景。
+    if (hasContent) view = contentB;
+    if (getenv("CDR_VIEW_PAGE") && pageR.Width > 0 && pageR.Height > 0) view = pageR;
     if (view.Width <= 0 || view.Height <= 0) view = (hasContent ? contentB : pageR);
     if (view.Width <= 0 || view.Height <= 0) return false;
 
