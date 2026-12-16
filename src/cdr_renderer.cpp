@@ -5080,31 +5080,57 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         order.insert(order.end(), C.begin(), C.end());
     }
 
-    // 预扫：被 libcdr 错配成「黑色外框」的裁剪图，若框内有白底相框槽，外框只是
+    // 照片槽：Corel 把照片放进的无填充/白底相框形状（圆角矩形等），包围盒整个
+    // 落在照片框内、比方框小一截（20%~95% 面积），记录色是白色系。
+    // 排除深色/杂色形状，免得把旁边的底板或装饰块当成槽。
+    auto findWhiteSlot = [&](const RectF& box, const Fig* self, RectF& outBox) -> const Fig* {
+        if (box.Width <= 0 || box.Height <= 0) return nullptr;
+        const double boxArea = (double)box.Width * (double)box.Height;
+        const Fig* best = nullptr;
+        double bestA = 0;
+        for (auto& s : painter.figs()) {
+            if (s->page != pageIndex || s->kind != Fig::Shape || s->hasClip || s->unit >= 0) continue;
+            if (s->st.stroke != 0 || s->st.opacity < 0.9f || !s->st.stops.empty()) continue;
+            if (s->st.fill != 0 && s->st.fill != 1) continue;
+            const Color sc = s->st.fillColor;
+            if (sc.GetRed() < 240 || sc.GetGreen() < 240 || sc.GetBlue() < 240) continue;
+            RectF bb;
+            if (s->path.GetBounds(&bb) != Ok || bb.Width <= 0 || bb.Height <= 0) continue;
+            const float tol = 2.0f;
+            if (bb.X < box.X - tol || bb.Y < box.Y - tol ||
+                bb.X + bb.Width > box.X + box.Width + tol ||
+                bb.Y + bb.Height > box.Y + box.Height + tol) continue;
+            const double ba = (double)bb.Width * (double)bb.Height;
+            if (ba < boxArea * 0.2 || ba > boxArea * 0.95) continue;
+            // 已属于别的照片（包围盒与另一张图的框重合）的槽不算
+            bool taken = false;
+            for (auto& o : painter.figs()) {
+                if (o.get() == self || o->page != pageIndex || o->kind != Fig::Image) continue;
+                RectF ob;
+                if (o->hasClip && o->clip.Width > 0 && o->clip.Height > 0) ob = o->clip;
+                else if (o->iw > 0 && o->ih > 0) ob = RectF(o->ix, o->iy, o->iw, o->ih);
+                else continue;
+                if (fabsf(ob.X - bb.X) < tol && fabsf(ob.Y - bb.Y) < tol &&
+                    fabsf(ob.Width - bb.Width) < tol && fabsf(ob.Height - bb.Height) < tol) { taken = true; break; }
+            }
+            if (taken) continue;
+            if (ba > bestA) { bestA = ba; best = s.get(); outBox = bb; }
+        }
+        return best;
+    };
+
+    // 预扫：被 libcdr 错配成「黑/白外框」的裁剪图，若框内有独立的白底相框槽，外框只是
     // 容器，不参与绘制（外框排在图片前面，必须画之前就认出来）
     for (auto& d : order) {
         const Fig* f = d.f;
-        if (!f || f->page != pageIndex || f->kind != Fig::Image || !f->hasClip) continue;
-        if (f->img.empty() || f->clip.Width <= 0 || f->clip.Height <= 0) continue;
-        if (const Fig* cs = findClipShape(f->clip)) {
-            const double ca = (double)f->clip.Width * (double)f->clip.Height;
-            for (auto& s : painter.figs()) {
-                if (s->page != pageIndex || s->kind != Fig::Shape || s->hasClip || s->unit >= 0) continue;
-                if (s->st.stroke != 0 || s->st.opacity < 0.9f || s->st.fill != 1 || !s->st.stops.empty()) continue;
-                const Color sc = s->st.fillColor;
-                if (sc.GetRed() < 240 || sc.GetGreen() < 240 || sc.GetBlue() < 240) continue;
-                RectF bb;
-                if (s->path.GetBounds(&bb) != Ok || bb.Width <= 0 || bb.Height <= 0) continue;
-                const float tol = 2.0f;
-                if (bb.X < f->clip.X - tol || bb.Y < f->clip.Y - tol ||
-                    bb.X + bb.Width > f->clip.X + f->clip.Width + tol ||
-                    bb.Y + bb.Height > f->clip.Y + f->clip.Height + tol) continue;
-                const double ba = (double)bb.Width * (double)bb.Height;
-                if (ba < ca * 0.3 || ba > ca * 0.95) continue;
-                containerFigs.insert(cs);
-                break;
-            }
-        }
+        if (!f || f->page != pageIndex || f->kind != Fig::Image || f->img.empty()) continue;
+        RectF box;
+        if (f->hasClip && f->clip.Width > 0 && f->clip.Height > 0) box = f->clip;
+        else if (f->iw > 0 && f->ih > 0) box = RectF(f->ix, f->iy, f->iw, f->ih);
+        else continue;
+        RectF sb{};
+        if (!findWhiteSlot(box, f, sb)) continue;
+        if (const Fig* cs = findClipShape(box)) containerFigs.insert(cs);
     }
 
     for (auto& d : order) {
@@ -5134,58 +5160,43 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         if (f->hasClip) {
             effectiveClip = f->clip;
             clipShape = findClipShape(f->clip);
-            const Fig* oldClipShape = clipShape;
-            // libcdr 有时把「PowerClip 外框」（黑色矩形）当裁剪框，而 Corel 真正把
-            // 照片铺进页面上那个白底相框（家具协会楼体照：黑框 472x265，真实照片槽
-            // 是白底 397.5x187.1）。裁剪框里若有比它小一截的白底实色矩形，就改按
-            // 那个槽落框（图片 cover 进槽、裁在槽内）。
-            if (f->kind == Fig::Image && f->img.size() > 0 && effectiveClip.Width > 0 && effectiveClip.Height > 0) {
-                const Fig* slot = nullptr;
-                RectF slotBox{};
-                double bestA = 0;
-                const double clipArea = (double)effectiveClip.Width * (double)effectiveClip.Height;
-                for (auto& s : painter.figs()) {
-                    if (s->page != pageIndex || s->kind != Fig::Shape || s->hasClip || s->unit >= 0) continue;
-                    if (s->st.stroke != 0 || s->st.opacity < 0.9f || s->st.fill != 1 || !s->st.stops.empty()) continue;
-                    const Color sc = s->st.fillColor;
-                    if (sc.GetRed() < 240 || sc.GetGreen() < 240 || sc.GetBlue() < 240) continue;
-                    RectF bb;
-                    if (s->path.GetBounds(&bb) != Ok || bb.Width <= 0 || bb.Height <= 0) continue;
-                    const float tol = 2.0f;
-                    if (bb.X < effectiveClip.X - tol || bb.Y < effectiveClip.Y - tol ||
-                        bb.X + bb.Width > effectiveClip.X + effectiveClip.Width + tol ||
-                        bb.Y + bb.Height > effectiveClip.Y + effectiveClip.Height + tol) continue;
-                    const double ba = (double)bb.Width * (double)bb.Height;
-                    if (ba < clipArea * 0.3 || ba > clipArea * 0.95) continue;
-                    if (ba > bestA) { bestA = ba; slot = s.get(); slotBox = bb; }
-                }
-                if (slot) {
-                    effectiveClip = slotBox;
-                    clipShape = slot;
-                    if (oldClipShape) containerFigs.insert(oldClipShape);   // 旧黑框是容器，不画
-                    // 照片按原始比例 cover 进槽：算出实际画布矩形，交给 DrawImageClippedAt
-                    if (Bitmap* nb = DecodeCdrImage(f->img)) {
-                        const double nw = (double)nb->GetWidth(), nh = (double)nb->GetHeight();
-                        delete nb;
-                        if (nw > 0 && nh > 0) {
-                            const double sc = std::max((double)slotBox.Width / nw, (double)slotBox.Height / nh);
-                            const double dw = nw * sc, dh = nh * sc;
-                            slotDest = RectF((float)(slotBox.X + (slotBox.Width - dw) * 0.5),
-                                             (float)(slotBox.Y + (slotBox.Height - dh) * 0.5),
-                                             (float)dw, (float)dh);
-                            slotRedirect = true;
-                        }
-                    }
-                    if (getenv("CDR_DEBUG_CLIP"))
-                        fprintf(stderr, "img-slot: image bbox=(%.1f,%.1f %.1fx%.1f) -> slot=(%.1f,%.1f %.1fx%.1f) dest=(%.1f,%.1f %.1fx%.1f)\n",
-                                f->ix, f->iy, f->iw, f->ih, slotBox.X, slotBox.Y, slotBox.Width, slotBox.Height,
-                                slotDest.X, slotDest.Y, slotDest.Width, slotDest.Height);
-                }
-            }
         } else if (f->kind == Fig::Image && f->iw > 0 && f->ih > 0) {
             RectF ib(f->ix, f->iy, f->iw, f->ih);
             clipShape = findClipShape(ib);
             if (clipShape) effectiveClip = ib;
+        }
+        // libcdr 有时把「PowerClip 外框」（黑底/白底大矩形）当裁剪框或图元框，而 Corel
+        // 真正把照片 cover 铺进页面上那个独立的相框槽（家具协会楼体照、刘萍展架的
+        // 冰箱图和楼体图）。找到槽就改按槽落框、按原图比例裁切，旧外框形状隐藏。
+        if (f->kind == Fig::Image && !f->img.empty()) {
+            RectF box;
+            bool haveBox = false;
+            if (f->hasClip && f->clip.Width > 0 && f->clip.Height > 0) { box = f->clip; haveBox = true; }
+            else if (f->iw > 0 && f->ih > 0) { box = RectF(f->ix, f->iy, f->iw, f->ih); haveBox = true; }
+            RectF slotBox{};
+            const Fig* slot = haveBox ? findWhiteSlot(box, f, slotBox) : nullptr;
+            if (slot) {
+                const Fig* oldClipShape = f->hasClip ? clipShape : findClipShape(box);
+                effectiveClip = slotBox;
+                clipShape = slot;
+                if (oldClipShape) containerFigs.insert(oldClipShape);   // 旧外框是容器，不画
+                if (Bitmap* nb = DecodeCdrImage(f->img)) {
+                    const double nw = (double)nb->GetWidth(), nh = (double)nb->GetHeight();
+                    delete nb;
+                    if (nw > 0 && nh > 0) {
+                        const double sc = std::max((double)slotBox.Width / nw, (double)slotBox.Height / nh);
+                        const double dw = nw * sc, dh = nh * sc;
+                        slotDest = RectF((float)(slotBox.X + (slotBox.Width - dw) * 0.5),
+                                         (float)(slotBox.Y + (slotBox.Height - dh) * 0.5),
+                                         (float)dw, (float)dh);
+                        slotRedirect = true;
+                    }
+                }
+                if (getenv("CDR_DEBUG_CLIP"))
+                    fprintf(stderr, "img-slot: image bbox=(%.1f,%.1f %.1fx%.1f) -> slot=(%.1f,%.1f %.1fx%.1f) dest=(%.1f,%.1f %.1fx%.1f)\n",
+                            f->ix, f->iy, f->iw, f->ih, slotBox.X, slotBox.Y, slotBox.Width, slotBox.Height,
+                            slotDest.X, slotDest.Y, slotDest.Width, slotDest.Height);
+            }
         }
         bool clipped = f->hasClip || clipShape != nullptr;
         // orphan 段：内容已在页坐标里，只按容器形状裁，不走 cover 落框
