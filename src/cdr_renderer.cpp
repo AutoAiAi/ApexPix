@@ -1805,6 +1805,14 @@ private:
             if (GetEnvironmentVariableW(L"CDR_DEBUG", nullptr, 0) > 0)
                 fprintf(stderr, "cdr-opacity: %.4f\n", st.opacity);
         }
+        // 位图填充上的「几乎全透明」是 Corel 的十连叠影（软盘.cdr 里 #0~#11 是
+        // 12 张同图、尺寸递增 0.1pt、op 各 0.01）。按 1% 叠出来只有 11% 的可见度，
+        // 磁盘面整体发白；Corel 实际把它们按不透明画。位图填充 + op<5% 一律按不透明。
+        if (st.fill == 3 && st.opacity < 0.05f && !getenv("CDR_BMP_OP_NO")) {
+            st.opacity = 1.0f;
+            if (GetEnvironmentVariableW(L"CDR_DEBUG", nullptr, 0) > 0)
+                fprintf(stderr, "cdr-bmpfill: opacity forced to 1\n");
+        }
         // 填充透明度渐变（cdr:tr-start/end 是“透明度”，1 = 全透明）。
         // 注意这里不清零：这两个值是跟着样式（样式列表）走的，图元自己的
         // 属性里通常没有。真正生效范围由 DrawShapeFig 限成“渐变填充”，
@@ -2397,8 +2405,28 @@ void DrawTextFig(Graphics& g, const Fig& f, float widthLimit)
     float pitch = 0;
     if (f.th > 0 && visualLines > 0) {
         float p = f.th / (float)visualLines;
-        if (p >= maxSize * 0.85f && p <= maxSize * 1.6f) pitch = p;
-        else {
+        if (p >= maxSize * 1.05f && p <= maxSize * 1.6f) pitch = p;
+        else if (p >= maxSize * 0.85f && p < maxSize * 1.05f) {
+            // 框高/行数 < 1.05em：这是 libcdr 用「字号×行数」估出来的框（展厅施工两行
+            // 511.5pt 只给 972pt 高），不是 Corel 的真实行距。Corel 按字体自身行高排，
+            // 这里用替换字体量出来的行框高兜底，免得两行字叠在一起。
+            float h = 0;
+            if (!paras.empty() && !paras[0].empty() && !paras[0][0].runs.empty()) {
+                const TextRun& r = paras[0][0].runs[0];
+                int st = (r.bold ? FontStyleBold : 0) | (r.italic ? FontStyleItalic : 0);
+                Font fn(PickFamily(r.font), (REAL)r.size, st, UnitPixel);
+                StringFormat sf(StringFormat::GenericTypographic());
+                sf.SetFormatFlags(StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoClip);
+                RectF bb;
+                Matrix saved;
+                g.GetTransform(&saved);
+                g.ResetTransform();
+                g.MeasureString(r.text.c_str(), (INT)r.text.size(), &fn, PointF(0, 0), &sf, &bb);
+                g.SetTransform(&saved);
+                h = bb.Height;
+            }
+            pitch = (h > maxSize) ? h : maxSize * 1.3f;
+        } else {
             p = f.th / ((float)visualLines + 0.5f);
             if (p >= maxSize * 0.85f && p <= maxSize * 2.6f) pitch = p;
         }
@@ -3325,7 +3353,11 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         auto& v = painter.figs();
         const double pageArea = (double)pageR.Width * pageR.Height;
         auto pageCovering = [&](const Fig* f) {
+            // 带 clip 的位图是 libcdr 正常给出的 PowerClip 内容（例如房地产喜报里
+            // 铺满海报板的那张红黑旋风底图），已经摆在正确位置；把它沉底会被
+            // 同框的容器底板盖掉，整版白掉。
             return f && f->page == pageIndex && f->kind == Fig::Image && f->iw > 0 && f->ih > 0 &&
+                   !f->hasClip &&
                    (double)f->iw * f->ih >= pageArea * 0.85;
         };
         // 先看有没有这样的图：没有就一根手指都别动（早先直接在循环里搬，
@@ -3483,7 +3515,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                     lastBox = sb;
                 }
             }
-            if (last == SIZE_MAX) {
+            if (last == SIZE_MAX && !img->hasClip) {
                 // 反向情形：位图比某个版块大得多、且把这个版块整个包住 →
                 // 这张图就是该版块的内容，Corel 是把它按 cover 缩放铺进框里的。
                 // 房地产喜报：#284（3401×8834）在 Corel 里被铺进 2807×5092 的海报板，
@@ -3562,6 +3594,70 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             if (getenv("CDR_DEBUG"))
                 fprintf(stderr, "cdr-imgwall: %zu image(s) moved above big solid blocks\n",
                         movedImgs.size());
+        }
+    }
+
+    // ---- 同一张背景位图的两个「孪生底板」 ----
+    // 房地产喜报：红黑旋风底图只挂在第二张海报板上（libcdr 只吐出一份），第一张
+    // 海报板同尺寸、同渐变填充却什么内容都没有；Corel 里两张板都铺了这张底图。
+    // 判据：带 clip 的位图与紧邻在前、同框的实色/渐变板 P 同框；另有图形 Q 与 P
+    // 同宽同高、同一填充、没有被位图压住，且不在 P 原位 → 给 Q 复制一份同款位图。
+    if (!getenv("CDR_NO_TWIN_BG") && !getenv("CDR_IMG_WALL_NO")) {
+        auto& v = painter.figs();
+        auto shapeBox = [](const Fig* f, RectF& b) {
+            return f && f->kind == Fig::Shape && f->path.GetBounds(&b) == Ok && b.Width > 0 && b.Height > 0;
+        };
+        auto sameBox = [](const RectF& a, const RectF& b, float tol) {
+            return fabsf(a.X - b.X) <= tol && fabsf(a.Y - b.Y) <= tol &&
+                   fabsf(a.Width - b.Width) <= tol && fabsf(a.Height - b.Height) <= tol;
+        };
+        struct Ins { size_t at; std::unique_ptr<Fig> fig; };
+        std::vector<Ins> ins;
+        for (size_t i = 0; i < v.size(); ++i) {
+            auto* img = v[i].get();
+            if (!img || img->kind != Fig::Image || img->page != pageIndex) continue;
+            if (!img->hasClip || img->unit >= 0) continue;
+            const RectF ib(img->ix, img->iy, img->iw, img->ih);
+            if (ib.Width <= 0 || ib.Height <= 0) continue;
+            size_t pIdx = SIZE_MAX;
+            for (size_t k = i; k-- > 0 && i - k <= 4;) {
+                RectF sb;
+                if (!shapeBox(v[k].get(), sb)) continue;
+                if (sameBox(sb, ib, std::max(ib.Width, ib.Height) * 0.01f) && v[k]->st.fill != 0) { pIdx = k; break; }
+            }
+            if (pIdx == SIZE_MAX) continue;
+            const Style ps = v[pIdx]->st;
+            for (size_t q = 0; q < v.size() && ins.size() < 8; ++q) {
+                if (q == pIdx) continue;
+                auto* s = v[q].get();
+                RectF qb;
+                if (!shapeBox(s, qb)) continue;
+                if (s->st.fill != ps.fill || s->st.stroke != ps.stroke) continue;
+                if (fabsf(qb.Width - ib.Width) > 0.5f || fabsf(qb.Height - ib.Height) > 0.5f) continue;
+                if (s->st.stops.size() != ps.stops.size()) continue;
+                if (!s->st.stops.empty() &&
+                    (s->st.stops.front().col.GetValue() != ps.stops.front().col.GetValue() ||
+                     s->st.stops.back().col.GetValue() != ps.stops.back().col.GetValue())) continue;
+                bool covered = false;
+                for (size_t t = 0; t < v.size(); ++t) {
+                    auto* im2 = v[t].get();
+                    if (!im2 || im2->kind != Fig::Image) continue;
+                    RectF b2(im2->ix, im2->iy, im2->iw, im2->ih);
+                    if (sameBox(b2, qb, std::max(qb.Width, qb.Height) * 0.01f)) { covered = true; break; }
+                }
+                for (auto& done : ins) if (done.at == q) covered = true;
+                if (covered) continue;
+                std::unique_ptr<Fig> cl = CloneFig(img);
+                cl->ix = qb.X; cl->iy = qb.Y; cl->iw = qb.Width; cl->ih = qb.Height;
+                cl->clip = qb; cl->hasClip = true;
+                ins.push_back({q, std::move(cl)});
+                if (getenv("CDR_DEBUG"))
+                    fprintf(stderr, "cdr-twinbg: image #%zu cloned onto twin plate #%zu\n", i, q);
+            }
+        }
+        if (!ins.empty()) {
+            std::sort(ins.begin(), ins.end(), [](const Ins& a, const Ins& b) { return a.at > b.at; });
+            for (auto& it : ins) v.insert(v.begin() + (long)it.at + 1, std::move(it.fig));
         }
     }
 
