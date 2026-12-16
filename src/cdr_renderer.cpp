@@ -1124,6 +1124,8 @@ struct Fig
 
     // 水印盘：文件里排在最后、实际压在底层的大色块（不重排下标，绘制时先画）
     bool toBack = false;
+    // 压在底板上的半透明大水印：贴到底板之后、裁进底板轮廓、不透明度另算
+    const Fig* wmClip = nullptr;
 
     // 图元所属页面（解析缓存收集全部页面，渲染时按页过滤）
     int page = -1;
@@ -2385,17 +2387,28 @@ void DrawTextFig(Graphics& g, const Fig& f, float widthLimit)
                     std::wstring s;
                     for (auto& c : chars) s += c.first;
                     int st = (r.bold ? FontStyleBold : 0) | (r.italic ? FontStyleItalic : 0);
-                    Font fn(PickFamily(r.font), (REAL)r.size, st, UnitPixel);
                     StringFormat sf(StringFormat::GenericTypographic());
                     sf.SetFormatFlags(StringFormatFlagsMeasureTrailingSpaces |
                                       StringFormatFlagsNoClip);
+                    // 替换字体比原字体宽（Mistral → Arial），整串沿框长方向缩到框高内
+                    float fs = r.size;
                     RectF bb;
-                    g.MeasureString(s.c_str(), (INT)s.size(), &fn, PointF(0, 0), &sf, &bb);
+                    {
+                        Font f0(PickFamily(r.font), (REAL)fs, st, UnitPixel);
+                        g.MeasureString(s.c_str(), (INT)s.size(), &f0, PointF(0, 0), &sf, &bb);
+                        if (bb.Width > f.th && f.th > 0 && bb.Width > 0) {
+                            fs = r.size * (float)(f.th / bb.Width);
+                            Font f1(PickFamily(r.font), (REAL)fs, st, UnitPixel);
+                            g.MeasureString(s.c_str(), (INT)s.size(), &f1, PointF(0, 0), &sf, &bb);
+                        }
+                    }
+                    Font fn(PickFamily(r.font), (REAL)fs, st, UnitPixel);
                     SolidBrush br(r.color);
-                    // Corel 的竖排拉丁文：整串顺时针转 90°，从文本框右上角往下排，
-                    // 字身落在框右缘左侧，串长了就自然溢出框底（mingsu 那种）。
+                    // Corel 的竖排拉丁文：整串顺时针转 90°，占住框 (tx,ty,tw,th)。
+                    // 旋转前 (u,v) 画在 (x0 - v, y0 + u)：字身左缘 = x0 - bb.Y - bb.H，
+                    // 串顶 = y0 + bb.X，反解出 x0/y0 让墨迹正好落进框里。
                     Matrix m;
-                    m.Translate((REAL)(f.tx + f.tw), (REAL)(f.ty - bb.Height));
+                    m.Translate((REAL)(f.tx + f.tw + bb.Y), (REAL)(f.ty - bb.X));
                     m.Rotate(90.0f);
                     GraphicsState gs = g.Save();
                     g.MultiplyTransform(&m, MatrixOrderPrepend);
@@ -2420,6 +2433,21 @@ void DrawTextFig(Graphics& g, const Fig& f, float widthLimit)
                     SolidBrush br(r.color);
                     double x = f.tx + (f.tw - bb.Width) * 0.5;
                     double dy = y + (pitch - bb.Height) * 0.5;
+                    // 原字体（华康俪金黑一类）字宽不到 1em、字身收在文本框里；替换字体
+                    // 是方头方脑的雅黑，比框宽一截会压到旁边的竖排英文（mingsu）。
+                    // 宽了就在水平方向压回框宽，字高和格距不动。
+                    if (bb.Width > f.tw * 1.02f && f.tw > 0) {
+                        if (getenv("CDR_DEBUG_TEXT")) fprintf(stderr, "cdr-vert squeeze char=%s bbw=%.2f ftw=%.2f\n", std::string(c.first.begin(), c.first.end()).c_str(), bb.Width, f.tw);
+                        float sc = (float)(f.tw / bb.Width);
+                        Matrix m2;
+                        m2.Translate((REAL)(f.tx + f.tw * 0.5), 0);
+                        m2.Scale(sc, 1.0f);
+                        m2.Translate((REAL)(-f.tx - f.tw * 0.5), 0);
+                        GraphicsState gs = g.Save();
+                        g.MultiplyTransform(&m2, MatrixOrderPrepend);
+                        g.DrawString(c.first.c_str(), 1, &fn, PointF((REAL)x, (REAL)dy), &sf, &br);
+                        g.Restore(gs);
+                    } else
                     g.DrawString(c.first.c_str(), 1, &fn, PointF((REAL)x, (REAL)dy), &sf, &br);
                     y += pitch;
                 }
@@ -3775,8 +3803,35 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             if (wmFrom < vv.size()) {
                 vv[wmFrom]->toBack = true;
                 movedWm = 1;
+                // 若水印正好压在一块实色底板上（覆盖页面的深色面板），Corel 里它是
+                // 底板上的半透明大字母（约 5% 奶白），不是沉到页面最底被底板盖掉：
+                // 记下底板，绘制时排到底板之后、裁在底板轮廓内、给低透明度。
+                {
+                    auto* wf = vv[wmFrom].get();
+                    RectF wb;
+                    if (wf->path.GetBounds(&wb) == Ok && wb.Width > 0 && wb.Height > 0) {
+                        const REAL cx = wb.X + wb.Width * 0.5f, cy = wb.Y + wb.Height * 0.5f;
+                        const Fig* anchor = nullptr;
+                        RectF ab{};
+                        for (size_t k = wmFrom; k-- > 0;) {
+                            auto& a = vv[k];
+                            if (!a || a->page != pageIndex || a->kind != Fig::Shape) continue;
+                            if (a->st.fill != 1 || !a->st.stops.empty() || a->st.opacity < 0.9f) continue;
+                            if (a->path.GetBounds(&ab) != Ok || ab.Width <= 0 || ab.Height <= 0) continue;
+                            if ((REAL)ab.Width * ab.Height < pageArea * 0.03f) continue;
+                            if (cx < ab.X || cx > ab.X + ab.Width || cy < ab.Y || cy > ab.Y + ab.Height) continue;
+                            anchor = a.get();
+                            break;
+                        }
+                        if (anchor) {
+                            wf->wmClip = anchor;
+                            wf->st.opacity = 0.05f;
+                        }
+                    }
+                }
                 if (getenv("CDR_DEBUG"))
-                    fprintf(stderr, "cdr-watermark: shape #%zu flagged to back\n", wmFrom);
+                    fprintf(stderr, "cdr-watermark: shape #%zu flagged to back (anchor=%d, moved=%zu)\n",
+                            wmFrom, vv[wmFrom]->wmClip ? 1 : 0, movedWm);
             }
         }
     }
@@ -4576,13 +4631,25 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         if (!back.empty()) {
             std::vector<DFig> rest;
             rest.reserve(order.size());
+            std::vector<DFig> front, anchored;
+            for (auto& d : back) {
+                if (d.f && d.f->wmClip) anchored.push_back(d);
+                else front.push_back(d);
+            }
             for (auto& d : order) if (!(d.f && d.f->toBack)) rest.push_back(d);
-            int base = 0;
-            for (auto& d : back) d.idx = base++;
-            for (auto& d : rest) d.idx = base++;
             order.clear();
-            order.insert(order.end(), back.begin(), back.end());
+            order.insert(order.end(), front.begin(), front.end());
             order.insert(order.end(), rest.begin(), rest.end());
+            // 压在底板上的水印：紧跟在它的底板后面（底板 → 水印 → 其余内容）
+            for (auto& d : anchored) {
+                size_t pos = order.size();
+                for (size_t i = 0; i < order.size(); ++i)
+                    if (order[i].f == d.f->wmClip) { pos = i + 1; break; }
+                if (pos == order.size()) pos = 0;
+                order.insert(order.begin() + pos, d);
+            }
+            int base = 0;
+            for (auto& d : order) d.idx = base++;
         }
     }
     // ---------------------------------------------------------------- 拼块占位灰
@@ -5013,6 +5080,33 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         order.insert(order.end(), C.begin(), C.end());
     }
 
+    // 预扫：被 libcdr 错配成「黑色外框」的裁剪图，若框内有白底相框槽，外框只是
+    // 容器，不参与绘制（外框排在图片前面，必须画之前就认出来）
+    for (auto& d : order) {
+        const Fig* f = d.f;
+        if (!f || f->page != pageIndex || f->kind != Fig::Image || !f->hasClip) continue;
+        if (f->img.empty() || f->clip.Width <= 0 || f->clip.Height <= 0) continue;
+        if (const Fig* cs = findClipShape(f->clip)) {
+            const double ca = (double)f->clip.Width * (double)f->clip.Height;
+            for (auto& s : painter.figs()) {
+                if (s->page != pageIndex || s->kind != Fig::Shape || s->hasClip || s->unit >= 0) continue;
+                if (s->st.stroke != 0 || s->st.opacity < 0.9f || s->st.fill != 1 || !s->st.stops.empty()) continue;
+                const Color sc = s->st.fillColor;
+                if (sc.GetRed() < 240 || sc.GetGreen() < 240 || sc.GetBlue() < 240) continue;
+                RectF bb;
+                if (s->path.GetBounds(&bb) != Ok || bb.Width <= 0 || bb.Height <= 0) continue;
+                const float tol = 2.0f;
+                if (bb.X < f->clip.X - tol || bb.Y < f->clip.Y - tol ||
+                    bb.X + bb.Width > f->clip.X + f->clip.Width + tol ||
+                    bb.Y + bb.Height > f->clip.Y + f->clip.Height + tol) continue;
+                const double ba = (double)bb.Width * (double)bb.Height;
+                if (ba < ca * 0.3 || ba > ca * 0.95) continue;
+                containerFigs.insert(cs);
+                break;
+            }
+        }
+    }
+
     for (auto& d : order) {
         const Fig* f = d.f;
         if (f->page != pageIndex) continue;
@@ -5035,9 +5129,59 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         // “把图片放进框”的老做法），按容器形状裁一刀，否则图片四角会糊出框外
         RectF effectiveClip;
         const Fig* clipShape = nullptr;
+        bool slotRedirect = false;
+        RectF slotDest{};
         if (f->hasClip) {
             effectiveClip = f->clip;
             clipShape = findClipShape(f->clip);
+            const Fig* oldClipShape = clipShape;
+            // libcdr 有时把「PowerClip 外框」（黑色矩形）当裁剪框，而 Corel 真正把
+            // 照片铺进页面上那个白底相框（家具协会楼体照：黑框 472x265，真实照片槽
+            // 是白底 397.5x187.1）。裁剪框里若有比它小一截的白底实色矩形，就改按
+            // 那个槽落框（图片 cover 进槽、裁在槽内）。
+            if (f->kind == Fig::Image && f->img.size() > 0 && effectiveClip.Width > 0 && effectiveClip.Height > 0) {
+                const Fig* slot = nullptr;
+                RectF slotBox{};
+                double bestA = 0;
+                const double clipArea = (double)effectiveClip.Width * (double)effectiveClip.Height;
+                for (auto& s : painter.figs()) {
+                    if (s->page != pageIndex || s->kind != Fig::Shape || s->hasClip || s->unit >= 0) continue;
+                    if (s->st.stroke != 0 || s->st.opacity < 0.9f || s->st.fill != 1 || !s->st.stops.empty()) continue;
+                    const Color sc = s->st.fillColor;
+                    if (sc.GetRed() < 240 || sc.GetGreen() < 240 || sc.GetBlue() < 240) continue;
+                    RectF bb;
+                    if (s->path.GetBounds(&bb) != Ok || bb.Width <= 0 || bb.Height <= 0) continue;
+                    const float tol = 2.0f;
+                    if (bb.X < effectiveClip.X - tol || bb.Y < effectiveClip.Y - tol ||
+                        bb.X + bb.Width > effectiveClip.X + effectiveClip.Width + tol ||
+                        bb.Y + bb.Height > effectiveClip.Y + effectiveClip.Height + tol) continue;
+                    const double ba = (double)bb.Width * (double)bb.Height;
+                    if (ba < clipArea * 0.3 || ba > clipArea * 0.95) continue;
+                    if (ba > bestA) { bestA = ba; slot = s.get(); slotBox = bb; }
+                }
+                if (slot) {
+                    effectiveClip = slotBox;
+                    clipShape = slot;
+                    if (oldClipShape) containerFigs.insert(oldClipShape);   // 旧黑框是容器，不画
+                    // 照片按原始比例 cover 进槽：算出实际画布矩形，交给 DrawImageClippedAt
+                    if (Bitmap* nb = DecodeCdrImage(f->img)) {
+                        const double nw = (double)nb->GetWidth(), nh = (double)nb->GetHeight();
+                        delete nb;
+                        if (nw > 0 && nh > 0) {
+                            const double sc = std::max((double)slotBox.Width / nw, (double)slotBox.Height / nh);
+                            const double dw = nw * sc, dh = nh * sc;
+                            slotDest = RectF((float)(slotBox.X + (slotBox.Width - dw) * 0.5),
+                                             (float)(slotBox.Y + (slotBox.Height - dh) * 0.5),
+                                             (float)dw, (float)dh);
+                            slotRedirect = true;
+                        }
+                    }
+                    if (getenv("CDR_DEBUG_CLIP"))
+                        fprintf(stderr, "img-slot: image bbox=(%.1f,%.1f %.1fx%.1f) -> slot=(%.1f,%.1f %.1fx%.1f) dest=(%.1f,%.1f %.1fx%.1f)\n",
+                                f->ix, f->iy, f->iw, f->ih, slotBox.X, slotBox.Y, slotBox.Width, slotBox.Height,
+                                slotDest.X, slotDest.Y, slotDest.Width, slotDest.Height);
+                }
+            }
         } else if (f->kind == Fig::Image && f->iw > 0 && f->ih > 0) {
             RectF ib(f->ix, f->iy, f->iw, f->ih);
             clipShape = findClipShape(ib);
@@ -5120,8 +5264,17 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                     f->unit, f->kind == Fig::Shape ? 's' : f->kind == Fig::Image ? 'i' : 't',
                     f->hasClip ? 1 : 0, unitAsIs[f->unit] ? 1 : 0, inUnit ? 1 : 0,
                     unitR.X, unitR.Y, unitR.Width, unitR.Height);
-        GraphicsState gs = (clipped || f->hasXf || inUnit) ? g.Save() : GraphicsState();
+        GraphicsState gs = (clipped || f->hasXf || inUnit || f->wmClip) ? g.Save() : GraphicsState();
         const bool unitImage = (inUnit && f->kind == Fig::Image);
+        if (f->wmClip) {
+            // 半透明大水印裁在底板轮廓内（Corel 里它不出底板边）
+            GraphicsPath* wp = const_cast<Fig*>(f->wmClip)->path.Clone();
+            if (wp) {
+                wp->SetFillMode(FillModeWinding);
+                g.SetClip(wp, CombineModeIntersect);
+                delete wp;
+            }
+        }
         if (inUnit && !unitImage) {
             g.SetClip(unitR, CombineModeIntersect);
         } else if (!inUnit && clipped) {
@@ -5162,7 +5315,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                                 f->unit, f->ix, f->iy, f->iw, f->ih, unitS, dest.X, dest.Y,
                                 dest.Width, dest.Height, unitR.X, unitR.Y, unitR.Width, unitR.Height);
                     DrawImageClippedAt(g, *f, dest, unitR);
-                } else if (clipped && effectiveClip.Width > 0 && effectiveClip.Height > 0)
+                } else if (slotRedirect)
+                    DrawImageClippedAt(g, *f, slotDest, effectiveClip);
+                else if (clipped && effectiveClip.Width > 0 && effectiveClip.Height > 0)
                     DrawImageCoverClipped(g, *f, effectiveClip);
                 else
                     DrawImageFig(g, *f);
@@ -5178,7 +5333,7 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 break;
             case Fig::Text: DrawTextFig(g, *f, textWidthLimit(*f)); break;
         }
-        if (clipped || f->hasXf || inUnit) g.Restore(gs);
+        if (clipped || f->hasXf || inUnit || f->wmClip) g.Restore(gs);
     }
     // 白色相框「整页快照逐框贴」试过：Corel 的每个格子是同一幅画的不同取景/缩放，
     // 逐框贴同一张整页快照会把 16 格贴成一模一样的小图（暗恋天使 26.5 -> 32.4），
