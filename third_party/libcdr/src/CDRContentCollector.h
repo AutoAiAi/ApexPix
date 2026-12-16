@@ -163,6 +163,7 @@ private:
   bool m_lastPushedStack; // 最近一次入队的图元进了 stack 还是 queue（CDR_XF_RETRO 用）
 
   // PowerClip direct drawing (CDRParserState::m_clptDirect), see above.
+  int m_fillBigImage = 0;
   bool m_vectCanvasSet;
   CDRBox m_vectCanvas;
   unsigned m_clptAssignedPage;

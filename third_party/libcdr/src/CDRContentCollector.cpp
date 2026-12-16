@@ -869,6 +869,8 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
 
     propList.insert("librevenge:mime-type", "image/bmp");
     propList.insert("office:binary-data", m_currentImage.getImage());
+    if (m_outputElementsStack == &m_fillOutputElementsStack && m_currentImage.getImage().size() > 8000000u && fabs(m_currentImage.m_x2 - m_currentImage.m_x1) < 0.05 && fabs(m_currentImage.m_y2 - m_currentImage.m_y1) < 0.05)
+      ++m_fillBigImage;
     outputElement.addGraphicObject(propList);
   }
   if (m_currentText && !m_currentText->empty())
@@ -1186,6 +1188,7 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
                     (int)unit.hasClip);
           m_clptDeferred[m_clptAssignedPage].push_back(std::move(unit));
         }
+        m_fillBigImage = 0;
         m_spnd = 0;
       }
     }
@@ -1306,7 +1309,30 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
       fprintf(stderr, "[orphan] close level=%u spnd=%u stack=%lu queue=%lu direct=%d\n", level,
               m_spnd, (unsigned long)m_fillOutputElementsStack.size(),
               (unsigned long)m_fillOutputElementsQueue.size(), (int)m_ps.m_clptDirect);
-    if (!getenv("CDR_ORPHAN_OFF") && !m_ps.m_clptDirect && !m_ps.m_clptDryRun &&
+    if (m_ps.m_clptDirect && !m_ps.m_clptDryRun && m_fillBigImage == 1 && !getenv("CDR_ORPHAN_DIRECT_OFF") &&
+        (!m_fillOutputElementsStack.empty() || !m_fillOutputElementsQueue.empty()))
+    {
+      // 直接绘制模式下，不属于任何 PowerClip 段的流内容（例如刘萍展架左栏顶部
+      // 那张场景大图：记录里的框是 (0.01,0.00) 单位框，真实落位靠变换给）以前
+      // 原地丢弃。这里按原绘制顺序挂回页面内容，让它们补到页面上。
+      std::vector<CDROutputElementList> lists;
+      while (!m_fillOutputElementsStack.empty())
+      {
+        lists.push_back(m_fillOutputElementsStack.top());
+        m_fillOutputElementsStack.pop();
+      }
+      while (!m_fillOutputElementsQueue.empty())
+      {
+        lists.push_back(m_fillOutputElementsQueue.front());
+        m_fillOutputElementsQueue.pop();
+      }
+      if (getenv("CDR_DEBUG_VECT"))
+        fprintf(stderr, "[orphan] direct flush lists=%lu\n", (unsigned long)lists.size());
+      for (auto &lst : lists)
+        m_contentOutputElementsQueue.push(lst);
+      m_fillBigImage = 0;
+    }
+    else if (!getenv("CDR_ORPHAN_OFF") && !m_ps.m_clptDirect && !m_ps.m_clptDryRun &&
         (!m_fillOutputElementsStack.empty() || !m_fillOutputElementsQueue.empty()))
     {
       static unsigned sOrphanId = 0x40000000u;

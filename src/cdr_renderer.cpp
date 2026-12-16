@@ -1126,6 +1126,9 @@ struct Fig
     bool toBack = false;
     // 压在底板上的半透明大水印：贴到底板之后、裁进底板轮廓、不透明度另算
     const Fig* wmClip = nullptr;
+    // 被整块底板压暗的图（刘萍展架左栏顶部场景图）：画完按底板色叠一层半透明
+    float heroDim = 0.0f;
+    float heroCr = 0, heroCg = 0, heroCb = 0;
 
     // 图元所属页面（解析缓存收集全部页面，渲染时按页过滤）
     int page = -1;
@@ -3873,6 +3876,44 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             fprintf(stderr, "cdr-imgclip: %zu image(s) clipped to a bare path\n", clipped);
     }
 
+    // 半截盖在柱形底板上的无裁剪位图（刘萍展架左栏顶部的场景大图：照片顶边
+    // 与底板顶边齐平、左右比底板宽出一截，Corel 里是 PowerClip 进底板的）。
+    // libcdr 在 direct 模式把它的落框丢了，这里按「顶边贴齐、横向溢出」认出来，
+    // 裁到底板矩形里。
+    for (auto& img : painter.figs()) {
+        if (img->page != pageIndex || img->kind != Fig::Image) continue;
+        if (img->hasClip || img->unit >= 0) continue;
+        if (img->iw <= 0 || img->ih <= 0) continue;
+        RectF ib(img->ix, img->iy, img->iw, img->ih);
+        for (auto& s : painter.figs()) {
+            if (s->page != pageIndex || s->kind != Fig::Shape || s->unit >= 0) continue;
+            if (s->hasClip || s->st.fill == 0 || s->st.opacity < 0.5f) continue;
+            if (s->path.GetPointCount() > 24) continue;
+            RectF sb;
+            if (s->path.GetBounds(&sb) != Ok) continue;
+            if (sb.Width <= 0 || sb.Height <= 0) continue;
+            // 底板比图窄、顶边（或底边）贴齐，图横向明显溢出底板
+            if (sb.Width >= ib.Width * 0.98) continue;
+            if (ib.Width - sb.Width < sb.Width * 0.10) continue;
+            // 图横向跨出底板两侧，且底板明显比图高（图只是压在底板顶部一截）
+            if (ib.X > sb.X + 1.0 || ib.X + ib.Width < sb.X + sb.Width - 1.0) continue;
+            if (sb.Height < ib.Height * 1.5) continue;
+            const double dt = std::fabs(ib.Y - sb.Y);
+            const double db = std::fabs((ib.Y + ib.Height) - (sb.Y + sb.Height));
+            if (dt > sb.Height * 0.02 && db > sb.Height * 0.02) continue;
+            RectF ic(0, 0, 0, 0);
+            if (!RectF::Intersect(ic, ib, sb)) continue;
+            if ((double)ic.Width * ic.Height < (double)sb.Width * sb.Height * 0.2) continue;
+            img->clip = ic;
+            img->hasClip = true;
+            img->heroDim = 0.72f;
+            img->heroCr = (float)s->st.fillColor.GetRed();
+            img->heroCg = (float)s->st.fillColor.GetGreen();
+            img->heroCb = (float)s->st.fillColor.GetBlue();
+            break;
+        }
+    }
+
     // 实体内容（非文本）的包围盒。文本框 libcdr 常给得比实际文字大得多
     // （一个 553pt 的框实际文字只占面板宽），先把实体内容框出来，
     // 文本框只按它与实体内容的交集参与取景，避免空框撑宽画面。
@@ -5328,10 +5369,17 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                     DrawImageClippedAt(g, *f, dest, unitR);
                 } else if (slotRedirect)
                     DrawImageClippedAt(g, *f, slotDest, effectiveClip);
+                else if (f->heroDim > 0.0f)
+                    DrawImageClippedAt(g, *f, RectF(f->ix, f->iy, f->iw, f->ih), effectiveClip);
                 else if (clipped && effectiveClip.Width > 0 && effectiveClip.Height > 0)
                     DrawImageCoverClipped(g, *f, effectiveClip);
                 else
                     DrawImageFig(g, *f);
+                if (f->heroDim > 0.0f && effectiveClip.Width > 0 && effectiveClip.Height > 0) {
+                    SolidBrush dim(Color((BYTE)(255 * f->heroDim), (BYTE)f->heroCr,
+                                         (BYTE)f->heroCg, (BYTE)f->heroCb));
+                    g.FillRectangle(&dim, effectiveClip);
+                }
                 if (getenv("CDR_DEBUG_CLIP")) {
                     RectF d = CoverIntoClip(f->ix, f->iy, f->iw, f->ih, effectiveClip);
                     fprintf(stderr,
