@@ -1007,6 +1007,81 @@ static std::wstring RepairUtf16SwapMojibake(const std::wstring& w)
     return out;
 }
 
+// 又一种：UTF-16LE 字节被直接当成 GBK 双字节解了（没有对调）。
+// 例：「巴斯」UTF-16LE = F4 5D AF 65 → GBK 读作「鬩痚」。
+// 只在「原文是rare字（GBK 扩展区，不在 GB2312 一级字库）、解出来是 GB2312
+// 一级常用字」时替换，避免把正常汉字误改。
+static bool GbkIsLevel1(unsigned short u)
+{
+    if (u < 0x80) return true;
+    BOOL used = FALSE;
+    char b[4] = {0};
+    int n = WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, (LPCWCH)&u, 1, b, 4, nullptr, &used);
+    if (n != 2 || used) return false;
+    const unsigned char l = (unsigned char)b[0], t = (unsigned char)b[1];
+    return l >= 0xB0 && l <= 0xD7 && t >= 0xA1 && t <= 0xFE;
+}
+
+static std::wstring RepairGbkWideAsUtf16(const std::wstring& w)
+{
+    if (w.empty()) return w;
+    std::wstring out;
+    out.reserve(w.size());
+    bool changed = false;
+    size_t i = 0;
+    while (i < w.size())
+    {
+        // 收集一段「罕见汉字」连续段
+        size_t j = i;
+        std::string bytes;
+        while (j < w.size() && (unsigned)w[j] >= 0x80)
+        {
+            BOOL used = FALSE;
+            char b[4] = {0};
+            int n = WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, &w[j], 1, b, 4, nullptr, &used);
+            if (n != 2 || used) break;
+            const unsigned short cu = (unsigned short)w[j];
+            if (GbkIsLevel1(cu)) break;   // 常用字，不是这种乱码字节
+            bytes.push_back(b[0]);
+            bytes.push_back(b[1]);
+            ++j;
+        }
+        if (bytes.size() >= 4 && bytes.size() % 4 == 0)
+        {
+            std::wstring dec;
+            bool ok = true;
+            for (size_t k = 0; k < bytes.size(); k += 4)
+            {
+                const unsigned short u1 = (unsigned short)((unsigned char)bytes[k] |
+                                                           ((unsigned)(unsigned char)bytes[k + 1] << 8));
+                const unsigned short u2 = (unsigned short)((unsigned char)bytes[k + 2] |
+                                                           ((unsigned)(unsigned char)bytes[k + 3] << 8));
+                if (!GbkIsLevel1(u1) || !GbkIsLevel1(u2) ||
+                    (u1 < 0x80) != (u2 < 0x80) || u1 < 0x80)
+                {
+                    ok = false;
+                    break;
+                }
+                dec.push_back((wchar_t)u1);
+                dec.push_back((wchar_t)u2);
+            }
+            if (ok && !dec.empty())
+            {
+                out += dec;
+                changed = true;
+                i = j;
+                continue;
+            }
+        }
+        out.push_back(w[i]);
+        ++i;
+    }
+    if (!changed) return w;
+    if (getenv("CDR_DEBUG_TEXT"))
+        fwprintf(stderr, L"[text] repair gbk-wide: %ls -> %ls\n", w.c_str(), out.c_str());
+    return out;
+}
+
 std::string WideToUtf8(const std::wstring& w)
 {
     if (w.empty()) return std::string();
@@ -1601,7 +1676,7 @@ public:
     {
         if (!active_) return;
         TextRun r = span_;
-        r.text = RepairUtf16SwapMojibake(RepairDbcsMojibake(Utf8ToWide(t.cstr())));
+        r.text = RepairGbkWideAsUtf16(RepairUtf16SwapMojibake(RepairDbcsMojibake(Utf8ToWide(t.cstr()))));
         if (!r.text.empty()) cur_.runs.push_back(r);
     }
     void insertSpace() override
@@ -2074,6 +2149,28 @@ private:
 
     void FlushLine()
     {
+        // 乱码修复按行做：libcdr 有时把「巴斯」这类双字节乱码拆成单字 run，
+        // 单个 run 看不出成对关系。整行同样式时合并后统一修一次。
+        if (cur_.runs.size() > 1) {
+            std::wstring joined;
+            bool same = true;
+            for (auto& r : cur_.runs) joined += r.text;
+            for (size_t i = 1; i < cur_.runs.size(); ++i) {
+                const TextRun& a = cur_.runs[0];
+                const TextRun& b = cur_.runs[i];
+                if (a.font != b.font || a.size != b.size || a.bold != b.bold ||
+                    a.italic != b.italic || a.color.GetA() != b.color.GetA() ||
+                    a.color.GetR() != b.color.GetR() || a.color.GetG() != b.color.GetG() ||
+                    a.color.GetB() != b.color.GetB()) { same = false; break; }
+            }
+            if (same) {
+                std::wstring fixed = RepairGbkWideAsUtf16(RepairUtf16SwapMojibake(joined));
+                if (fixed != joined) {
+                    cur_.runs.resize(1);
+                    cur_.runs[0].text = fixed;
+                }
+            }
+        }
         if (!cur_.runs.empty()) lines_.push_back(cur_);
         cur_ = TextLine();
     }
