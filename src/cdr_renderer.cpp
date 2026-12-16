@@ -960,6 +960,53 @@ static std::wstring RepairDbcsMojibake(const std::wstring& w)
     return out;
 }
 
+// 另一种乱码：CDR 里 UTF-16LE 的字节被两两对调后当 GBK 双字节解了。
+// 例：「设计」UTF-16LE = BE 8B A1 8B → 对调 → 8B BE 8B A1 = GBK「嬀嫛」。
+// 只在「非 ASCII 全是 CJK 汉字、且反推回来全是干净的 CJK/ASCII」时才替换。
+static std::wstring RepairUtf16SwapMojibake(const std::wstring& w)
+{
+    bool anyCjk = false;
+    for (size_t i = 0; i < w.size(); ++i)
+    {
+        const unsigned cp = (unsigned)w[i];
+        if (cp < 0x80) continue;
+        if (cp >= 0x4E00 && cp <= 0x9FFF) { anyCjk = true; continue; }
+        return w;
+    }
+    if (!anyCjk) return w;
+    // 逐字按 936 编回字节（任何一个编不出来就放弃）
+    std::string bytes;
+    bytes.reserve(w.size() * 2);
+    for (size_t i = 0; i < w.size(); ++i)
+    {
+        const wchar_t ch = w[i];
+        if ((unsigned)ch < 0x80) { bytes.push_back((char)ch); continue; }
+        BOOL used = FALSE;
+        char buf[4] = {0};
+        int n = WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, &ch, 1, buf, sizeof(buf), nullptr, &used);
+        if (n != 2 || used) return w;
+        bytes.push_back(buf[0]);
+        bytes.push_back(buf[1]);
+    }
+    if (bytes.size() % 2) return w;
+    std::wstring out;
+    out.reserve(bytes.size() / 2);
+    for (size_t i = 0; i < bytes.size(); i += 2)
+    {
+        const wchar_t u = (wchar_t)((unsigned char)bytes[i ^ 1] | ((unsigned)(unsigned char)bytes[i] << 8));
+        const unsigned cp = (unsigned)u;
+        // 只接受 ASCII / CJK 汉字 / 全角标点，其它（韩文、私用区、控制符）判失败
+        if (cp == 0x20 || (cp >= 0x21 && cp <= 0x7E) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
+            (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFFEF))
+            out.push_back(u);
+        else
+            return w;
+    }
+    if (getenv("CDR_DEBUG_TEXT"))
+        fwprintf(stderr, L"[text] repair utf16swap: %ls -> %ls\n", w.c_str(), out.c_str());
+    return out;
+}
+
 std::string WideToUtf8(const std::wstring& w)
 {
     if (w.empty()) return std::string();
@@ -1549,7 +1596,7 @@ public:
     {
         if (!active_) return;
         TextRun r = span_;
-        r.text = RepairDbcsMojibake(Utf8ToWide(t.cstr()));
+        r.text = RepairUtf16SwapMojibake(RepairDbcsMojibake(Utf8ToWide(t.cstr())));
         if (!r.text.empty()) cur_.runs.push_back(r);
     }
     void insertSpace() override
