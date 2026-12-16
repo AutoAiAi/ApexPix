@@ -3973,6 +3973,61 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             fprintf(stderr, "cdr-imgclip: %zu image(s) clipped to a bare path\n", clipped);
     }
 
+    // 底板位图（房地产喜报两块海报板）：Corel 里红黑漩涡位图是 PowerClip 进一个
+    // 比它大一圈的无填充矩形框（47.2×94.5in）的，框内再叠深灰板、标题条与格子。
+    // libcdr 只把位图落成 39×70.7in 并排在深灰板之后，导致漩涡只从格缝露出、
+    // 板四周没有底图。识别：位图完全落在某个更宽更高的无填充 shape 框内，就把
+    // 位图铺满该框，并沉到白底之后、其余图元之前（让深灰板盖住框内中部）。
+    if (!getenv("CDR_FRAMEBG_NO")) {
+        auto& v = painter.figs();
+        Fig* whiteBg = nullptr;
+        REAL bestArea = 0;
+        for (auto& f : v) {
+            if (!f || f->page != pageIndex || f->kind != Fig::Shape || f->unit >= 0) continue;
+            if (f->st.fill == 0) continue;
+            const Color& c = f->st.fillColor;
+            if (c.GetRed() < 250 || c.GetGreen() < 250 || c.GetBlue() < 250) continue;
+            RectF b;
+            if (f->path.GetBounds(&b) != Ok) continue;
+            const REAL ar = b.Width * b.Height;
+            if (ar > bestArea) { bestArea = ar; whiteBg = f.get(); }
+        }
+        int framed = 0;
+        for (auto& img : v) {
+            if (!img || img->page != pageIndex || img->kind != Fig::Image || img->unit >= 0) continue;
+            if (img->iw <= 0 || img->ih <= 0) continue;
+            if (img->hasClip) {
+                const REAL dx = std::fabs(img->clip.X - img->ix);
+                const REAL dy = std::fabs(img->clip.Y - img->iy);
+                const REAL dw = std::fabs(img->clip.Width - img->iw);
+                const REAL dh = std::fabs(img->clip.Height - img->ih);
+                if (dx + dy + dw + dh > 2.0f) continue;
+            }
+            const RectF ib(img->ix, img->iy, img->iw, img->ih);
+            for (auto& s : v) {
+                if (!s || s == img || s->page != pageIndex || s->kind != Fig::Shape || s->unit >= 0) continue;
+                if (s->st.fill != 0 || s->st.stroke != 0) continue;
+                RectF sb;
+                if (s->path.GetBounds(&sb) != Ok || sb.Width <= 0 || sb.Height <= 0) continue;
+                if (sb.Width < ib.Width * 1.10f || sb.Height < ib.Height * 1.20f) continue;
+                const REAL tol = 2.0f;
+                if (sb.X > ib.X + tol || sb.Y > ib.Y + tol) continue;
+                if (sb.X + sb.Width < ib.X + ib.Width - tol) continue;
+                if (sb.Y + sb.Height < ib.Y + ib.Height - tol) continue;
+                img->ix = sb.X; img->iy = sb.Y;
+                img->iw = sb.Width; img->ih = sb.Height;
+                img->clip = sb;
+                img->hasClip = true;
+                img->toBack = true;
+                img->wmClip = whiteBg;
+                ++framed;
+                break;
+            }
+        }
+        if (framed && getenv("CDR_DEBUG"))
+            fprintf(stderr, "cdr-framebg: %d image(s) expanded to PowerClip frame\n", framed);
+    }
+
     // 半截盖在柱形底板上的无裁剪位图（刘萍展架左栏顶部的场景大图：照片顶边
     // 与底板顶边齐平、左右比底板宽出一截，Corel 里是 PowerClip 进底板的）。
     // libcdr 在 direct 模式把它的落框丢了，这里按「顶边贴齐、横向溢出」认出来，
