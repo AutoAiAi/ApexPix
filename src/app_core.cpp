@@ -758,8 +758,8 @@ namespace {
 const wchar_t* const kAiPhotoUrl = L"https://github.com/autoaiai/AiPhoto/releases/latest";
 
 // 「设置 → 关于」里的官网 / 交流群入口（正式地址定了直接改这两行）
-const wchar_t* const kXpicSiteUrl = L"https://github.com/AutoAiAi/ApexPix";
-const wchar_t* const kXpicSiteText = L"https://github.com/AutoAiAi/ApexPix";
+const wchar_t* const kXpicSiteUrl = L"https://autoaiai.com/apexpix/";
+const wchar_t* const kXpicSiteText = L"https://autoaiai.com/apexpix/";
 const wchar_t* const kXpicGroupUrl = L"https://github.com/AutoAiAi/ApexPix/issues";
 const wchar_t* const kXpicGroupText = L"问题反馈与功能建议：https://github.com/AutoAiAi/ApexPix/issues";
 

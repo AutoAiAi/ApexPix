@@ -4,7 +4,9 @@
 #define MyAppName "3A 全能看图王"
 #define MyAppVersion "1.0.1"
 #define MyAppPublisher "ApexPix"
-#define MyAppURL "https://github.com/AutoAiAi/ApexPix"
+#define MyAppURL "https://autoaiai.com/apexpix/"
+#define MyAppSupportURL "https://github.com/AutoAiAi/ApexPix/issues"
+#define MyAppUpdatesURL "https://github.com/AutoAiAi/ApexPix/releases"
 #define MyAppExeName "ApexPix.exe"
 
 [Setup]
@@ -14,8 +16,8 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
-AppSupportURL={#MyAppURL}/issues
-AppUpdatesURL={#MyAppURL}/releases
+AppSupportURL={#MyAppSupportURL}
+AppUpdatesURL={#MyAppUpdatesURL}
 DefaultDirName={autopf}\ApexPix
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
