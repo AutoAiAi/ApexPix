@@ -1353,7 +1353,7 @@ void ViewerApp::PaintInfoPanel(Graphics& g) {
 void ViewerApp::PaintAbout(Graphics& g) {
     if (!aboutOpen_) return;
 
-    SolidBrush dim(Color(155, 6, 8, 11));
+    SolidBrush dim(Color(148, 6, 8, 11));
     g.FillRectangle(&dim, 0.0f, 0.0f, (REAL)W_, (REAL)H_);
 
     RectF card((REAL)rcAboutCard_.left, (REAL)rcAboutCard_.top,
@@ -1363,9 +1363,9 @@ void ViewerApp::PaintAbout(Graphics& g) {
         FillRR(g, RectF(card.X - i * 2.0f, card.Y - i * 2.0f + SF(6), card.Width + i * 4.0f,
                         card.Height + i * 4.0f),
                SF(14), Color((BYTE)(10 + i * 6), 0, 0, 0));
-    FillRR(g, card, SF(12), Color(255, 22, 26, 34));
+    FillRR(g, card, SF(12), UI::Col(UI::kPanel));
     StrokeRR(g, RectF(card.X + 0.5f, card.Y + 0.5f, card.Width - 1.0f, card.Height - 1.0f), SF(12),
-             Color(255, 58, 68, 84), 1.0f);
+             UI::Col(UI::kBorder), 1.0f);
 
     Gdiplus::Font fTitle(family_, 25.0f * ui_, FontStyleBold, UnitPixel);
     Gdiplus::Font fSub(family_, 12.5f * ui_, FontStyleRegular, UnitPixel);
@@ -1374,19 +1374,19 @@ void ViewerApp::PaintAbout(Graphics& g) {
     Gdiplus::Font fSmall(family_, 11.5f * ui_, FontStyleRegular, UnitPixel);
     Gdiplus::Font fBtn(family_, 12.5f * ui_, FontStyleRegular, UnitPixel);
 
-    const Color kAccent(255, 94, 203, 146);
-    const Color kText(255, 222, 228, 238);
-    const Color kDim(255, 150, 160, 176);
+    const Color kAccent = UI::Col(UI::kAccent);
+    const Color kText = UI::Col(UI::kText);
+    const Color kDim = UI::Col(UI::kTextDim);
     const float x = card.X + SF(24);
     const float right = card.X + card.Width - SF(24);
     const float y = card.Y;
 
     // 标题与副标题
     Text(g, L"3A 全能看图王", &fTitle, RectF(x, y + SF(16), right - x, SF(38)),
-         Color(255, 240, 244, 250), 0, false);
+         UI::Col(UI::kText), 0, false);
     Text(g, std::wstring(L"ApexPix · v") + Upd::CurrentVersion() + L" · 图片 · CDR · AI · PDF",
          &fSub, RectF(x, y + SF(55), right - x, SF(23)), kDim, 0, false);
-    Pen line(Color(255, 46, 54, 68), 1.0f);
+    Pen line(UI::Col(UI::kBorder), 1.0f);
     g.DrawLine(&line, x, y + SF(88), right, y + SF(88));
 
     // 软件更新
@@ -1411,11 +1411,11 @@ void ViewerApp::PaintAbout(Graphics& g) {
         RectF r((REAL)rr.left, (REAL)rr.top, (REAL)(rr.right - rr.left), (REAL)(rr.bottom - rr.top));
         bool hov = aboutHover_ == id;
         bool press = aboutPress_ == id;
-        const Color normal(255, 44, 52, 66), hover(255, 62, 73, 93), edge(255, 72, 84, 104);
-        FillRR(g, r, SF(5), press ? kAccent : (hov ? hover : normal));
+        FillRR(g, r, SF(5), press ? UI::Col(UI::kAccent)
+                                  : (hov ? UI::Col(UI::kPressed) : UI::Col(UI::kHover)));
         StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(5),
-                 press ? kAccent : edge, 1.0f);
-        Text(g, label, &fBtn, r, press ? Color(255, 14, 22, 18) : Color(255, 236, 241, 248), 1);
+                 press ? UI::Col(UI::kAccent) : UI::Col(UI::kBorder), 1.0f);
+        Text(g, label, &fBtn, r, press ? Color(255, 255, 255, 255) : UI::Col(UI::kText), 1);
     };
     button(rcAboutCheck_, L"检查更新", 2);
     button(rcAboutSite_, L"访问官网", 3);
