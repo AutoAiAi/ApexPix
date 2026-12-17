@@ -5633,7 +5633,7 @@ void ViewerApp::StartUpdateDownload(bool silent) {
         for (int attempt = 1; attempt <= 3 && !ok; ++attempt) {
             if (attempt == 1) InterlockedExchange(pct, 0);  // 重试时保留断点百分比，不闪回 0%
             err.clear();
-            ok = Upd::DownloadMulti(url, path, pct, &err, nullptr, 12, false);
+            ok = Upd::DownloadMulti(url, path, pct, &err, nullptr, 12, true);
             if (!ok && attempt < 3) {
                 Upd::Log(L"ui: 下载失败（第 %d 次）%ls，续传重试", attempt, err.c_str());
                 Sleep(1500 * attempt);

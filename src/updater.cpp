@@ -726,7 +726,7 @@ bool ProbeRanges(const std::wstring& url, long long* total, bool* acceptRanges,
     bool ok = false;
     if (ses) {
         // 探测只发一个 1 字节请求，超时收紧：直链抖时别让用户干等半分钟
-        WinHttpSetTimeouts(ses, 5000, 8000, 8000, 10000);
+        WinHttpSetTimeouts(ses, 4000, 6000, 6000, 7000);
         DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
         HINTERNET con = WinHttpConnect(ses, u.host.c_str(), u.port, 0);
@@ -744,6 +744,20 @@ bool ProbeRanges(const std::wstring& url, long long* total, bool* acceptRanges,
                     WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                         WINHTTP_HEADER_NAME_BY_INDEX, &code, &cl,
                                         WINHTTP_NO_HEADER_INDEX);
+                    if (code == 206 || code == 200) {
+                        wchar_t ct[96]{};
+                        DWORD ctb = sizeof(ct);
+                        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_TYPE,
+                                                WINHTTP_HEADER_NAME_BY_INDEX, ct, &ctb,
+                                                WINHTTP_NO_HEADER_INDEX) &&
+                            wcsstr(ct, L"text/html")) {
+                            if (err) *err = L"镜像返回网页";
+                            WinHttpCloseHandle(req);
+                            WinHttpCloseHandle(con);
+                            WinHttpCloseHandle(ses);
+                            return false;
+                        }
+                    }
                     if (code == 206) {
                         wchar_t cr[128]{};
                         DWORD cb = sizeof(cr);
@@ -778,13 +792,20 @@ bool ProbeRanges(const std::wstring& url, long long* total, bool* acceptRanges,
     return ok;
 }
 
-// GitHub 直链在这边常常只有一两百 KB/s，配一条加速前缀一起测速择优
+// 参考 AiPhoto：GitHub 直链在境内经常握手超时，先并行探测多个加速源，原站兜底
 std::vector<std::wstring> BuildMirrors(const std::wstring& url) {
     std::vector<std::wstring> out;
+    bool isGh = url.find(L"github.com/") != std::wstring::npos ||
+                url.find(L"githubusercontent.com/") != std::wstring::npos;
+    if (isGh) {
+        static const wchar_t* kProxies[] = {
+            L"https://gh-proxy.com/",
+            L"https://ghfast.top/",
+            L"https://ghproxy.net/",
+        };
+        for (const wchar_t* px : kProxies) out.push_back(std::wstring(px) + url);
+    }
     out.push_back(url);
-    if (url.find(L"github.com/") != std::wstring::npos ||
-        url.find(L"githubusercontent.com/") != std::wstring::npos)
-        out.push_back(std::wstring(L"https://ghfast.top/") + url);
     return out;
 }
 
@@ -1202,54 +1223,64 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
         });
     }
     std::vector<std::wstring> live;
+    long long chosenTotal = 0;
+    std::wstring singleUrl;
     DWORD probeT0 = GetTickCount();
-    while (GetTickCount() - probeT0 < 15000) {
+    DWORD firstOkAt = 0;
+    while (GetTickCount() - probeT0 < 20000) {
         int doneCnt = 0;
-        {
-            long long t0 = 0;
-            for (auto& o : outs) {
-                std::lock_guard<std::mutex> lk(o->m);
-                if (!o->done) continue;
-                ++doneCnt;
-                if (o->ok && o->ranges && o->total > 0 && t0 <= 0) t0 = o->total;
+        for (size_t i = 0; i < outs.size(); ++i) {
+            std::lock_guard<std::mutex> lk(outs[i]->m);
+            if (!outs[i]->done) continue;
+            ++doneCnt;
+            if (outs[i]->ok && outs[i]->total > 0) {
+                if (chosenTotal <= 0) chosenTotal = outs[i]->total;
+                if (singleUrl.empty()) singleUrl = cands[i];
             }
-            if (t0 > 0) total = t0;
         }
-        if ((int)outs.size() == doneCnt || total > 0) break;
-        Sleep(100);
+        if ((int)outs.size() == doneCnt) break;
+        if (chosenTotal > 0) {
+            if (!firstOkAt) firstOkAt = GetTickCount();
+            // 拿到一个可用源后再等 1.2 秒收集其它同大小镜像，凑多源并行
+            if (GetTickCount() - firstOkAt >= 1200) break;
+        } else if ((int)outs.size() == doneCnt) {
+            break;
+        }
+        Sleep(80);
     }
     for (auto& t : probes) t.detach();  // 可能卡在系统网络栈里，不阻塞下载
 
     for (size_t i = 0; i < outs.size(); ++i) {
         std::lock_guard<std::mutex> lk(outs[i]->m);
-        if (!outs[i]->done) continue;
-        if (outs[i]->ok && outs[i]->ranges) live.push_back(cands[i]);
-        if (total <= 0 && outs[i]->ok && outs[i]->total > 0) total = outs[i]->total;
+        if (!outs[i]->done || !outs[i]->ok || outs[i]->total <= 0) continue;
+        if (chosenTotal <= 0) chosenTotal = outs[i]->total;
     }
-    if (live.empty()) {
-        if (total <= 0) {
-            // 探测超时：交给上层重试，避免紧接着的单线程请求继续卡死
-            Log(L"dl-multi: 探测 15 秒无响应，稍后重试");
-            if (err && err->empty()) *err = L"连接更新服务器超时";
-            return false;
-        }
-        live.push_back(url);
+    if (chosenTotal <= 0) {
+        Log(L"dl-multi: 20 秒内所有源都无响应（探测 %zu 个），稍后重试", cands.size());
+        if (err && err->empty()) *err = L"连接更新服务器超时";
+        return false;
     }
-    if (total > 0 && !cands.empty() && live.front() != cands.front()) {
-        Log(L"dl-multi: 直链探测抖动，照样并进候选池");
-        live.insert(live.begin(), cands.front());
+    total = chosenTotal;
+    for (size_t i = 0; i < outs.size(); ++i) {
+        std::lock_guard<std::mutex> lk(outs[i]->m);
+        if (!outs[i]->done || !outs[i]->ok || !outs[i]->ranges) continue;
+        if (outs[i]->total != total) continue;  // 镜像缓存了旧包，大小对不上就不用
+        live.push_back(cands[i]);
+    }
+    bool haveRanges = !live.empty();
+    if (!haveRanges) {
+        // 服务器不支持分段：用探测成功的单源走顺序续传
+        if (singleUrl.empty()) singleUrl = url;
+        live.push_back(singleUrl);
     }
     std::wstring useUrl = live.front();
-    ranges = true;  // live 里的地址都是探测过 Range 的
+    ranges = haveRanges;
     if (live.size() > 1) {
-        // 两条一起用，不挑单源：单源 16 连接容易被限流（ghfast 429），
-        // 某条被封时任务自动切到另一条。这里不再测速——1MB 采样在网络抖时
-        // 要白等十几秒，收益还不如直接开跑
-        useUrl = url;
-        Log(L"dl-multi: 双源并行（直链 + ghfast），单线程兜底用直链");
+        // 直链和镜像一起用：哪条快、哪条没被限流就自动多给任务
+        Log(L"dl-multi: 多源并行（%zu 个可用源，直链大小一致）", live.size());
     }
-    Log(L"dl-multi: url=%ls total=%lld ranges=%d threads=%d", useUrl.c_str(), total,
-        ranges ? 1 : 0, threads);
+    Log(L"dl-multi: url=%ls total=%lld ranges=%d threads=%d 候选=%zu 可用=%zu",
+        useUrl.c_str(), total, ranges ? 1 : 0, threads, cands.size(), live.size());
     // 太小或者不分段：顺序流，同样落 .part，断了从已有字节续传
     if (!ranges || total < (1LL << 20) || threads < 2)
         return DownloadSingleResume(useUrl, path, pct, err, cancel);
@@ -1368,7 +1399,7 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
                     InterlockedExchange(&abortNow, 1);
                     return;
                 }
-                WinHttpSetTimeouts(ses, 6000, 6000, 5000, 5000);
+                WinHttpSetTimeouts(ses, 8000, 8000, 10000, 10000);
                 DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
                 WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
                 std::vector<HINTERNET> con(live.size(), nullptr);
@@ -1497,8 +1528,8 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
                     Log(L"dl-multi: 卡了 %lu 秒，清空源冷却重试", idle / 1000);
                 }
                 // 45 秒没有新字节：保留 .part 和进度退出本轮，外层重试会接着下
-                if (idle > 45000) {
-                    Log(L"dl-multi: 45 秒没有新数据，保留进度退出本轮");
+                if (idle > 20000) {
+                    Log(L"dl-multi: 20 秒没有新数据，保留进度退出本轮");
                     InterlockedExchange(&abortNow, 1);
                     break;
                 }
