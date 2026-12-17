@@ -513,17 +513,12 @@ Latest FetchLatest() {
         r.error = L"这次发布里没有 exe / zip 安装包";
         return r;
     }
-    // 版本号不升时（保持 1.0.1），用 Release 资源更新时间判断是否换了新构建：
-    // 资源比本机 exe 创建时间新，就认为有更新，安装后创建时间变新就不会重复更新。
-    const unsigned long long assetTicks = !exeUrl.empty() ? exeUpdatedTicks : zipUpdatedTicks;
-    const unsigned long long localTicks = ExeCreationTicks();
+    // 版本号相同就是最新版，不再因为 Release 重传过安装包（资源更新时间变新）
+    // 反复提示/下载更新；只有远端版本号更高才算有更新。
     const int vcmp = CompareVersion(r.version, CurrentVersion());
-    const bool sameVerNewerAsset = (vcmp == 0 && assetTicks > 0 && localTicks > 0 &&
-                                    assetTicks > localTicks);
-    r.hasUpdate = vcmp > 0 || sameVerNewerAsset;
-    Log(L"check: 最新=%ls 本机=%ls 有更新=%d(版本=%d 同版本新资源=%d) pkg=%ls", r.version.c_str(),
-        CurrentVersion().c_str(), r.hasUpdate ? 1 : 0, vcmp, sameVerNewerAsset ? 1 : 0,
-        r.url.c_str());
+    r.hasUpdate = vcmp > 0;
+    Log(L"check: 最新=%ls 本机=%ls 有更新=%d(版本=%d) pkg=%ls", r.version.c_str(),
+        CurrentVersion().c_str(), r.hasUpdate ? 1 : 0, vcmp, r.url.c_str());
     return r;
 }
 
