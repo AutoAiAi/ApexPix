@@ -897,7 +897,7 @@ long long PullChunkOnce(HINTERNET ses, HINTERNET& con, const Url& u, HANDLE file
 }  // namespace
 
 bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile LONG* pct,
-                   std::wstring* err, volatile LONG* cancel, int threads) {
+                   std::wstring* err, volatile LONG* cancel, int threads, bool allowMirror) {
     if (threads <= 0) threads = 12;
     long long total = 0;
     bool ranges = false;
@@ -911,7 +911,9 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
         bool ok = false;
         bool done = false;
     };
-    std::vector<std::wstring> cands = BuildMirrors(url);
+    std::vector<std::wstring> cands;
+    cands.push_back(url);
+    if (allowMirror) cands = BuildMirrors(url);
     std::vector<std::shared_ptr<ProbeOut>> outs;
     std::vector<std::thread> probes;
     for (const auto& cand : cands) {
@@ -977,8 +979,8 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
     }
     Log(L"dl-multi: url=%ls total=%lld ranges=%d threads=%d", useUrl.c_str(), total,
         ranges ? 1 : 0, threads);
-    // 太小或者不分段：直接单线程，省事
-    if (!ranges || total < (8LL << 20) || threads < 2) return Download(useUrl, path, pct, err);
+    // 太小或者不分段：直接单线程，省事；1MB 以上就走分段并发，GitHub 单连接限速很严重
+    if (!ranges || total < (1LL << 20) || threads < 2) return Download(useUrl, path, pct, err);
 
     HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1203,6 +1205,30 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
         Log(L"dl-multi: %ls 贡献 %lld 字节",
             live[s].find(L"ghfast.top") != std::wstring::npos ? L"ghfast" : L"直链",
             (long long)srcBytes[s]);
+    {
+        HANDLE vf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        unsigned char magic[2]{};
+        DWORD rd = 0;
+        bool valid = vf != INVALID_HANDLE_VALUE && ReadFile(vf, magic, 2, &rd, nullptr) &&
+                     rd == 2 && ((magic[0] == 'M' && magic[1] == 'Z') ||
+                                 (magic[0] == 'P' && magic[1] == 'K'));
+        if (vf != INVALID_HANDLE_VALUE) CloseHandle(vf);
+        LARGE_INTEGER fsz{};
+        HANDLE sf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool sizeOk = sf != INVALID_HANDLE_VALUE && GetFileSizeEx(sf, &fsz) &&
+                      fsz.QuadPart == total;
+        if (sf != INVALID_HANDLE_VALUE) CloseHandle(sf);
+        if (!valid || !sizeOk) {
+            Log(L"dl-multi: 校验失败 valid=%d size=%lld/%lld", valid ? 1 : 0,
+                (long long)fsz.QuadPart, total);
+            DeleteFileW(path.c_str());
+            if (err) *err = L"下载文件校验失败";
+            if (pct) InterlockedExchange(pct, 0);
+            return false;
+        }
+    }
     Log(L"dl-multi: 完成 %lld 字节", total);
     return true;
 }

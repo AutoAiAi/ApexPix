@@ -5388,7 +5388,7 @@ void ViewerApp::StartUpdateDownload(bool silent) {
         auto* d = new UpdDone();
         d->silent = silent;
         std::wstring err;
-        bool ok = Upd::Download(url, path, pct, &err);
+        bool ok = Upd::DownloadMulti(url, path, pct, &err, nullptr, 12, false);
         std::wstring finalPath = path;
         if (ok && path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".zip") == 0) {
             std::wstring dir = path.substr(0, path.size() - 4);

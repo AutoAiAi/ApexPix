@@ -44,7 +44,8 @@ bool Download(const std::wstring& url, const std::wstring& path, volatile LONG* 
 // 多线程分块下载（HTTP Range，默认 8 线程）。服务器不支持 Range 时自动退回单线程。
 // cancel 置 1 可中断（可为空）。
 bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile LONG* pct,
-                   std::wstring* err, volatile LONG* cancel = nullptr, int threads = 8);
+                   std::wstring* err, volatile LONG* cancel = nullptr, int threads = 8,
+                   bool allowMirror = true);
 
 // ------------------------------------------------------------------ AiPhoto 安装包
 // 「用 AiPhoto 编辑」时没装就现下现装：先读本机清单
