@@ -1208,6 +1208,7 @@ void ViewerApp::Layout() {
     }
     LayoutFsBar();
     if (setOpen_) LayoutSettings();
+    if (aboutOpen_) LayoutAbout();
     if (fullscreen_) return;
 
     // ---------- 标题栏：右侧窗口按钮 ----------
@@ -1816,6 +1817,16 @@ void ViewerApp::OnMouseMove(int x, int y) {
         return;
     }
 
+    if (aboutOpen_) {
+        int hv = AboutHitTest(x, y);
+        if (hv != aboutHover_) {
+            aboutHover_ = hv;
+            Invalidate();
+        }
+        SetCursor(LoadCursorW(nullptr, hv ? IDC_HAND : IDC_ARROW));
+        return;
+    }
+
     if (sideDrag_) {  // 拖拽侧栏分隔条
         int nw = x;
         int hi = W_ / 2;
@@ -1963,6 +1974,13 @@ void ViewerApp::OnMouseMove(int x, int y) {
 void ViewerApp::OnMouseLeave() {
     tracking_ = false;
     fsNearL_ = fsNearR_ = false;
+    if (aboutOpen_) {
+        if (aboutHover_ != 0) {
+            aboutHover_ = 0;
+            Invalidate();
+        }
+        return;
+    }
     if (printOpen_) {
         if (printHover_ != 0) {
             printHover_ = 0;
@@ -1992,6 +2010,16 @@ void ViewerApp::OnLButtonDown(int x, int y) {
         if (hv) {
             printPress_ = hv;
             Invalidate();
+        }
+        return;
+    }
+    if (aboutOpen_) {
+        int id = AboutHitTest(x, y);
+        if (id != 0) {
+            aboutPress_ = id;
+            Invalidate();
+        } else if (!PtInRect(&rcAboutCard_, p)) {
+            CloseAbout();  // 点小窗外面关掉
         }
         return;
     }
@@ -2103,6 +2131,14 @@ void ViewerApp::OnLButtonDown(int x, int y) {
 }
 
 void ViewerApp::OnLButtonUp(int x, int y) {
+    if (aboutOpen_) {
+        int id = AboutHitTest(x, y);
+        int fire = aboutPress_;
+        aboutPress_ = 0;
+        if (fire != 0 && fire == id) AboutAction(fire);
+        else Invalidate();
+        return;
+    }
     if (printPress_ != 0) {
         int fire = printPress_;
         printPress_ = 0;
@@ -2162,6 +2198,7 @@ void ViewerApp::OnLButtonUp(int x, int y) {
 void ViewerApp::OnDblClick(int x, int y) {
     if (printOpen_) return;
     if (setOpen_) return;
+    if (aboutOpen_) return;
     POINT p{x, y};
     if (fullscreen_ && fsShow_ && PtInRect(&rcFsBar_, p)) return;
     // 翻页箭头上的双击不切全屏（也不当成"适应窗口"之类的双击动作）
@@ -2193,7 +2230,7 @@ void ViewerApp::OnDblClick(int x, int y) {
 }
 
 void ViewerApp::OnRButtonDown(int x, int y) {
-    if (printOpen_ || setOpen_) return;
+    if (printOpen_ || setOpen_ || aboutOpen_) return;
     POINT p{x, y};
     // 底栏「文件夹」按钮：右键 = 在资源管理器里定位当前文件
     if (!fullscreen_) {
@@ -2216,6 +2253,7 @@ void ViewerApp::OnWheel(int x, int y, int delta) {
         if (printPages_ > 1) PrintPreviewGo(delta > 0 ? -1 : 1);
         return;
     }
+    if (aboutOpen_) return;
     if (setOpen_) {
         POINT p{x, y};
         if (PtInRect(&rcSetBody_, p)) ScrollSettings(-(delta / WHEEL_DELTA) * S(56));
@@ -2263,6 +2301,10 @@ void ViewerApp::OnKeyDown(WPARAM vk, bool ctrl) {
     }
     if (setOpen_) {
         if (vk == VK_ESCAPE) CloseSettings(false);
+        return;
+    }
+    if (aboutOpen_) {
+        if (vk == VK_ESCAPE) CloseAbout();
         return;
     }
     if (vk == 'P' && ctrl) {
@@ -3266,12 +3308,8 @@ void ViewerApp::ShowMainMenu(POINT screenPt, bool above) {
         case M_SETTINGS: OpenSettings(); break;
         case M_FULLSCREEN: ToggleFullscreen(); break;
         case M_ABOUT:
-            // 直接进「关于」页（版本 / 检查更新 / 官网 / 交流群）
-            OpenSettings();
-            setTab_ = 4;
-            setScroll_ = 0;
-            LayoutSettings();
-            Invalidate();
+            // 独立「关于」小窗（软件更新 / 官网 / 交流群）
+            OpenAbout();
             break;
         case M_THUMBS: {
             bool on = !ThumbProviderInstalled();
@@ -4716,6 +4754,74 @@ void ViewerApp::CloseSettings(bool apply) {
     Invalidate();
 }
 
+// ---------------------------------------------------------------------------
+// 关于弹层：参考 3A 桌面整理的深色小窗（软件更新 / 官网 / 交流群）
+// ---------------------------------------------------------------------------
+void ViewerApp::OpenAbout() {
+    aboutOpen_ = true;
+    aboutHover_ = aboutPress_ = 0;
+    aboutBuildDate_.clear();
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(exe, GetFileExInfoStandard, &fad)) {
+        FILETIME loc = fad.ftLastWriteTime, lt{};
+        FileTimeToLocalFileTime(&loc, &lt);
+        SYSTEMTIME st{};
+        FileTimeToSystemTime(&lt, &st);
+        wchar_t buf[32]{};
+        swprintf(buf, 32, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+        aboutBuildDate_ = buf;
+    }
+    LayoutAbout();
+    Invalidate();
+}
+
+void ViewerApp::CloseAbout() {
+    aboutOpen_ = false;
+    aboutHover_ = aboutPress_ = 0;
+    Invalidate();
+}
+
+void ViewerApp::LayoutAbout() {
+    int cw = S(480), ch = S(476);
+    if (cw > W_ - S(24)) cw = W_ - S(24);
+    if (ch > H_ - S(24)) ch = H_ - S(24);
+    int cx = (W_ - cw) / 2, cy = (H_ - ch) / 2;
+    rcAboutCard_ = {cx, cy, cx + cw, cy + ch};
+    rcAboutCheck_ = {cx + S(24), cy + S(152), cx + S(128), cy + S(182)};
+    rcAboutSite_ = {cx + S(24), cy + S(272), cx + S(128), cy + S(302)};
+    rcAboutGroup_ = {cx + S(24), cy + S(388), cx + S(128), cy + S(418)};
+    rcAboutClose_ = {cx + cw - S(24) - S(88), cy + S(430), cx + cw - S(24), cy + S(460)};
+}
+
+int ViewerApp::AboutHitTest(int x, int y) const {
+    POINT p{x, y};
+    if (PtInRect(&rcAboutClose_, p)) return 1;
+    if (PtInRect(&rcAboutCheck_, p)) return 2;
+    if (PtInRect(&rcAboutSite_, p)) return 3;
+    if (PtInRect(&rcAboutGroup_, p)) return 4;
+    return 0;
+}
+
+void ViewerApp::AboutAction(int id) {
+    switch (id) {
+        case 1: CloseAbout(); break;
+        case 2:
+            // 关掉关于小窗，走主窗口的检查更新流程（进度卡片显示在主窗口上）
+            CloseAbout();
+            StartUpdateCheck(true);
+            break;
+        case 3:
+            ShellExecuteW(hwnd_, L"open", kXpicSiteUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case 4:
+            ShellExecuteW(hwnd_, L"open", kXpicGroupUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        default: break;
+    }
+}
+
 // 生成某一页的控件表：绘制与命中测试共用
 void ViewerApp::LayoutSettings() {
     setItems_.clear();
@@ -5015,6 +5121,11 @@ void ViewerApp::ScrollSettings(int dy) {
 
 void ViewerApp::ClickSetting(int id) {
     if (id >= SETID_TAB0 && id <= SETID_TAB4) {
+        if (id == SETID_TAB4) {  // 「关于」改为独立深色小窗
+            CloseSettings(false);
+            OpenAbout();
+            return;
+        }
         setTab_ = id - SETID_TAB0;
         setScroll_ = 0;
         LayoutSettings();

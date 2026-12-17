@@ -463,6 +463,13 @@ private:
     void ScrollSettings(int dy);
     void ApplyAssociation(bool on);
     std::wstring DefaultAppForExt(const wchar_t* ext) const;
+    // ---- 关于（软件更新 / 官网 / 交流群）----
+    void OpenAbout();
+    void CloseAbout();
+    void LayoutAbout();
+    void PaintAbout(Gdiplus::Graphics& g);
+    int AboutHitTest(int x, int y) const;
+    void AboutAction(int id);
     struct SetItem {
         int id = SETID_NONE;
         int kind = 0;  // 0 提示文字 1 分组标题 2 复选 3 单选 4 按钮 5 说明 6 分类项
@@ -621,6 +628,12 @@ private:
     int setContentH_ = 0;     // 内容总高度
     RECT rcSetNav_[5]{};
     RECT rcSetPreview_{};
+    // 关于弹层（深色小窗，样式参考 3A 桌面整理）
+    bool aboutOpen_ = false;
+    int aboutHover_ = 0;
+    int aboutPress_ = 0;
+    RECT rcAboutCard_{}, rcAboutClose_{}, rcAboutCheck_{}, rcAboutSite_{}, rcAboutGroup_{};
+    std::wstring aboutBuildDate_;
     // 幻灯片
     bool slideOn_ = false;
     UINT_PTR slideTimer_ = 0;

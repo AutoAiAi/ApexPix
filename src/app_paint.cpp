@@ -1156,6 +1156,7 @@ void ViewerApp::PaintFrame(Graphics& g, int w, int h) {
     PaintSettings(g);
     PaintUpdateCard(g);
     PaintPrintPreview(g);
+    PaintAbout(g);
 }
 
 void ViewerApp::PaintFsBar(Graphics& g) {
@@ -1345,6 +1346,81 @@ void ViewerApp::PaintInfoPanel(Graphics& g) {
              UI::Col(UI::kTextDim), 0, false);
 
     g.Restore(st);
+}
+
+// ---------------- 关于小窗（深色样式参考 3A 桌面整理） ----------------
+
+void ViewerApp::PaintAbout(Graphics& g) {
+    if (!aboutOpen_) return;
+
+    SolidBrush dim(Color(155, 6, 8, 11));
+    g.FillRectangle(&dim, 0.0f, 0.0f, (REAL)W_, (REAL)H_);
+
+    RectF card((REAL)rcAboutCard_.left, (REAL)rcAboutCard_.top,
+               (REAL)(rcAboutCard_.right - rcAboutCard_.left),
+               (REAL)(rcAboutCard_.bottom - rcAboutCard_.top));
+    for (int i = 6; i >= 1; --i)
+        FillRR(g, RectF(card.X - i * 2.0f, card.Y - i * 2.0f + SF(6), card.Width + i * 4.0f,
+                        card.Height + i * 4.0f),
+               SF(14), Color((BYTE)(10 + i * 6), 0, 0, 0));
+    FillRR(g, card, SF(12), Color(255, 22, 26, 34));
+    StrokeRR(g, RectF(card.X + 0.5f, card.Y + 0.5f, card.Width - 1.0f, card.Height - 1.0f), SF(12),
+             Color(255, 58, 68, 84), 1.0f);
+
+    Gdiplus::Font fTitle(family_, 25.0f * ui_, FontStyleBold, UnitPixel);
+    Gdiplus::Font fSub(family_, 12.5f * ui_, FontStyleRegular, UnitPixel);
+    Gdiplus::Font fSect(family_, 13.5f * ui_, FontStyleBold, UnitPixel);
+    Gdiplus::Font fText(family_, 13.5f * ui_, FontStyleRegular, UnitPixel);
+    Gdiplus::Font fSmall(family_, 11.5f * ui_, FontStyleRegular, UnitPixel);
+    Gdiplus::Font fBtn(family_, 12.5f * ui_, FontStyleRegular, UnitPixel);
+
+    const Color kAccent(255, 94, 203, 146);
+    const Color kText(255, 222, 228, 238);
+    const Color kDim(255, 150, 160, 176);
+    const float x = card.X + SF(24);
+    const float right = card.X + card.Width - SF(24);
+    const float y = card.Y;
+
+    // 标题与副标题
+    Text(g, L"3A 全能看图王", &fTitle, RectF(x, y + SF(16), right - x, SF(38)),
+         Color(255, 240, 244, 250), 0, false);
+    Text(g, std::wstring(L"ApexPix · v") + Upd::CurrentVersion() + L" · 图片 · CDR · AI · PDF",
+         &fSub, RectF(x, y + SF(55), right - x, SF(23)), kDim, 0, false);
+    Pen line(Color(255, 46, 54, 68), 1.0f);
+    g.DrawLine(&line, x, y + SF(88), right, y + SF(88));
+
+    // 软件更新
+    Text(g, L"软件更新", &fSect, RectF(x, y + SF(101), right - x, SF(21)), kAccent, 0, false);
+    std::wstring ver = std::wstring(L"当前版本  v") + Upd::CurrentVersion();
+    if (!aboutBuildDate_.empty()) ver += L"  ·  构建于 " + aboutBuildDate_;
+    Text(g, ver, &fText, RectF(x, y + SF(126), right - x, SF(21)), kText, 0, false);
+
+    // 官网
+    Text(g, L"官网", &fSect, RectF(x, y + SF(222), right - x, SF(20)), kAccent, 0, false);
+    Text(g, L"https://autoaiai.com/apexpix/", &fText, RectF(x, y + SF(246), right - x, SF(20)),
+         kText, 0, false);
+
+    // 交流群
+    Text(g, L"交流群", &fSect, RectF(x, y + SF(320), right - x, SF(20)), kAccent, 0, false);
+    Text(g, L"问题反馈与功能建议（GitHub Issues）", &fText,
+         RectF(x, y + SF(344), right - x, SF(18)), kText, 0, false);
+    Text(g, L"https://github.com/AutoAiAi/ApexPix/issues", &fSmall,
+         RectF(x, y + SF(362), right - x, SF(18)), kDim, 0, false);
+
+    auto button = [&](const RECT& rr, const wchar_t* label, int id) {
+        RectF r((REAL)rr.left, (REAL)rr.top, (REAL)(rr.right - rr.left), (REAL)(rr.bottom - rr.top));
+        bool hov = aboutHover_ == id;
+        bool press = aboutPress_ == id;
+        const Color normal(255, 44, 52, 66), hover(255, 62, 73, 93), edge(255, 72, 84, 104);
+        FillRR(g, r, SF(5), press ? kAccent : (hov ? hover : normal));
+        StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(5),
+                 press ? kAccent : edge, 1.0f);
+        Text(g, label, &fBtn, r, press ? Color(255, 14, 22, 18) : Color(255, 236, 241, 248), 1);
+    };
+    button(rcAboutCheck_, L"检查更新", 2);
+    button(rcAboutSite_, L"访问官网", 3);
+    button(rcAboutGroup_, L"加入交流群", 4);
+    button(rcAboutClose_, L"关闭", 1);
 }
 
 // ---------------- 设置面板（模态，参照 2345 看图王的设置窗口） ----------------
