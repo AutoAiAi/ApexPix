@@ -1645,9 +1645,9 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if (manual) {
                     updState_ = 2;
                 } else {
-                    // 后台更新：不弹任何卡片，直接默默下好，下次启动静默装上
-                    updState_ = 0;
-                    Upd::Log(L"ui: 发现新版本 %ls，后台静默下载", r->version.c_str());
+                    // 自动发现新版本：显示更新提示和下载进度，下载完成后仍自动静默安装
+                    updState_ = 3;
+                    Upd::Log(L"ui: 发现新版本 %ls，后台下载并显示进度", r->version.c_str());
                     StartUpdateDownload(true);
                 }
             }
@@ -1680,8 +1680,9 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     }
                 } else {
                     if (d->silent) {
-                        updState_ = 0;
-                        Upd::Log(L"ui: 后台下载失败 %ls", d->err);
+                        updError_ = d->err[0] ? d->err : L"下载失败";
+                        updState_ = 6;
+                        Upd::Log(L"ui: 后台下载失败 %ls", updError_.c_str());
                     } else {
                         updState_ = 6;
                         updError_ = d->err[0] ? d->err : L"下载失败";
@@ -5366,11 +5367,11 @@ void ViewerApp::StartUpdateCheck(bool manual) {
 void ViewerApp::StartUpdateDownload(bool silent) {
     if (updPackage_.empty()) return;
     if (InterlockedCompareExchange(&updBusy_, 1, 0) != 0) return;
-    updState_ = silent ? 0 : 3;  // 后台更新不显示「下载中」卡片
+    updState_ = 3;  // 自动/手动下载都显示更新提示卡片
     InterlockedExchange(&updPct_, 0);
     UpdLayout();
     Invalidate();
-    if (!silent && !updTimer_) updTimer_ = SetTimer(hwnd_, 10, 150, nullptr);
+    if (!updTimer_) updTimer_ = SetTimer(hwnd_, 10, 150, nullptr);
 
     std::wstring url = updPackage_;
     std::wstring name = updFileName_;
@@ -5388,7 +5389,16 @@ void ViewerApp::StartUpdateDownload(bool silent) {
         auto* d = new UpdDone();
         d->silent = silent;
         std::wstring err;
-        bool ok = Upd::DownloadMulti(url, path, pct, &err, nullptr, 12, false);
+        bool ok = false;
+        for (int attempt = 1; attempt <= 3 && !ok; ++attempt) {
+            InterlockedExchange(pct, 0);
+            err.clear();
+            ok = Upd::DownloadMulti(url, path, pct, &err, nullptr, 12, false);
+            if (!ok && attempt < 3) {
+                Upd::Log(L"ui: 下载失败（第 %d 次）%ls，2 秒后重试", attempt, err.c_str());
+                Sleep(1500 * attempt);
+            }
+        }
         std::wstring finalPath = path;
         if (ok && path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".zip") == 0) {
             std::wstring dir = path.substr(0, path.size() - 4);

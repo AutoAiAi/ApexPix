@@ -933,7 +933,7 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
     }
     std::vector<std::wstring> live;
     DWORD probeT0 = GetTickCount();
-    while (GetTickCount() - probeT0 < 12000) {
+    while (GetTickCount() - probeT0 < 15000) {
         int doneCnt = 0;
         {
             long long t0 = 0;
@@ -958,9 +958,10 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
     }
     if (live.empty()) {
         if (total <= 0) {
-            // 探测全超时：交回单线程，让它把「网络/代理不可用」直接报给用户
-            Log(L"dl-multi: 探测 12 秒无响应，转单线程");
-            return Download(url, path, pct, err);
+            // 探测超时：交给上层重试，避免紧接着的单线程请求继续卡死
+            Log(L"dl-multi: 探测 15 秒无响应，稍后重试");
+            if (err && err->empty()) *err = L"连接更新服务器超时";
+            return false;
         }
         live.push_back(url);
     }

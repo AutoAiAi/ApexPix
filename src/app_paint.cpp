@@ -1755,7 +1755,7 @@ void ViewerApp::PaintUpdateCard(Graphics& g) {
             wchar_t b[96];
             wsprintfW(b, L"正在下载 v%ls … %d%%", updVersion_.c_str(), (int)updPct_);
             title = b;
-            sub = L"下载完成后会提示重启安装";
+            sub = L"下载完成后会自动安装并重启到新版本";
             break;
         }
         case 4:
