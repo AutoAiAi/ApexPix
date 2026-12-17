@@ -5339,6 +5339,80 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         return best;
     };
 
+    // 真实 PowerClip 嵌入框：libcdr 把「图片 + 圆角框」拆成同一位置的一对图元（unit=-1、
+    // 没有 clip），图片按自身原始落位画得比框大，Corel 里则是把图片裁进嵌入框（只露框内
+    // 那一块，不缩放）。例：同一页的圆角白框/蓝底圆角横幅里嵌着产品场景大图。
+    // 判据：框是无描边的圆角矩形、和图片大小同一量级、图片中心落在框内、至少有 45% 面积
+    // 在框内，且图片至少有一边溢出到框外；同包围盒的那个拆出来的“假框”跳过不认。
+    std::map<const Fig*, const Fig*> embedFrame;
+    std::set<const Fig*> embedArtifacts;
+    if (!getenv("CDR_EMBED_FRAME_OFF")) {
+        const float etol = 2.0f;
+        auto sameRect = [&](const RectF& a, const RectF& b) {
+            return fabsf(a.X - b.X) < etol && fabsf(a.Y - b.Y) < etol &&
+                   fabsf(a.Width - b.Width) < etol && fabsf(a.Height - b.Height) < etol;
+        };
+        for (auto& f : painter.figs()) {
+            if (!f || f->page != pageIndex || f->kind != Fig::Image || f->unit >= 0) continue;
+            if (f->img.empty() || f->iw <= 0 || f->ih <= 0) continue;
+            // 已经有 libcdr 裁剪框的（含刘萍展架/铰链板等已验证过的 cover 落框）不动；
+            // 有独立白底相框槽的走原来的槽重定向逻辑。
+            if (f->hasClip) continue;
+            const RectF ib(f->ix, f->iy, f->iw, f->ih);
+            const double ia = (double)ib.Width * ib.Height;
+            if (ia <= 0) continue;
+            RectF probeSlot{};
+            if (findWhiteSlot(ib, f.get(), probeSlot)) continue;
+            const Fig* sameBoxShape = findClipShape(ib);
+            const float icx = ib.X + ib.Width * 0.5f;
+            const float icy = ib.Y + ib.Height * 0.5f;
+            const Fig* bestFrame = nullptr;
+            RectF bestBb{};
+            double bestScore = -1.0;
+            for (auto& s : painter.figs()) {
+                if (s.get() == f.get() || s->page != pageIndex || s->kind != Fig::Shape ||
+                    s->unit >= 0 || s->hasClip)
+                    continue;
+                if (s->st.stroke != 0 || s->st.opacity < 0.9f || !s->st.stops.empty()) continue;
+                if (s->path.GetPointCount() > 24) continue;   // 圆角框，不是复杂装饰/文字
+                RectF bb;
+                if (s->path.GetBounds(&bb) != Ok || bb.Width <= 0 || bb.Height <= 0) continue;
+                if (sameRect(bb, ib)) continue;               // 与图同框的 libcdr 拆件，不是真框
+                const double fa = (double)bb.Width * bb.Height;
+                if (fa < ia * 0.15 || fa > ia * 2.5) continue; // 太大是底板/卡片，太小是零件
+                if (icx < bb.X - etol || icx > bb.X + bb.Width + etol ||
+                    icy < bb.Y - etol || icy > bb.Y + bb.Height + etol)
+                    continue;                                 // 图中心不在框里
+                RectF ov(0, 0, 0, 0);
+                if (!RectF::Intersect(ov, ib, bb)) continue;
+                const double oa = (double)ov.Width * ov.Height;
+                if (oa < ia * 0.45) continue;                 // 至少 45% 面积落在框里
+                const bool extends = ib.X < bb.X - etol || ib.Y < bb.Y - etol ||
+                                     ib.X + ib.Width > bb.X + bb.Width + etol ||
+                                     ib.Y + ib.Height > bb.Y + bb.Height + etol;
+                if (!extends) continue;                       // 图整个已在框内，不用裁
+                if (oa > bestScore) {
+                    bestScore = oa;
+                    bestFrame = s.get();
+                    bestBb = bb;
+                }
+            }
+            if (!bestFrame) continue;
+            embedFrame[f.get()] = bestFrame;
+            if (sameBoxShape && sameBoxShape != bestFrame) {
+                if (sameBoxShape->st.fill != 0) embedArtifacts.insert(sameBoxShape);
+                // 与图同框的透明圆角拆件也不画
+                if (sameBoxShape->st.fill == 0 && sameBoxShape->st.stroke == 0)
+                    embedArtifacts.insert(sameBoxShape);
+            }
+            if (getenv("CDR_DEBUG_CLIP"))
+                fprintf(stderr, "embed-frame: img=(%.1f,%.1f %.1fx%.1f) -> frame=(%.1f,%.1f %.1fx%.1f) overlap=%.2f\n",
+                        ib.X, ib.Y, ib.Width, ib.Height, bestBb.X, bestBb.Y, bestBb.Width,
+                        bestBb.Height, bestScore / ia);
+        }
+        for (const Fig* a : embedArtifacts) containerFigs.insert(a);
+    }
+
     // 预扫：被 libcdr 错配成「黑/白外框」的裁剪图，若框内有独立的白底相框槽，外框只是
     // 容器，不参与绘制（外框排在图片前面，必须画之前就认出来）
     for (auto& d : order) {
@@ -5376,19 +5450,32 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         RectF effectiveClip;
         const Fig* clipShape = nullptr;
         bool slotRedirect = false;
+        bool embedClipped = false;
         RectF slotDest{};
-        if (f->hasClip) {
-            effectiveClip = f->clip;
-            clipShape = findClipShape(f->clip);
-        } else if (f->kind == Fig::Image && f->iw > 0 && f->ih > 0) {
-            RectF ib(f->ix, f->iy, f->iw, f->ih);
-            clipShape = findClipShape(ib);
-            if (clipShape) effectiveClip = ib;
+        auto efi = embedFrame.find(f);
+        if (efi != embedFrame.end()) {
+            // 图片裁进真实嵌入框：保持原始落位，只按框（含圆角路径）裁，不缩放
+            clipShape = efi->second;
+            if (clipShape->path.GetBounds(&effectiveClip) != Ok) {
+                clipShape = nullptr;
+            } else {
+                embedClipped = true;
+            }
+        }
+        if (!embedClipped) {
+            if (f->hasClip) {
+                effectiveClip = f->clip;
+                clipShape = findClipShape(f->clip);
+            } else if (f->kind == Fig::Image && f->iw > 0 && f->ih > 0) {
+                RectF ib(f->ix, f->iy, f->iw, f->ih);
+                clipShape = findClipShape(ib);
+                if (clipShape) effectiveClip = ib;
+            }
         }
         // libcdr 有时把「PowerClip 外框」（黑底/白底大矩形）当裁剪框或图元框，而 Corel
         // 真正把照片 cover 铺进页面上那个独立的相框槽（家具协会楼体照、刘萍展架的
         // 冰箱图和楼体图）。找到槽就改按槽落框、按原图比例裁切，旧外框形状隐藏。
-        if (f->kind == Fig::Image && !f->img.empty()) {
+        if (!embedClipped && f->kind == Fig::Image && !f->img.empty()) {
             RectF box;
             bool haveBox = false;
             if (f->hasClip && f->clip.Width > 0 && f->clip.Height > 0) { box = f->clip; haveBox = true; }
@@ -5557,6 +5644,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                     DrawImageClippedAt(g, *f, dest, unitR);
                 } else if (slotRedirect)
                     DrawImageClippedAt(g, *f, slotDest, effectiveClip);
+                else if (embedClipped)
+                    DrawImageClippedAt(g, *f, RectF(f->ix, f->iy, f->iw, f->ih), effectiveClip);
                 else if (f->heroAnchor && effectiveClip.Width > 0 && effectiveClip.Height > 0)
                 {
                     // 左对齐铺满裁剪窗（Corel 里 PowerClip 内容是左上对齐裁切）
