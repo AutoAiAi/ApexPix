@@ -2,7 +2,7 @@
 ; 使用 Inno Setup 7 编译：ISCC.exe installer\xpic.iss
 
 #define MyAppName "3A 全能看图王"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppPublisher "ApexPix"
 #define MyAppURL "https://github.com/AutoAiAi/ApexPix"
 #define MyAppExeName "ApexPix.exe"
@@ -108,6 +108,11 @@ begin
     cmd := '"' + exePath + '" "%1"';
     RegWriteStringValue(HKCU, 'Software\Classes\' + progId + '\shell\open\command', '', cmd);
     RegWriteStringValue(HKCU, 'Software\Classes\' + progId + '\DefaultIcon', '', exePath + ',0');
+    // 兼容改名前的旧文件关联缓存：Windows 的 UserChoice 可能仍指向 DoubaoPicViewer.<ext>。
+    // 这里把旧 ProgID 同步指向新程序，避免旧 ProgID 丢失后每次打开都弹“选择一个应用”。
+    RegWriteStringValue(HKCU, 'Software\Classes\DoubaoPicViewer' + ext, '', '3A 全能看图王');
+    RegWriteStringValue(HKCU, 'Software\Classes\DoubaoPicViewer' + ext + '\shell\open\command', '', cmd);
+    RegWriteStringValue(HKCU, 'Software\Classes\DoubaoPicViewer' + ext + '\DefaultIcon', '', exePath + ',0');
   end;
   SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, 0, 0);
 end;

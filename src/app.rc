@@ -6,8 +6,8 @@
 
 // 版本信息：exe 属性里能看到版本号，自动更新也靠它和 Release tag 比对
 1 VERSIONINFO
-FILEVERSION     1,0,1,0
-PRODUCTVERSION  1,0,1,0
+FILEVERSION     1,0,2,0
+PRODUCTVERSION  1,0,2,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -20,11 +20,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "ApexPix"
             VALUE "FileDescription",  "3A 全能看图王"
-            VALUE "FileVersion",      "1.0.1.0"
+            VALUE "FileVersion",      "1.0.2.0"
             VALUE "InternalName",     "ApexPix"
             VALUE "LegalCopyright",   "Copyright (C) 2026"
             VALUE "ProductName",      "3A 全能看图王"
-            VALUE "ProductVersion",   "1.0.1"
+            VALUE "ProductVersion",   "1.0.2"
         END
     END
     BLOCK "VarFileInfo"

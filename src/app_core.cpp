@@ -2739,100 +2739,6 @@ void ClosePrinterDC(PRINTDLGW& pd) {
     pd.hDevNames = nullptr;
 }
 
-std::wstring LowerCopy(std::wstring s) {
-    for (auto& c : s) c = (wchar_t)towlower(c);
-    return s;
-}
-
-std::wstring FileBaseName(const std::wstring& path) {
-    size_t p = path.find_last_of(L"\\/");
-    return (p == std::wstring::npos) ? path : path.substr(p + 1);
-}
-
-// 找默认浏览器登记的 http 打开程序；找不到再退回 Edge / Chrome 常见路径。
-std::wstring DefaultBrowserExe() {
-    wchar_t buf[MAX_PATH * 4]{};
-    DWORD n = (DWORD)_countof(buf);
-    if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, L"http", nullptr, buf, &n)) &&
-        buf[0] && GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
-        return buf;
-    }
-    const wchar_t* cands[] = {
-        L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-        L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-        L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-        L"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    };
-    for (auto c : cands)
-        if (GetFileAttributesW(c) != INVALID_FILE_ATTRIBUTES) return c;
-    return {};
-}
-
-bool ForegroundIsProcess(const std::wstring& exeName) {
-    HWND fg = GetForegroundWindow();
-    if (!fg) return false;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    if (!pid) return false;
-    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hp) return false;
-    wchar_t img[MAX_PATH * 4]{};
-    DWORD n = (DWORD)_countof(img);
-    const bool ok = QueryFullProcessImageNameW(hp, 0, img, &n) != 0;
-    CloseHandle(hp);
-    return ok && LowerCopy(FileBaseName(img)) == LowerCopy(exeName);
-}
-
-// 通知浏览器走它自带的打印：等浏览器窗口到前台后发 Ctrl+P。
-bool SendBrowserPrintShortcut(const std::wstring& browserExe) {
-    const std::wstring exeName = FileBaseName(browserExe);
-    bool front = false;
-    for (int i = 0; i < 35; ++i) {
-        Sleep(120);
-        if (ForegroundIsProcess(exeName)) {
-            front = true;
-            break;
-        }
-    }
-    if (!front) return false;
-    Sleep(900);  // 等内置 PDF 查看器载入
-    if (!ForegroundIsProcess(exeName)) return false;
-    INPUT in[4]{};
-    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_CONTROL;
-    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = 'P';
-    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = 'P'; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    in[3].type = INPUT_KEYBOARD; in[3].ki.wVk = VK_CONTROL; in[3].ki.dwFlags = KEYEVENTF_KEYUP;
-    return SendInput((UINT)_countof(in), in, sizeof(INPUT)) == _countof(in);
-}
-
-// PDF 打印交给浏览器：用默认浏览器打开 PDF，并调出浏览器自带的打印界面。
-bool PrintPdfInBrowser(const std::wstring& path) {
-    if (path.empty()) return false;
-    wchar_t full[MAX_PATH * 4]{};
-    DWORD fl = GetFullPathNameW(path.c_str(), (DWORD)_countof(full), full, nullptr);
-    std::wstring abs = (fl && fl < _countof(full)) ? std::wstring(full, fl) : path;
-
-    std::wstring browser = DefaultBrowserExe();
-    if (browser.empty()) return false;
-
-    wchar_t url[4096]{};
-    DWORD ul = (DWORD)_countof(url);
-    if (FAILED(UrlCreateFromPathW(abs.c_str(), url, &ul, 0)) || !url[0]) return false;
-
-    std::wstring cmd = L"\"" + browser + L"\" --new-window \"" + url + L"\"";
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-    cmdBuf.push_back(0);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
-        return false;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    SendBrowserPrintShortcut(browser);
-    return true;
-}
-
 }  // namespace
 
 // 取某页的位图；多页文档里不是当前页就现解一张（*owned 表示要自己 delete）
@@ -2856,9 +2762,7 @@ Gdiplus::Bitmap* ViewerApp::PrintSourcePage(int pageIndex, bool* owned) {
 
 void ViewerApp::PrintCurrent() {
     if (!doc_.Valid()) return;
-    // PDF 不走自绘光栅打印，直接交给浏览器内置 PDF 打印。
-    if (doc_.codec == Codec::Pdf && PrintPdfInBrowser(doc_.path)) return;
-    // 其余图片 / 图纸直接调用本机自带的打印对话框（PrintDlgW），不再走内置纸面预览。
+    // 所有格式（含 PDF）统一调用 Windows 系统打印对话框（PrintDlgW）。
     PrintNow();
 }
 
@@ -5045,6 +4949,28 @@ std::wstring ViewerApp::DefaultAppForExt(const wchar_t* ext) const {
 void ViewerApp::ApplyAssociation(bool on) {
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    auto writeProgId = [&](const std::wstring& pid) {
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, pid.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+            const wchar_t* desc = L"3A 全能看图王";
+            RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)desc, (DWORD)((wcslen(desc) + 1) * sizeof(wchar_t)));
+            RegCloseKey(hk);
+        }
+        std::wstring cmdKey = pid + L"\\shell\\open\\command";
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, cmdKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+            std::wstring cmd = L"\"" + std::wstring(exe) + L"\" \"%1\"";
+            RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)cmd.c_str(),
+                           (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hk);
+        }
+        std::wstring iconKey = pid + L"\\DefaultIcon";
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, iconKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+            std::wstring icon = std::wstring(exe) + L",0";
+            RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)icon.c_str(),
+                           (DWORD)((icon.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hk);
+        }
+    };
     for (int i = 0; i < kAssocCount; i++) {
         if (!cfg_.assocPick[i]) continue;
         std::wstring ext = kAssocExts[i];
@@ -5057,26 +4983,10 @@ void ViewerApp::ApplyAssociation(bool on) {
                                (DWORD)((progId.size() + 1) * sizeof(wchar_t)));
                 RegCloseKey(hk);
             }
-            std::wstring pid = L"Software\\Classes\\" + progId;
-            if (RegCreateKeyExW(HKEY_CURRENT_USER, pid.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-                const wchar_t* desc = L"3A 全能看图王";
-                RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)desc, (DWORD)((wcslen(desc) + 1) * sizeof(wchar_t)));
-                RegCloseKey(hk);
-            }
-            std::wstring cmdKey = pid + L"\\shell\\open\\command";
-            if (RegCreateKeyExW(HKEY_CURRENT_USER, cmdKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-                std::wstring cmd = L"\"" + std::wstring(exe) + L"\" \"%1\"";
-                RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)cmd.c_str(),
-                               (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
-                RegCloseKey(hk);
-            }
-            std::wstring iconKey = pid + L"\\DefaultIcon";
-            if (RegCreateKeyExW(HKEY_CURRENT_USER, iconKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-                std::wstring icon = std::wstring(exe) + L",0";
-                RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)icon.c_str(),
-                               (DWORD)((icon.size() + 1) * sizeof(wchar_t)));
-                RegCloseKey(hk);
-            }
+            writeProgId(L"Software\\Classes\\" + progId);
+            // 兼容改名前的旧开方式缓存：UserChoice 里仍可能记着 DoubaoPicViewer.<ext>，
+            // 旧 ProgID 被删掉会导致资源管理器每次打开都弹“选择一个应用”。
+            writeProgId(L"Software\\Classes\\DoubaoPicViewer" + ext);
         } else {
             // 只清理指向本程序的键
             wchar_t cur[256]{};
