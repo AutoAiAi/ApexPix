@@ -321,7 +321,7 @@ namespace {
 std::wstring UpdIniPath() {
     wchar_t dir[MAX_PATH]{};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, dir))) return L"";
-    std::wstring d = std::wstring(dir) + L"\\全能看图王";
+    std::wstring d = std::wstring(dir) + L"\\ApexPix";
     CreateDirectoryW(d.c_str(), nullptr);
     return d + L"\\settings.ini";
 }
@@ -466,7 +466,7 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
     if (Gdiplus::GdiplusStartup(&g_gdiToken, &gi, nullptr) != Gdiplus::Ok) return 1;
 
     // 隐藏模式：给资源管理器缩略图 DLL 调用，解一张图存 PNG
-    //  全能看图王.exe --thumb-png "<源文件>" "<输出.png>" [最大边长]
+    //  3A 全能看图王.exe --thumb-png "<源文件>" "<输出.png>" [最大边长]
     if (cmdLine && wcsncmp(cmdLine, L"--thumb-png ", 12) == 0) {
         std::vector<std::wstring> a;
         SplitArgs(cmdLine + 12, a);
@@ -482,7 +482,7 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
     }
 
     // 隐藏模式：把一份 CorelDRAW 稿子的每一页各存一张 PNG（调试矢量渲染用）
-    //  全能看图王.exe --cdr-dump "<源文件>" "<输出目录>" [最大边长]
+    //  3A 全能看图王.exe --cdr-dump "<源文件>" "<输出目录>" [最大边长]
     if (cmdLine && wcsncmp(cmdLine, L"--cdr-dump ", 11) == 0) {
         std::vector<std::wstring> a;
         SplitArgs(cmdLine + 11, a);
@@ -515,8 +515,8 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
     }
 
     // 隐藏模式：独立进程的 AiPhoto 下载窗口
-    //  全能看图王.exe --aiphoto-prompt    先问「没装 AiPhoto，要不要装」
-    //  全能看图王.exe --aiphoto-download  直接开始下载
+    //  3A 全能看图王.exe --aiphoto-prompt    先问「没装 AiPhoto，要不要装」
+    //  3A 全能看图王.exe --aiphoto-download  直接开始下载
     if (cmdLine && (wcscmp(cmdLine, L"--aiphoto-prompt") == 0 ||
                     wcscmp(cmdLine, L"--aiphoto-download") == 0)) {
         return RunAiPhotoDownloader(wcscmp(cmdLine, L"--aiphoto-prompt") == 0);
@@ -529,7 +529,7 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
     }
 
     // 隐藏模式：拉一次 AiPhoto 安装包（验证「编辑」按钮的多线程下载链路）
-    //  全能看图王.exe --aiphoto-fetch [输出目录]
+    //  3A 全能看图王.exe --aiphoto-fetch [输出目录]
     if (cmdLine && wcsncmp(cmdLine, L"--aiphoto-fetch", 15) == 0) {
         std::vector<std::wstring> a;
         if (cmdLine[15] == L' ') SplitArgs(cmdLine + 15, a);
@@ -669,7 +669,7 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
     if (aw > 0 && ww > aw - 60) ww = aw - 60;
     if (ah > 0 && hh > ah - 60) hh = ah - 60;
 
-    hwnd_ = CreateWindowExW(0, L"DoubaoImageViewer", L"全能看图王",
+    hwnd_ = CreateWindowExW(0, L"DoubaoImageViewer", L"3A 全能看图王",
                             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, CW_USEDEFAULT,
                             CW_USEDEFAULT, ww, hh, nullptr, nullptr, hInst, this);
     if (!hwnd_) return 1;
@@ -758,10 +758,10 @@ namespace {
 const wchar_t* const kAiPhotoUrl = L"https://github.com/autoaiai/AiPhoto/releases/latest";
 
 // 「设置 → 关于」里的官网 / 交流群入口（正式地址定了直接改这两行）
-const wchar_t* const kXpicSiteUrl = L"https://github.com/autoaiai/XPic";
-const wchar_t* const kXpicSiteText = L"https://github.com/autoaiai/XPic";
-const wchar_t* const kXpicGroupUrl = L"https://github.com/autoaiai/XPic/issues";
-const wchar_t* const kXpicGroupText = L"问题反馈与功能建议：https://github.com/autoaiai/XPic/issues";
+const wchar_t* const kXpicSiteUrl = L"https://github.com/AutoAiAi/ApexPix";
+const wchar_t* const kXpicSiteText = L"https://github.com/AutoAiAi/ApexPix";
+const wchar_t* const kXpicGroupUrl = L"https://github.com/AutoAiAi/ApexPix/issues";
+const wchar_t* const kXpicGroupText = L"问题反馈与功能建议：https://github.com/AutoAiAi/ApexPix/issues";
 
 bool AiPhotoFileExists(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
@@ -1440,7 +1440,7 @@ void ViewerApp::LayoutFsBar() {
 }
 
 void ViewerApp::ApplyTitle() {
-    std::wstring t = L"全能看图王";
+    std::wstring t = L"3A 全能看图王";
     if (!doc_.path.empty()) t += L" — " + BaseName(doc_.path);
     else if (!folder_.empty()) t += L" — " + BaseName(folder_);
     SetWindowTextW(hwnd_, t.c_str());
@@ -1551,10 +1551,8 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (wp == 9) {  // 启动后延迟自动检查更新
                 KillTimer(hwnd_, 9);
                 updCheckTimer_ = 0;
-                if (!UpdIniGet(L"AutoCheck", 1)) return 0;
-                long long now = (long long)time(nullptr);
-                long long last = UpdIniGet(L"LastCheck", 0);
-                if (now - last < 24 * 3600) return 0;  // 一天最多查一次
+                // 每次启动都检查最新版本（只查 GitHub releases/latest，开销很小），
+                // 保证有更新时总是能升到最新版。
                 StartUpdateCheck(false);
                 return 0;
             }
@@ -1643,6 +1641,7 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 updNotes_ = r->notes;
                 updPackage_ = r->url;
                 updFileName_ = r->fileName;
+                updInstaller_ = r->installer;
                 if (manual) {
                     updState_ = 2;
                 } else {
@@ -1669,8 +1668,12 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     updPackage_ = d->path;
                     UpdSavePending();
                     if (d->silent) {
-                        updState_ = 0;  // 后台更新：不提示，下次启动静默装上
-                        Upd::Log(L"ui: 后台下载完成 %ls（下次启动静默安装）", d->path);
+                        // 后台更新：下完立即静默安装并重启到新版本
+                        Upd::Log(L"ui: 后台下载完成 %ls，立即静默安装", d->path);
+                        delete d;
+                        d = nullptr;
+                        ApplyUpdateNow(true);
+                        return 0;
                     } else {
                         updState_ = 4;
                         Upd::Log(L"ui: 下载完成 %ls", d->path);
@@ -2575,7 +2578,7 @@ namespace {
 std::wstring FavoriteFilePath() {
     wchar_t buf[MAX_PATH]{};
     GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    std::wstring d = std::wstring(buf) + L"\\全能看图王";
+    std::wstring d = std::wstring(buf) + L"\\ApexPix";
     CreateDirectoryW(d.c_str(), nullptr);
     return d + L"\\favorites.txt";
 }
@@ -4042,7 +4045,7 @@ void ViewerApp::ShowRowMenu(int index, POINT screenPt) {
         case 4: BeginRename(index); break;
         case 5: DeleteFileAt(index); break;
         case 6:
-            if (SetWallpaper(path)) MessageBoxW(hwnd_, L"已设为桌面壁纸。", L"全能看图王",
+            if (SetWallpaper(path)) MessageBoxW(hwnd_, L"已设为桌面壁纸。", L"3A 全能看图王",
                                                 MB_OK | MB_ICONINFORMATION);
             break;
         default: break;
@@ -4055,7 +4058,7 @@ void ViewerApp::DeleteFileAt(int index) {
     std::wstring msg = L"确定要把\n" + files_[index].name + L"\n移到回收站吗？";
     if (MessageBoxW(hwnd_, msg.c_str(), L"删除文件", MB_YESNO | MB_ICONWARNING) != IDYES) return;
     if (!DeleteToRecycleBin(hwnd_, path)) {
-        MessageBoxW(hwnd_, L"删除失败，文件可能被占用。", L"全能看图王", MB_OK | MB_ICONERROR);
+        MessageBoxW(hwnd_, L"删除失败，文件可能被占用。", L"3A 全能看图王", MB_OK | MB_ICONERROR);
         return;
     }
     StopAnimTimer();
@@ -4129,7 +4132,7 @@ void ViewerApp::CommitRename(bool accept) {
         return;
     }
     if (!MoveFileW(oldPath.c_str(), newPath.c_str())) {
-        MessageBoxW(hwnd_, L"重命名失败：目标文件已存在或名称非法。", L"全能看图王",
+        MessageBoxW(hwnd_, L"重命名失败：目标文件已存在或名称非法。", L"3A 全能看图王",
                     MB_OK | MB_ICONERROR);
         InvalidateSide();
         return;
@@ -4251,7 +4254,7 @@ void ViewerApp::SaveCropped() {
                         MB_OK | MB_ICONINFORMATION);
             return;
         }
-        MessageBoxW(hwnd_, L"保存失败，请检查路径或格式。", L"全能看图王", MB_OK | MB_ICONERROR);
+        MessageBoxW(hwnd_, L"保存失败，请检查路径或格式。", L"3A 全能看图王", MB_OK | MB_ICONERROR);
     } else {
         delete cropped;
     }
@@ -4283,7 +4286,7 @@ void ViewerApp::SaveCurrentAs() {
         MessageBoxW(hwnd_, (L"已保存到：\n" + out).c_str(), L"保存成功",
                     MB_OK | MB_ICONINFORMATION);
     } else {
-        MessageBoxW(hwnd_, L"保存失败，请检查路径或格式。", L"全能看图王", MB_OK | MB_ICONERROR);
+        MessageBoxW(hwnd_, L"保存失败，请检查路径或格式。", L"3A 全能看图王", MB_OK | MB_ICONERROR);
     }
 }
 
@@ -4309,7 +4312,7 @@ const wchar_t* kThumbNames[8] = {L"AI", L"PSD", L"PSB", L"PDF", L"TBI", L"TIF", 
 std::wstring SettingsIniPath() {
     wchar_t dir[MAX_PATH]{};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, dir))) return L"";
-    std::wstring d = std::wstring(dir) + L"\\全能看图王";
+    std::wstring d = std::wstring(dir) + L"\\ApexPix";
     CreateDirectoryW(d.c_str(), nullptr);
     std::wstring p = d + L"\\settings.ini";
     // 改名后首次启动：把旧目录下的配置一次性迁过来
@@ -4980,7 +4983,7 @@ void ViewerApp::ApplyAssociation(bool on) {
     for (int i = 0; i < kAssocCount; i++) {
         if (!cfg_.assocPick[i]) continue;
         std::wstring ext = kAssocExts[i];
-        std::wstring progId = L"DoubaoPicViewer" + ext;
+        std::wstring progId = L"ApexPix" + ext;
         HKEY hk = nullptr;
         std::wstring extKey = L"Software\\Classes\\" + ext;
         if (on) {
@@ -4991,7 +4994,7 @@ void ViewerApp::ApplyAssociation(bool on) {
             }
             std::wstring pid = L"Software\\Classes\\" + progId;
             if (RegCreateKeyExW(HKEY_CURRENT_USER, pid.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-                const wchar_t* desc = L"全能看图王";
+                const wchar_t* desc = L"3A 全能看图王";
                 RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)desc, (DWORD)((wcslen(desc) + 1) * sizeof(wchar_t)));
                 RegCloseKey(hk);
             }
@@ -5231,7 +5234,7 @@ static bool WriteThumbKeys(HKEY root, const std::wstring& dll) {
     if (RegCreateKeyExW(root, clsidKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) !=
         ERROR_SUCCESS)
         return false;
-    const wchar_t* name = L"全能看图王 缩略图";
+    const wchar_t* name = L"3A 全能看图王 缩略图";
     RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE*)name,
                    (DWORD)((wcslen(name) + 1) * sizeof(wchar_t)));
     RegCloseKey(k);
@@ -5299,7 +5302,7 @@ static bool ThumbProviderInstalled() {
     return false;
 }
 // ---------------- 自动更新：界面与流程 ----------------
-// 参照 AiPhoto：查到新版本先默默下好（下到 %LOCALAPPDATA%\全能看图王\updates），
+// 参照 AiPhoto：查到新版本先默默下好（下到 %LOCALAPPDATA%\3A 全能看图王\updates），
 // 下完提示「立即重启」；没点的话下次启动静默装（新版本起来后会自己清掉 pending）。
 
 void ViewerApp::UpdLayout() {
@@ -5385,11 +5388,11 @@ void ViewerApp::StartUpdateDownload(bool silent) {
 
     std::wstring url = updPackage_;
     std::wstring name = updFileName_;
-    if (name.empty()) name = L"XPiC-update.exe";
+    if (name.empty()) name = L"ApexPix-update.exe";
     std::wstring safe;
     for (wchar_t c : name)
         if (iswalnum(c) || c == L'.' || c == L'-' || c == L'_') safe.push_back(c);
-    if (safe.empty()) safe = L"XPiC-update.exe";
+    if (safe.empty()) safe = L"ApexPix-update.exe";
     std::wstring path = Upd::UpdatesDir() + L"\\" + safe;
     DeleteFileW(path.c_str());
 
@@ -5432,8 +5435,10 @@ void ViewerApp::ApplyUpdateNow(bool silent) {
     }
     wchar_t target[MAX_PATH]{};
     GetModuleFileNameW(nullptr, target, MAX_PATH);
-    Upd::Log(L"ui: 安装 pkg=%ls", updPackage_.c_str());
-    if (!Upd::LaunchApply(updPackage_, target)) {
+    Upd::Log(L"ui: 安装 pkg=%ls installer=%d", updPackage_.c_str(), updInstaller_ ? 1 : 0);
+    bool launched = updInstaller_ ? Upd::LaunchInstallerUpdate(updPackage_, target)
+                                  : Upd::LaunchApply(updPackage_, target);
+    if (!launched) {
         Upd::Log(L"ui: 启动更新进程失败");
         if (silent) return;
         updState_ = 6;
@@ -5442,6 +5447,7 @@ void ViewerApp::ApplyUpdateNow(bool silent) {
         Invalidate();
         return;
     }
+    if (updInstaller_) UpdClearPending();  // 安装包自己会重启程序，清掉待装标记避免二次启动安装
     DestroyWindow(hwnd_);  // 剩下的交给新进程：等本进程退出 → 覆盖 → 重启
 }
 
@@ -5455,6 +5461,7 @@ void ViewerApp::UpdSavePending() {
     wsprintfW(tries, L"%d", updTries_);
     WritePrivateProfileStringW(L"Pending", L"Version", updVersion_.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Pending", L"File", name.c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Pending", L"Install", updInstaller_ ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Pending", L"Tries", tries, ini.c_str());
 }
 
@@ -5479,6 +5486,7 @@ void ViewerApp::UpdLoadPending() {
     }
     updVersion_ = ver;
     updPackage_ = pkg;
+    updInstaller_ = GetPrivateProfileIntW(L"Pending", L"Install", 0, ini.c_str()) != 0;
     updTries_ = tries;
     if (tries == 0) {
         updTries_ = 1;

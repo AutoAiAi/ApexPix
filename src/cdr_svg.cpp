@@ -4,7 +4,7 @@
 //   libcdr 读私有格式 → librevenge 的 SVG 生成器把每页写成 SVG → SVG 渲染
 // 好处是完全在进程内完成，不需要装 CorelDRAW，也不依赖 COM。
 //
-// 本文件把这套做法接到「全能看图王」：libcdr 生成 SVG 后直接喂给已有的
+// 本文件把这套做法接到「3A 全能看图王」：libcdr 生成 SVG 后直接喂给已有的
 // svg_renderer，不再自己实现一套绘图回调。
 //
 // 两个必须自己处理的细节：

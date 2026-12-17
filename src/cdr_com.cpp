@@ -25,7 +25,7 @@ std::wstring CacheDir() {
     std::wstring base;
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH * 2)) base = buf;
     if (base.empty()) base = L".";
-    std::wstring root = base + L"\\全能看图王";
+    std::wstring root = base + L"\\ApexPix";
     std::wstring dir = root + L"\\cdr_cache";
     CreateDirectoryW(root.c_str(), nullptr);
     CreateDirectoryW(dir.c_str(), nullptr);

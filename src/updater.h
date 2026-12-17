@@ -1,5 +1,5 @@
 #pragma once
-// 自动更新：从 GitHub 仓库 autoaiai/XPic 的 Release 取最新版本
+// 自动更新：从 GitHub 仓库 AutoAiAi/ApexPix 的 Release 取最新版本
 // （做法参照 AiPhoto：查版本 → 后台下载 → 校验 PE 头 → 结束后台替换 exe 再启动）
 #include <windows.h>
 #include <string>
@@ -23,6 +23,7 @@ struct Latest {
     bool ok = false;         // 请求本身是否成功
     bool hasUpdate = false;  // 是否比本机新
     bool noRelease = false;  // 仓库还没有发布
+    bool installer = false;  // 更新资源是安装包（Inno Setup），不是裸 exe
     std::wstring version;    // 归一化版本号
     std::wstring tag;        // 原始 tag
     std::wstring url;        // 安装包下载地址（.exe / .zip）
@@ -66,14 +67,14 @@ std::wstring AiPhotoLocalInstaller();
 // SHA-256 十六进制（小写）；失败返回 false
 bool Sha256File(const std::wstring& path, std::wstring* hex);
 
-// %LOCALAPPDATA%\全能看图王\packages
+// %LOCALAPPDATA%\ApexPix\packages
 std::wstring PackagesDir();
 
-// %LOCALAPPDATA%\全能看图王\updates
+// %LOCALAPPDATA%\ApexPix\updates
 std::wstring UpdatesDir();
 std::wstring PendingFile();   // 记着「已下载待安装」的版本与路径
 
-// 记一行日志到 %LOCALAPPDATA%\全能看图王\updates\update.log（排错用）
+// 记一行日志到 %LOCALAPPDATA%\ApexPix\updates\update.log（排错用）
 void Log(const wchar_t* fmt, ...);
 
 // 解压 zip（调 PowerShell Expand-Archive），返回里面挑出来的 exe
@@ -82,6 +83,8 @@ bool ExtractZip(const std::wstring& zip, const std::wstring& dir, std::wstring* 
 
 // 启动新版本 exe，让它在本进程退出后覆盖 target 再启动 target
 bool LaunchApply(const std::wstring& newExe, const std::wstring& targetExe);
+// 安装包更新：静默运行 Inno Setup 安装包覆盖当前目录，装完由安装包自动重启程序
+bool LaunchInstallerUpdate(const std::wstring& setupExe, const std::wstring& targetExe);
 // 处理 --apply-update "<target>" <pid>：等待、覆盖、重启，返回退出码
 int RunApplyUpdate(const std::wstring& args);
 

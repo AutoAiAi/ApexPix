@@ -1,4 +1,4 @@
-# 全能看图王（Universal Image Viewer）
+# 3A 全能看图王（ApexPix）
 
 用 **C++17 + Win32 API + GDI+ / WIC** 从零手写的图片查看器，无任何第三方框架依赖，编译产物是单个 exe，双击即用。
 
@@ -26,7 +26,7 @@
 - **文件关联**：格式关联表（9 种格式的勾选 + 当前默认应用），勾选「开启格式关联保护功能」后可「应用到已勾选的格式」——只写 `HKCU\Software\Classes`（当前用户），不动 HKLM；还有「提示关联格式 / 不再弹提示」；缩略图预览按格式开关（AI / PSD / PSB / PDF / TBI / TIF / RAW / WEBP）与缩略图格式角标
 - **幻灯片**：顺序 / 随机、循环、倒序、间隔 1~120 秒（± 步进）、过渡效果（无 / 淡入淡出）、播放背景（纯黑 / 深灰 / 白色）与预览框；面板里可直接「开始播放」，看图时 `F5` 开始/停止，`Esc` 退出
 
-设置存在 `%APPDATA%\全能看图王\settings.ini`，删掉即回到默认。无界面自检：`全能看图王.exe --settings-dump` 导出当前设置，`--settings-layout` 导出四页控件矩形。
+设置存在 `%APPDATA%\ApexPix\settings.ini`，删掉即回到默认。无界面自检：`ApexPix.exe --settings-dump` 导出当前设置，`--settings-layout` 导出四页控件矩形。
 
 ---
 
@@ -241,7 +241,7 @@
 ## 目录结构
 
 ```
-全能看图王/
+ApexPix/
 ├─ src/
 │  ├─ main.cpp            程序入口
 │  ├─ viewer_app.h        主窗口类、主题色、控件与状态
@@ -270,7 +270,7 @@
 │  └─ build_deps.ps1      一次性编译三个静态库（改库版本时才需要重跑）
 ├─ samples/               测试样本（QOI / EMF / WMF / GIF / WebP / SVG / PSD / PDF / 多页+图案 / 透明度 / 混合模式 / AI / EPS / EXR / DXF / JPG）
 ├─ tools/                 样本生成与无界面自测程序（svg/psd/pdf/eps/exr/dxf/cdr/多页/透明度/混合模式）
-├─ bin/全能看图王.exe  编译产物
+├─ bin/ApexPix.exe  编译产物
 └─ build.ps1              一键编译
 ```
 

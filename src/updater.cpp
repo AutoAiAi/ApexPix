@@ -1,7 +1,7 @@
 // 自动更新（GitHub Release）
 // ---------------------------------------------------------------------------
 // 参照 AiPhoto 的做法，但这里只有一个 exe，不需要安装器：
-//   ① 查 https://api.github.com/repos/autoaiai/XPic/releases/latest
+//   ① 查 https://api.github.com/repos/AutoAiAi/ApexPix/releases/latest
 //   ② 有新版本就在后台把安装包下到 %LOCALAPPDATA%\全能看图王\updates
 //   ③ 下完验 PE 头（远端返回错误页时别把 HTML 当 exe）
 //   ④ 用户点「立即更新」→ 启动新 exe 的 --apply-update 模式：等旧进程退出，
@@ -26,8 +26,8 @@
 
 namespace Upd {
 
-const wchar_t* kRepoPage = L"https://github.com/autoaiai/XPic";
-const wchar_t* kRepoApiLatest = L"https://api.github.com/repos/autoaiai/XPic/releases/latest";
+const wchar_t* kRepoPage = L"https://github.com/AutoAiAi/ApexPix";
+const wchar_t* kRepoApiLatest = L"https://api.github.com/repos/AutoAiAi/ApexPix/releases/latest";
 
 // ---------------------------------------------------------------- 小工具
 
@@ -306,7 +306,7 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& body, std::wstring* e
         if (err) *err = L"地址格式不对";
         return false;
     }
-    HINTERNET ses = WinHttpOpen(L"XPiC-Updater/1.0 (+https://github.com/autoaiai/XPic)",
+    HINTERNET ses = WinHttpOpen(L"ApexPix-Updater/1.0 (+https://github.com/AutoAiAi/ApexPix)",
                                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                 WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) {
@@ -327,7 +327,7 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& body, std::wstring* e
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
             WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
             const wchar_t* hdr =
-                L"User-Agent: XPiC-Updater/1.0\r\n"
+                L"User-Agent: ApexPix-Updater/1.0\r\n"
                 L"Accept: application/vnd.github+json\r\n"
                 L"Cache-Control: no-cache\r\n";
             if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
@@ -431,6 +431,7 @@ Latest FetchLatest() {
     const JVal* assets = root.get(L"assets");
     std::wstring exeUrl, exeName, zipUrl, zipName;
     long long exeSize = 0;
+    bool exeInstaller = false;
     if (assets && assets->t == JVal::ARR) {
         for (const auto& a : assets->arr) {
             if (a.t != JVal::OBJ) continue;
@@ -442,10 +443,16 @@ Latest FetchLatest() {
             const JVal* sz = a.get(L"size");
             long long bytes = (sz && sz->t == JVal::NUM) ? (long long)sz->num : 0;
             if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".exe") {
-                if (exeUrl.empty()) {
+                // 安装包（如 ApexPix-1.0.0-win-x64.exe）优先于裸 exe：装完会同步
+                // 更新快捷方式、卸载项和缩略图组件；裸 exe 仍兼容旧的覆盖更新方式。
+                bool isSetup = lower.find(L"win-x64") != std::wstring::npos ||
+                               lower.find(L"setup") != std::wstring::npos ||
+                               lower.find(L"installer") != std::wstring::npos;
+                if (exeUrl.empty() || (isSetup && !exeInstaller)) {
                     exeUrl = url;
                     exeName = name;
                     exeSize = bytes;
+                    exeInstaller = isSetup;
                 }
             } else if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".zip") {
                 if (zipUrl.empty()) {
@@ -459,6 +466,7 @@ Latest FetchLatest() {
         r.url = exeUrl;
         r.fileName = exeName;
         r.size = exeSize;
+        r.installer = exeInstaller;
     } else if (!zipUrl.empty()) {
         r.url = zipUrl;
         r.fileName = zipName;
@@ -478,7 +486,7 @@ std::wstring UpdatesDir() {
     wchar_t appdata[MAX_PATH]{};
     std::wstring dir;
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, appdata)))
-        dir = std::wstring(appdata) + L"\\全能看图王\\updates";
+        dir = std::wstring(appdata) + L"\\ApexPix\\updates";
     else
         dir = L".\\updates";
     // 逐级建
@@ -551,7 +559,7 @@ bool Download(const std::wstring& url, const std::wstring& path, volatile LONG* 
         return false;
     }
 
-    HINTERNET ses = WinHttpOpen(L"XPiC-Updater/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET ses = WinHttpOpen(L"ApexPix-Updater/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     bool ok = false;
     if (ses) {
@@ -566,7 +574,7 @@ bool Download(const std::wstring& url, const std::wstring& path, volatile LONG* 
             if (req) {
                 DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
                 WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
-                const wchar_t* hdr = L"User-Agent: XPiC-Updater/1.0\r\n";
+                const wchar_t* hdr = L"User-Agent: ApexPix-Updater/1.0\r\n";
                 if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                     WinHttpReceiveResponse(req, nullptr)) {
                     DWORD code = 0, cl = sizeof(code);
@@ -666,7 +674,7 @@ bool ProbeRanges(const std::wstring& url, long long* total, bool* acceptRanges,
         if (err) *err = L"下载地址格式不对";
         return false;
     }
-    HINTERNET ses = WinHttpOpen(L"XPiC-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET ses = WinHttpOpen(L"ApexPix-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     bool ok = false;
     if (ses) {
@@ -682,7 +690,7 @@ bool ProbeRanges(const std::wstring& url, long long* total, bool* acceptRanges,
             if (req) {
                 DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
                 WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
-                const wchar_t* hdr = L"User-Agent: XPiC-Dl/1.0\r\nRange: bytes=0-0\r\n";
+                const wchar_t* hdr = L"User-Agent: ApexPix-Dl/1.0\r\nRange: bytes=0-0\r\n";
                 if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                     WinHttpReceiveResponse(req, nullptr)) {
                     DWORD code = 0, cl = sizeof(code);
@@ -737,7 +745,7 @@ std::vector<std::wstring> BuildMirrors(const std::wstring& url) {
 double SampleSpeed(const std::wstring& url) {
     Url u;
     if (!CrackUrl(url, u)) return 0.0;
-    HINTERNET ses = WinHttpOpen(L"XPiC-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET ses = WinHttpOpen(L"ApexPix-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return 0.0;
     WinHttpSetTimeouts(ses, 9000, 9000, 9000, 9000);
@@ -752,7 +760,7 @@ double SampleSpeed(const std::wstring& url) {
         if (req) {
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
             WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
-            const wchar_t* hdr = L"User-Agent: XPiC-Dl/1.0\r\nAccept-Encoding: identity\r\n"
+            const wchar_t* hdr = L"User-Agent: ApexPix-Dl/1.0\r\nAccept-Encoding: identity\r\n"
                                  L"Range: bytes=0-1048575\r\n";
             if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(req, nullptr)) {
@@ -801,7 +809,7 @@ long long PullChunkOnce(HINTERNET ses, HINTERNET& con, const Url& u, HANDLE file
         WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
         wchar_t hdr[192];
         wsprintfW(hdr,
-                  L"User-Agent: XPiC-Dl/1.0\r\nAccept-Encoding: identity\r\n"
+                  L"User-Agent: ApexPix-Dl/1.0\r\nAccept-Encoding: identity\r\n"
                   L"Connection: keep-alive\r\nRange: bytes=%I64d-%I64d\r\n", from, end);
         if (WinHttpSendRequest(req, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
             WinHttpReceiveResponse(req, nullptr)) {
@@ -990,7 +998,7 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
             HANDLE file = CreateFileW(pathCopy.c_str(), GENERIC_WRITE,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL, nullptr);
-            HINTERNET ses = WinHttpOpen(L"XPiC-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            HINTERNET ses = WinHttpOpen(L"ApexPix-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
             if (file == INVALID_HANDLE_VALUE || !ses) {
                 if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
@@ -1159,7 +1167,7 @@ std::wstring PackagesDir() {
     wchar_t appdata[MAX_PATH]{};
     std::wstring dir;
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, appdata)))
-        dir = std::wstring(appdata) + L"\\全能看图王\\packages";
+        dir = std::wstring(appdata) + L"\\ApexPix\\packages";
     else
         dir = L".\\packages";
     std::wstring cur;
@@ -1353,6 +1361,31 @@ bool LaunchApply(const std::wstring& newExe, const std::wstring& targetExe) {
     if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
         return false;
     Log(L"apply: 已启动更新进程 cmd=%ls", cmd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool LaunchInstallerUpdate(const std::wstring& setupExe, const std::wstring& targetExe) {
+    std::wstring dir = targetExe;
+    size_t slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        dir.resize(slash);
+    else
+        dir.clear();
+
+    std::wstring cmd = L"\"" + setupExe +
+                       L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS";
+    if (!dir.empty()) cmd += L" /DIR=\"" + dir + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
+                        &pi))
+        return false;
+    Log(L"apply-installer: 已启动安装包 cmd=%ls", cmd.c_str());
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;

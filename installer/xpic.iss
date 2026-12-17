@@ -1,11 +1,11 @@
-﻿; 全能看图王（XPic）安装包脚本
+﻿; 3A 全能看图王（ApexPix）安装包脚本
 ; 使用 Inno Setup 7 编译：ISCC.exe installer\xpic.iss
 
-#define MyAppName "全能看图王"
+#define MyAppName "3A 全能看图王"
 #define MyAppVersion "1.0.0"
-#define MyAppPublisher "XPic"
-#define MyAppURL "https://github.com/autoaiai/XPic"
-#define MyAppExeName "全能看图王.exe"
+#define MyAppPublisher "ApexPix"
+#define MyAppURL "https://github.com/AutoAiAi/ApexPix"
+#define MyAppExeName "ApexPix.exe"
 
 [Setup]
 AppId={{8B5E6D4C-2F71-4A9E-B3D5-7C1A9E6F2048}
@@ -16,14 +16,14 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={autopf}\{#MyAppName}
+DefaultDirName={autopf}\ApexPix
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
-PrivilegesRequired=admin
+PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputDir=..\dist\全能看图王-{#MyAppVersion}-win-x64
-OutputBaseFilename=全能看图王-{#MyAppVersion}-win-x64
+OutputDir=..\dist\ApexPix-{#MyAppVersion}-win-x64
+OutputBaseFilename=ApexPix-{#MyAppVersion}-win-x64
 SetupIconFile=..\src\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -38,13 +38,13 @@ AllowNoIcons=yes
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Tasks]
-Name: "assoc"; Description: "将「全能看图王」关联为图片/设计稿文档的默认打开程序（安装完成后会再次确认）"; GroupDescription: "文件关联："; Flags: checkedonce
+Name: "assoc"; Description: "将「3A 全能看图王」关联为图片/设计稿文档的默认打开程序（安装完成后会再次确认）"; GroupDescription: "文件关联："; Flags: checkedonce
 Name: "thumbs"; Description: "启用资源管理器缩略图（PSD / PDF / CDR / AI 等格式）"; GroupDescription: "资源管理器缩略图："; Flags: checkedonce
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加图标："; Flags: unchecked
 
 [Files]
 Source: "..\bin\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\bin\thumbprov.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\bin\thumbprov.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -54,6 +54,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-thumbs"; Flags: runhidden; Tasks: thumbs; StatusMsg: "正在注册资源管理器缩略图..."
 Filename: "{app}\{#MyAppExeName}"; Description: "运行 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: IsSilentMode
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--unregister-thumbs"; Flags: runhidden; RunOnceId: "UnregisterThumbs"
@@ -68,6 +69,11 @@ procedure SHChangeNotify(wEventId: Integer; uFlags: UINT; dwItem1, dwItem2: Inte
 
 var
   AssocExts: array of String;
+
+function IsSilentMode(): Boolean;
+begin
+  Result := WizardSilent;
+end;
 
 procedure InitAssocExts();
 begin
@@ -96,9 +102,9 @@ begin
   for i := 0 to GetArrayLength(AssocExts) - 1 do
   begin
     ext := AssocExts[i];
-    progId := 'DoubaoPicViewer' + ext;
+    progId := 'ApexPix' + ext;
     RegWriteStringValue(HKCU, 'Software\Classes\' + ext, '', progId);
-    RegWriteStringValue(HKCU, 'Software\Classes\' + progId, '', '全能看图王');
+    RegWriteStringValue(HKCU, 'Software\Classes\' + progId, '', '3A 全能看图王');
     cmd := '"' + exePath + '" "%1"';
     RegWriteStringValue(HKCU, 'Software\Classes\' + progId + '\shell\open\command', '', cmd);
     RegWriteStringValue(HKCU, 'Software\Classes\' + progId + '\DefaultIcon', '', exePath + ',0');
@@ -115,11 +121,12 @@ begin
   for i := 0 to GetArrayLength(AssocExts) - 1 do
   begin
     ext := AssocExts[i];
-    progId := 'DoubaoPicViewer' + ext;
+    progId := 'ApexPix' + ext;
     if RegQueryStringValue(HKCU, 'Software\Classes\' + ext, '', cur) and
-       (CompareText(cur, progId) = 0) then
+       ((CompareText(cur, progId) = 0) or (CompareText(cur, 'DoubaoPicViewer' + ext) = 0)) then
       RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\' + ext);
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\' + progId);
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\DoubaoPicViewer' + ext);
   end;
   SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, 0, 0);
 end;
@@ -133,7 +140,7 @@ begin
     if WizardIsTaskSelected('assoc') then
     begin
       Msg := '安装已完成。' + Chr(13) + Chr(10) + Chr(13) + Chr(10) +
-        '是否现在将「全能看图王」设为图片与设计稿文档（JPG / PNG / PSD / PDF / AI / CDR 等 36 种格式）的默认打开程序？' +
+        '是否现在将「3A 全能看图王」设为图片与设计稿文档（JPG / PNG / PSD / PDF / AI / CDR 等 36 种格式）的默认打开程序？' +
         Chr(13) + Chr(10) + Chr(13) + Chr(10) +
         '选择“否”不影响软件使用；之后可在软件托盘中随时开启文件关联。';
       if WizardSilent or (MsgBox(Msg, mbConfirmation, MB_YESNO) = IDYES) then

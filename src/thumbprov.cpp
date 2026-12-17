@@ -4,11 +4,11 @@
 //       系统自己不认识的格式也显示缩略图。
 //
 // 做法：本 DLL 不带任何解码器，只做 COM 门面——收到请求后调用同目录下的
-//       全能看图王.exe --thumb-png "<源文件>" "<临时.png>" <边长>，
+//       ApexPix.exe --thumb-png "<源文件>" "<临时.png>" <边长>，
 //       再把生成的 PNG 读成 HBITMAP 交回资源管理器。
 //       解码逻辑只维护一份（app 里那套三级解码链），DLL 不会被撑大。
 //
-// 注册：全能看图王.exe --register-thumbs / --unregister-thumbs
+// 注册：ApexPix.exe --register-thumbs / --unregister-thumbs
 #include <windows.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -53,7 +53,7 @@ static void EnsureExePath() {
     std::wstring p = dll;
     size_t slash = p.find_last_of(L'\\');
     g_exePath =
-        (slash == std::wstring::npos) ? L"全能看图王.exe" : p.substr(0, slash + 1) + L"全能看图王.exe";
+        (slash == std::wstring::npos) ? L"ApexPix.exe" : p.substr(0, slash + 1) + L"ApexPix.exe";
 }
 
 static void EnsureGdiplus() {

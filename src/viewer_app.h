@@ -662,6 +662,7 @@ private:
     bool updManual_ = false;
     int updTries_ = 0;  // pending 安装重试次数，防止无限重启
     std::wstring updVersion_, updNotes_, updError_, updPackage_, updFileName_;
+bool updInstaller_ = false;  // 待装资源是 Inno Setup 安装包
     volatile LONG updPct_ = 0;
     volatile LONG updBusy_ = 0;
     int updHover_ = 0, updPress_ = 0;

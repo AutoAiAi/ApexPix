@@ -493,7 +493,7 @@ void ViewerApp::PaintToolbar(Graphics& g) {
     g.FillRectangle(&line, 0.0f, (REAL)(rcToolbar_.bottom - 1), (REAL)W_, 1.0f);
     g.FillRectangle(&line, 0.0f, (REAL)rcBar_.top, (REAL)W_, 1.0f);
 
-    // ---- 标题栏左侧：应用图标 + 文件名 + 尺寸/大小 - 全能看图王 - 页码 缩放 ----
+    // ---- 标题栏左侧：应用图标 + 文件名 + 尺寸/大小 - 3A 全能看图王 - 页码 缩放 ----
     float cy = (float)rcToolbar_.bottom / 2.0f;
     float ix = SF(14);
     float is = SF(17);
@@ -510,12 +510,12 @@ void ViewerApp::PaintToolbar(Graphics& g) {
     if (cont_ && rcPdfPill_.right > rcPdfPill_.left)
         rightLimit = std::min(rightLimit, (float)rcPdfPill_.left - SF(12));
 
-    std::wstring name = doc_.Valid() ? BaseNameOf(doc_.path) : L"全能看图王";
+    std::wstring name = doc_.Valid() ? BaseNameOf(doc_.path) : L"3A 全能看图王";
     std::wstring meta;
     if (doc_.Valid()) {
         wchar_t mb[96];
         swprintf(mb, 96, L" (%d×%d像素, ", doc_.w, doc_.h);
-        meta = mb + FormatSize(doc_.bytes) + L") - 全能看图王";
+        meta = mb + FormatSize(doc_.bytes) + L") - 3A 全能看图王";
     }
     std::wstring tail;
     if (doc_.Valid()) {
@@ -1373,7 +1373,7 @@ void ViewerApp::PaintSettings(Graphics& g) {
     g.DrawLine(&titleLine, card.X, card.Y + S(40), card.X + card.Width, card.Y + S(40));
     Text(g, L"设置", fBold_, RectF(card.X + SF(18), card.Y, SF(120), (REAL)S(40)),
          UI::Col(UI::kText), 0);
-    Text(g, L"全能看图王", fSmall_,
+    Text(g, L"3A 全能看图王", fSmall_,
          RectF(card.X + SF(58), card.Y, SF(220), (REAL)S(40)), UI::Col(UI::kTextFaint), 0);
 
     // 关闭按钮

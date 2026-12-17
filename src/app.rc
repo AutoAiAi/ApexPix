@@ -18,12 +18,12 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName",      "XPic"
-            VALUE "FileDescription",  "全能看图王"
+            VALUE "CompanyName",      "ApexPix"
+            VALUE "FileDescription",  "3A 全能看图王"
             VALUE "FileVersion",      "1.0.0.0"
-            VALUE "InternalName",     "XPiC"
+            VALUE "InternalName",     "ApexPix"
             VALUE "LegalCopyright",   "Copyright (C) 2026"
-            VALUE "ProductName",      "全能看图王"
+            VALUE "ProductName",      "3A 全能看图王"
             VALUE "ProductVersion",   "1.0.0"
         END
     END

@@ -70,7 +70,15 @@ Push-Location $work
 try {
     $res = 'app_res.o'
     if ($windres -and (Test-Path -LiteralPath 'app.rc')) {
-        & $windres 'app.rc' -O coff -o $res
+        $shimDir = Join-Path $env:TEMP 'ucrt_shim'
+        if (Test-Path -LiteralPath (Join-Path $shimDir 'cc1.exe')) {
+            # windres 自己调 gcc 预处理会因缺 UCRT 转发 DLL 静默失败；
+            # 指定 g++ 作预处理器并 -x c（走 cc1）+ -B 补齐目录
+            & $windres "--preprocessor=$gxx" '--preprocessor-arg=-E' '--preprocessor-arg=-x' `
+                '--preprocessor-arg=c' "--preprocessor-arg=-B$shimDir\" 'app.rc' '-O' 'coff' '-o' $res
+        } else {
+            & $windres 'app.rc' -O coff -o $res
+        }
         if ($LASTEXITCODE -ne 0) { throw 'windres 编译资源失败' }
     } else {
         $res = $null
@@ -83,6 +91,13 @@ try {
         '-DUNICODE', '-D_UNICODE', '-DNOMINMAX',
         '-I', '.'
     )
+    # 本机若缺 UCRT 的 api-ms-win-crt-*.dll（cc1plus/cc1 会静默起不来），
+    # 用一个补齐了运行库的目录承接编译器组件；存在就挂上去。
+    $shim = Join-Path $env:TEMP 'ucrt_shim'
+    if (Test-Path -LiteralPath (Join-Path $shim 'cc1plus.exe')) {
+        Write-Host "使用编译器运行库补齐目录: $shim"
+        $cxxFlags += @('-B', "$shim\")
+    }
     if ($haveCdr) {
         $cxxFlags += @('-I', 'tp\cdr\inc', '-I', 'tp\rv\inc', '-I', 'tp\lcms\include')
     }
@@ -128,11 +143,12 @@ try {
     $ErrorActionPreference = $oldEap
     if ($code -ne 0) { throw "编译失败 (exit $code)" }
 
-    $out = Join-Path $binDir '全能看图王.exe'
+    $out = Join-Path $binDir 'ApexPix.exe'
     Copy-Item -LiteralPath (Join-Path $work 'viewer.exe') -Destination $out -Force
 
     # 资源管理器缩略图提供程序（COM in-proc server），壳子而已，不含解码器
     $dllFlags = @('-std=c++17', '-O2', '-Wall', '-shared', '-DUNICODE', '-D_UNICODE', '-DNOMINMAX')
+    if (Test-Path -LiteralPath (Join-Path $shim 'cc1plus.exe')) { $dllFlags += @('-B', "$shim\") }
     $dllLibs = @('-static', '-static-libgcc', '-static-libstdc++', '-lgdiplus', '-lole32',
                  '-luuid', '-lshell32', '-loleaut32', '-lgdi32', '-luser32', '-ladvapi32')
     Write-Host '编译缩略图提供程序...'
