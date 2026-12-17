@@ -67,6 +67,38 @@ std::wstring NormalizeVersion(const std::wstring& s) {
     return v;
 }
 
+// GitHub 的 updated_at（如 2026-12-17T02:23:19Z）→ 100ns ticks；解析失败返回 0。
+static unsigned long long IsoUtcTicks(const std::wstring& s) {
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, sec = 0;
+    if (swscanf_s(s.c_str(), L"%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &sec) != 6) return 0;
+    if (y < 2000 || mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
+    SYSTEMTIME st{};
+    st.wYear = (WORD)y;
+    st.wMonth = (WORD)mo;
+    st.wDay = (WORD)d;
+    st.wHour = (WORD)h;
+    st.wMinute = (WORD)mi;
+    st.wSecond = (WORD)sec;
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&st, &ft)) return 0;
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return u.QuadPart;
+}
+
+// 当前 exe 的创建时间（安装/覆盖成文件的时间），用来判断同版本资源是否比本机新。
+static unsigned long long ExeCreationTicks() {
+    wchar_t exe[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(exe, GetFileExInfoStandard, &fad)) return 0;
+    ULARGE_INTEGER u;
+    u.LowPart = fad.ftCreationTime.dwLowDateTime;
+    u.HighPart = fad.ftCreationTime.dwHighDateTime;
+    return u.QuadPart;
+}
+
 int CompareVersion(const std::wstring& a, const std::wstring& b) {
     std::wstring x = NormalizeVersion(a), y = NormalizeVersion(b);
     const wchar_t* p = x.c_str();
@@ -430,6 +462,8 @@ Latest FetchLatest() {
     // 选资源：优先 exe，其次 zip
     const JVal* assets = root.get(L"assets");
     std::wstring exeUrl, exeName, zipUrl, zipName;
+    std::wstring exeUpdated, zipUpdated;
+    unsigned long long exeUpdatedTicks = 0, zipUpdatedTicks = 0;
     long long exeSize = 0;
     bool exeInstaller = false;
     if (assets && assets->t == JVal::ARR) {
@@ -453,11 +487,15 @@ Latest FetchLatest() {
                     exeName = name;
                     exeSize = bytes;
                     exeInstaller = isSetup;
+                    exeUpdated = a.str(L"updated_at");
+                    exeUpdatedTicks = IsoUtcTicks(exeUpdated);
                 }
             } else if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".zip") {
                 if (zipUrl.empty()) {
                     zipUrl = url;
                     zipName = name;
+                    zipUpdated = a.str(L"updated_at");
+                    zipUpdatedTicks = IsoUtcTicks(zipUpdated);
                 }
             }
         }
@@ -474,9 +512,17 @@ Latest FetchLatest() {
         r.error = L"这次发布里没有 exe / zip 安装包";
         return r;
     }
-    r.hasUpdate = CompareVersion(r.version, CurrentVersion()) > 0;
-    Log(L"check: 最新=%ls 本机=%ls 有更新=%d pkg=%ls", r.version.c_str(),
-        CurrentVersion().c_str(), r.hasUpdate ? 1 : 0, r.url.c_str());
+    // 版本号不升时（保持 1.0.1），用 Release 资源更新时间判断是否换了新构建：
+    // 资源比本机 exe 创建时间新，就认为有更新，安装后创建时间变新就不会重复更新。
+    const unsigned long long assetTicks = !exeUrl.empty() ? exeUpdatedTicks : zipUpdatedTicks;
+    const unsigned long long localTicks = ExeCreationTicks();
+    const int vcmp = CompareVersion(r.version, CurrentVersion());
+    const bool sameVerNewerAsset = (vcmp == 0 && assetTicks > 0 && localTicks > 0 &&
+                                    assetTicks > localTicks);
+    r.hasUpdate = vcmp > 0 || sameVerNewerAsset;
+    Log(L"check: 最新=%ls 本机=%ls 有更新=%d(版本=%d 同版本新资源=%d) pkg=%ls", r.version.c_str(),
+        CurrentVersion().c_str(), r.hasUpdate ? 1 : 0, vcmp, sameVerNewerAsset ? 1 : 0,
+        r.url.c_str());
     return r;
 }
 

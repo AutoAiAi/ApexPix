@@ -2749,13 +2749,24 @@ Gdiplus::Bitmap* ViewerApp::PrintSourcePage(int pageIndex, bool* owned) {
     DIB32 tmp;
     if (!DecodePageThumb(doc_.path, doc_.codec, pageIndex, tmp, 2400)) return nullptr;
     if (tmp.w <= 0 || tmp.h <= 0) return nullptr;
-    Gdiplus::Bitmap src(tmp.w, tmp.h, tmp.stride, PixelFormat32bppPARGB, tmp.bits.data());
-    if (src.GetLastStatus() != Gdiplus::Ok) return nullptr;
-    Gdiplus::Bitmap* copy = src.Clone(0, 0, tmp.w, tmp.h, PixelFormat32bppPARGB);
+    // 不能直接用 src.Clone：src 是基于外部像素缓冲的 Bitmap，Clone 出来的对象在 tmp 释放后
+    // 会变空白（实测多页打印第 2 页起整页空白）。这里拷贝进 GDI+ 自己分配内存的 Bitmap。
+    Gdiplus::Bitmap* copy = new Gdiplus::Bitmap(tmp.w, tmp.h, PixelFormat32bppPARGB);
     if (!copy || copy->GetLastStatus() != Gdiplus::Ok) {
         delete copy;
         return nullptr;
     }
+    Gdiplus::Rect rr(0, 0, tmp.w, tmp.h);
+    Gdiplus::BitmapData bd{};
+    if (copy->LockBits(&rr, Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, &bd) != Gdiplus::Ok) {
+        delete copy;
+        return nullptr;
+    }
+    const int rowBytes = std::min(tmp.stride, bd.Stride > 0 ? bd.Stride : -bd.Stride);
+    for (int y = 0; y < tmp.h; ++y)
+        memcpy((BYTE*)bd.Scan0 + (ptrdiff_t)y * bd.Stride,
+               tmp.bits.data() + (size_t)y * (size_t)tmp.stride, (size_t)rowBytes);
+    copy->UnlockBits(&bd);
     if (owned) *owned = true;
     return copy;
 }
@@ -5455,7 +5466,7 @@ void ViewerApp::UpdLoadPending() {
     if (!pkg.empty() && pkg.find(L':') == std::wstring::npos)  // 存的是文件名
         pkg = Upd::UpdatesDir() + L"\\" + pkg;
     if (!ver[0] || pkg.empty() || GetFileAttributesW(pkg.c_str()) == INVALID_FILE_ATTRIBUTES ||
-        Upd::CompareVersion(ver, XPIC_VERSION) <= 0) {
+        Upd::CompareVersion(ver, XPIC_VERSION) < 0) {
         UpdClearPending();
         return;
     }
