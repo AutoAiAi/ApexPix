@@ -12,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -24,6 +25,15 @@ struct Obj;
 using ObjP = std::shared_ptr<Obj>;
 
 const std::string kEmpty;
+
+// PDF_STATS 诊断计数：仅当环境变量 PDF_STATS 置位时累计（生产路径零额外开销）
+static const bool g_pdfStatsOn = getenv("PDF_STATS") != nullptr;
+static long long g_pdfStatImg = 0, g_pdfStatImgPx = 0, g_pdfStatImgMs = 0;
+static long long g_pdfStatImgHit = 0;
+static long long g_pdfStatRunMs = 0, g_pdfStatOpMs = 0;  // 内容流解析 vs 算子执行
+static long long g_pdfStatPath = 0, g_pdfStatText = 0;
+static long long g_pdfStatPathMs = 0;
+static long long g_pdfStatFill = 0, g_pdfStatStroke = 0, g_pdfStatTextMs = 0;
 
 struct Obj {
     enum T { Nul, Bool, Num, Str, Name, Arr, Dict, Stream, Ref } t = Nul;
@@ -539,6 +549,62 @@ public:
     std::vector<uint8_t> buf;
     std::map<int, ObjP> objs;
     std::map<int, std::vector<uint8_t>> cache;
+    std::mutex cacheMutex_;
+    size_t cacheBytes_ = 0;
+    static constexpr size_t kMaxStreamCacheBytes = (size_t)4 * 1024 * 1024;
+    static constexpr size_t kStreamCacheBudget = (size_t)96 * 1024 * 1024;
+
+    // 图像像素缓存（Doc 级）：WIC 解码 + ICC 换算在大图上要几百毫秒，
+    // 缩放/翻页重绘同一张图不该重做。键是 XObject 对象指针（Doc 存活期内稳定）。
+    struct PixEntry {
+        int w = 0;
+        int h = 0;
+        ULONGLONG used = 0;
+        std::vector<uint8_t> bgra;  // PixelFormat32bppPARGB
+    };
+    static constexpr size_t kPixCacheBudget = (size_t)64 * 1024 * 1024;
+
+    std::shared_ptr<const PixEntry> GetPix(const void* key) {
+        std::lock_guard<std::mutex> lk(pixMutex_);
+        auto it = pixCache_.find(key);
+        if (it == pixCache_.end()) return nullptr;
+        it->second->used = GetTickCount64();
+        return it->second;
+    }
+
+    void PutPix(const void* key, std::shared_ptr<PixEntry> e) {
+        if (!e || e->bgra.empty()) return;
+        const size_t sz = e->bgra.size();
+        if (sz > kPixCacheBudget / 2) return;  // 单张过大的不缓存，避免挤掉其它
+        std::lock_guard<std::mutex> lk(pixMutex_);
+        auto old = pixCache_.find(key);
+        if (old != pixCache_.end()) {
+            pixBytes_ -= old->second->bgra.size();
+            pixCache_.erase(old);
+        }
+        while (pixBytes_ + sz > kPixCacheBudget && !pixCache_.empty()) {
+            auto lru = pixCache_.begin();
+            for (auto i = pixCache_.begin(); i != pixCache_.end(); ++i)
+                if (i->second->used < lru->second->used) lru = i;
+            pixBytes_ -= lru->second->bgra.size();
+            pixCache_.erase(lru);
+        }
+        e->used = GetTickCount64();
+        pixBytes_ += sz;
+        pixCache_[key] = std::move(e);
+    }
+
+    size_t PixBytes() {
+        std::lock_guard<std::mutex> lk(pixMutex_);
+        return pixBytes_;
+    }
+
+private:
+    std::map<const void*, std::shared_ptr<PixEntry>> pixCache_;
+    size_t pixBytes_ = 0;
+    std::mutex pixMutex_;
+
+public:
 
     bool Load(const std::wstring& path) {
         if (!ReadWholeFile(path, buf)) return false;
@@ -565,8 +631,12 @@ public:
 
     std::vector<uint8_t> Decode(const ObjP& s) {
         if (!s || s->t != Obj::Stream) return {};
-        auto it = cache.find((int)(intptr_t)s.get());
-        // 不缓存，直接解
+        const int key = (int)(intptr_t)s.get();
+        {
+            std::lock_guard<std::mutex> lk(cacheMutex_);
+            auto it = cache.find(key);
+            if (it != cache.end()) return it->second;  // 同一页缩放重绘 / 多页共用资源时省掉解压
+        }
         std::vector<uint8_t> data = s->data;
 
         ObjP filter = Res(s->Get("Filter"));
@@ -618,6 +688,14 @@ public:
                     }
                     if (!applyOne(f->str, prm)) break;
                 }
+            }
+        }
+        {
+            // 小流才缓存（内容流/图像流），大图不占内存
+            std::lock_guard<std::mutex> lk(cacheMutex_);
+            if (data.size() <= kMaxStreamCacheBytes && cacheBytes_ + data.size() <= kStreamCacheBudget) {
+                cacheBytes_ += data.size();
+                cache[key] = data;
             }
         }
         return data;
@@ -818,6 +896,14 @@ static std::vector<FontFamily*>& EmbFamilyArrays() {
     return v;
 }
 
+// 每个内嵌字体单独一个 PrivateFontCollection：所有字体塞进同一个集合时
+// GetFamilies 返回的是全集，取最后一个拿到的可能不是刚添加的字体（会错用成
+// 之前加载过的子集字体，导致部分汉字缺字、字距错乱）。
+static std::vector<std::unique_ptr<PrivateFontCollection>>& EmbFontCollections() {
+    static std::vector<std::unique_ptr<PrivateFontCollection>> v;
+    return v;
+}
+
 static void EmbDbg(const char* s, long a = -1, long b = -1) {
     if (!getenv("PDF_EMB_TRACE")) return;
     char p[512];
@@ -846,8 +932,7 @@ static FontFamily* LoadEmbeddedFamily(const std::vector<uint8_t>& data) {
     EmbFontKeepAlive().push_back(data);  // AddMemoryFont 不拷贝内存，字节得一直活着
     const std::vector<uint8_t>& keep = EmbFontKeepAlive().back();
 
-    static PrivateFontCollection* pfc = nullptr;
-    if (!pfc) pfc = new PrivateFontCollection();
+    std::unique_ptr<PrivateFontCollection> pfc(new PrivateFontCollection());
     INT before = pfc->GetFamilyCount();
     Status st = pfc->AddMemoryFont(keep.data(), (INT)keep.size());
     dbg("add", (long)st, (long)before);
@@ -865,8 +950,13 @@ static FontFamily* LoadEmbeddedFamily(const std::vector<uint8_t>& data) {
     INT found = 0;
     Status gs = pfc->GetFamilies(n, fams, &found);
     dbg("families", (long)gs, (long)found);
-    FontFamily* fam = (found > 0) ? &fams[found - 1] : nullptr;
-    if (fam) EmbFamilyArrays().push_back(fams);  // 保住数组，fam 指向其中最后一个新族
+    FontFamily* fam = (gs == Ok && found > 0) ? &fams[found - 1] : nullptr;
+    if (fam) {
+        EmbFontCollections().push_back(std::move(pfc));  // 集合必须活着，字体族才有效
+        EmbFamilyArrays().push_back(fams);                // 保住数组，fam 指向其中元素
+    } else {
+        delete[] fams;
+    }
     EmbFamilyCache()[key] = fam;
     dbg("done", fam ? 1 : 0, -1);
     return fam;
@@ -1109,6 +1199,46 @@ wchar_t MapSimpleChar(Doc& doc, ObjP fobj, uint32_t code) {
 
 // ---------------- 内容流解释 ----------------
 
+// 位图 → Doc 级像素缓存条目
+static std::shared_ptr<Doc::PixEntry> GrabPixels(Bitmap* bmp) {
+    if (!bmp || bmp->GetLastStatus() != Ok) return nullptr;
+    const int w = (int)bmp->GetWidth(), h = (int)bmp->GetHeight();
+    if (w <= 0 || h <= 0) return nullptr;
+    auto e = std::make_shared<Doc::PixEntry>();
+    e->w = w;
+    e->h = h;
+    e->bgra.resize((size_t)w * h * 4);
+    Rect lr(0, 0, w, h);
+    BitmapData bd;
+    if (bmp->LockBits(&lr, ImageLockModeRead, PixelFormat32bppPARGB, &bd) != Ok) return nullptr;
+    for (int y = 0; y < h; ++y)
+        memcpy(e->bgra.data() + (size_t)y * w * 4, (BYTE*)bd.Scan0 + (size_t)y * bd.Stride,
+               (size_t)w * 4);
+    bmp->UnlockBits(&bd);
+    return e;
+}
+
+// Doc 级像素缓存条目 → 新位图（缩放/翻页重绘时只花一次 memcpy）
+static Bitmap* PixelsToBitmap(const Doc::PixEntry& e) {
+    if (e.w <= 0 || e.h <= 0 || e.bgra.size() < (size_t)e.w * e.h * 4) return nullptr;
+    Bitmap* bmp = new Bitmap(e.w, e.h, PixelFormat32bppPARGB);
+    if (!bmp || bmp->GetLastStatus() != Ok) {
+        delete bmp;
+        return nullptr;
+    }
+    Rect lr(0, 0, e.w, e.h);
+    BitmapData bd;
+    if (bmp->LockBits(&lr, ImageLockModeWrite, PixelFormat32bppPARGB, &bd) != Ok) {
+        delete bmp;
+        return nullptr;
+    }
+    for (int y = 0; y < e.h; ++y)
+        memcpy((BYTE*)bd.Scan0 + (size_t)y * bd.Stride,
+               e.bgra.data() + (size_t)y * e.w * 4, (size_t)e.w * 4);
+    bmp->UnlockBits(&bd);
+    return bmp;
+}
+
 struct GState {
     Mat ctm;
     double lw = 1;
@@ -1192,6 +1322,12 @@ private:
         return (cur_.bm != 0 || cur_.smask != nullptr) && dst_ && !inLayer_;
     }
 
+    // 连续「同状态纯描边」合并成一批再画：CAD 类稿件一页几十万条线段，
+    // 逐条 DrawPath 光是设变换/裁剪就占八成时间。批次只在状态（ctm/颜色/线宽/
+    // 虚线/裁剪）完全一致时累积，任何其它绘制或状态变化前先刷出，绘制顺序不变。
+    void FlushStrokeBatch();
+    bool StrokeBatchMatches(const Color& c, REAL lw, float a, Region* clip, const Mat& ctm) const;
+
     Doc& doc_;
     Graphics* g_;
     Graphics* mainG_;
@@ -1213,6 +1349,17 @@ private:
     std::vector<ObjP> resStack_;
     std::map<void*, Bitmap*> imageCache_;
     std::map<std::wstring, Font*> fontCache_;
+    std::map<void*, FontRes> fontResCache_;
+    // 描边批次
+    GraphicsPath batch_;
+    bool batchOn_ = false;
+    Mat batchCtm_;
+    Color batchCol_;
+    REAL batchLw_ = 0;
+    float batchA_ = 1;
+    int batchDashN_ = 0;
+    double batchDash_[8] = {0};
+    Region* batchClip_ = nullptr;
     // ExtGState /SMask 的整页 alpha 图（同一蒙版对象只烘一次）
     Bitmap* maskBits_ = nullptr;
     ObjP maskObj_;
@@ -1500,6 +1647,7 @@ void Interp::CompositeLayer(const Rect& bb, int bm) {
 }
 
 void Interp::ApplyClip() {
+    FlushStrokeBatch();
     if (!hasPath_) return;
     GraphicsPath tmp;
     tmp.AddPath(&path_, false);
@@ -1867,6 +2015,7 @@ static Color ComposeColor(Doc& doc, ObjP cs, const std::vector<double>& v) {
 }
 
 void Interp::FillShading(ObjP sh) {
+    FlushStrokeBatch();
     if (!sh) return;
     int type = (int)sh->N("ShadingType", 2);
     if (type != 2 && type != 3) return;
@@ -2021,6 +2170,7 @@ void Interp::FillShading(ObjP sh) {
 
 // 平铺图案（PatternType 1）：把 /XObject 的内容在 /BBox 网格里重复绘制
 bool Interp::DoTilingPattern(ObjP pat, int depth) {
+    FlushStrokeBatch();
     if (!pat || depth > 4) return false;
     ObjP xo = doc_.Res(pat->Get("XObject"));
     if (!xo || xo->t != Obj::Stream) return false;
@@ -2118,11 +2268,80 @@ bool Interp::DoTilingPattern(ObjP pat, int depth) {
     return drawn > 0;
 }
 
+bool Interp::StrokeBatchMatches(const Color& c, REAL lw, float a, Region* clip,
+                                const Mat& ctm) const {
+    if (!batchOn_) return false;
+    if (clip != batchClip_) return false;
+    if (c.GetValue() != batchCol_.GetValue() || lw != batchLw_ || a != batchA_) return false;
+    if (cur_.dashCount != batchDashN_) return false;
+    for (int i = 0; i < cur_.dashCount && i < 8; ++i)
+        if (cur_.dash[i] != batchDash_[i]) return false;
+    return ctm.a == batchCtm_.a && ctm.b == batchCtm_.b && ctm.c == batchCtm_.c &&
+           ctm.d == batchCtm_.d && ctm.e == batchCtm_.e && ctm.f == batchCtm_.f;
+}
+
+void Interp::FlushStrokeBatch() {
+    if (!batchOn_) return;
+    batchOn_ = false;
+    if (batch_.GetPointCount() <= 0) {
+        batch_.Reset();
+        return;
+    }
+    Color sc((BYTE)std::max(0.0f, std::min(255.0f, batchCol_.GetA() * batchA_)), batchCol_.GetR(),
+             batchCol_.GetG(), batchCol_.GetB());
+    Matrix ident(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    g_->SetTransform(&ident);
+    g_->SetClip(batchClip_ ? batchClip_ : clip_);
+    Matrix m = batchCtm_.ToG();
+    g_->SetTransform(&m);
+    Pen pen(sc, batchLw_);
+    if (batchDashN_ > 0) {
+        std::vector<REAL> dashes;
+        for (int i = 0; i < batchDashN_ && i < 8; ++i)
+            dashes.push_back((REAL)std::max(0.01, batchDash_[i]));
+        if (!dashes.empty()) pen.SetDashPattern(dashes.data(), (INT)dashes.size());
+    }
+    batch_.SetFillMode(FillModeWinding);
+    g_->DrawPath(&pen, &batch_);
+    batch_.Reset();
+}
+
 void Interp::PaintPath(bool fill, bool stroke, bool eo) {
     if (!hasPath_) return;
+    if (g_pdfStatsOn) {
+        g_pdfStatPath++;
+        if (fill) g_pdfStatFill++;
+        if (stroke) g_pdfStatStroke++;
+    }
+    ULONGLONG statT0 = g_pdfStatsOn ? GetTickCount64() : 0;
 
     int bm = cur_.bm;
     bool lay = LayerNeeded() && BeginLayer();
+
+    // 纯描边 + 状态稳定 → 攒进批次，稍后一次性画（CAD 图纸能有几十万条线段）。
+    // 只用不透明颜色合并：半透明多次叠加会被记成一次，颜色就变了。
+    // 填充不合并：CAD 稿里填充/描边高频交替，合并反而不断打断描边批次。
+    if (stroke && !fill && !lay && cur_.dashCount <= 8 && cur_.strokeA >= 0.999f &&
+        cur_.fillPat.empty() && cur_.strokePat.empty()) {
+        Color raw = cur_.stroke;
+        REAL lw = (REAL)std::max(0.05, cur_.lw);
+        if (!StrokeBatchMatches(raw, lw, cur_.strokeA, clip_, cur_.ctm)) {
+            FlushStrokeBatch();
+            batchOn_ = true;
+            batchCol_ = raw;
+            batchLw_ = lw;
+            batchA_ = cur_.strokeA;
+            batchDashN_ = cur_.dashCount;
+            for (int i = 0; i < 8; ++i) batchDash_[i] = i < cur_.dashCount ? cur_.dash[i] : 0;
+            batchClip_ = clip_;
+            batchCtm_ = cur_.ctm;
+        }
+        batch_.AddPath(&path_, false);
+        if (batch_.GetPointCount() > 40000) FlushStrokeBatch();
+        if (g_pdfStatsOn) g_pdfStatPathMs += (long long)(GetTickCount64() - statT0);
+        return;
+    }
+    FlushStrokeBatch();  // 填充/图案描边/分层：先把之前攒的描边按原顺序画掉
 
     Matrix ident(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
     Matrix m = cur_.ctm.ToG();
@@ -2203,15 +2422,29 @@ void Interp::PaintPath(bool fill, bool stroke, bool eo) {
     }
 
     if (lay) EndLayer(bm);
+    if (g_pdfStatsOn) g_pdfStatPathMs += (long long)(GetTickCount64() - statT0);
 }
 
 void Interp::ShowText(const std::string& bytes) {
+    FlushStrokeBatch();
+    ULONGLONG statT0 = g_pdfStatsOn ? GetTickCount64() : 0;
+    if (g_pdfStatsOn) g_pdfStatText++;
     ObjP res = resStack_.empty() ? nullptr : resStack_.back();
     ObjP fonts = res ? doc_.Res(res->Get("Font")) : nullptr;
     if (!fonts) return;
     ObjP fobj = doc_.Res(fonts->Get(cur_.fontKey));
+    // 字体描述（/Widths、/ToUnicode CMap、内嵌字体）按对象缓存：同一字体在一页里
+    // 往往被上百个文字段引用，每次重建 CMap 要多花几百毫秒。
     FontRes fr;
-    BuildFont(doc_, fobj, fr);
+    {
+        auto it = fontResCache_.find((void*)fobj.get());
+        if (it != fontResCache_.end()) {
+            fr = it->second;
+        } else {
+            BuildFont(doc_, fobj, fr);
+            fontResCache_[(void*)fobj.get()] = fr;
+        }
+    }
 
     std::wstring text;
     std::vector<double> adv;
@@ -2304,9 +2537,15 @@ void Interp::ShowText(const std::string& bytes) {
     GraphicsPath runPath;
     // 不用 Font::GetFamily：GDI+ 的 FontFamily 副本与 Font 共享同一底层对象，
     // 副本析构会连着底层一起删，字体被缓存复用后就踩空了。
-    FontFamily famByName(fr.family.c_str());
-    FontFamily* fam = fr.embFam ? fr.embFam : &famByName;
-    EmbDbg("st_fam", fr.embFam ? 1 : 0, (long)fam->GetLastStatus());
+    // FontFamily 只在「字形转路径」时才需要：从字体名构造一次要加载字体面，
+    // 普通填充文本每段都造一遍会白花一半以上的文字渲染时间。
+    std::unique_ptr<FontFamily> famOwned;
+    FontFamily* fam = fr.embFam;
+    if (pathMode && !fam) {
+        famOwned.reset(new FontFamily(fr.family.c_str()));
+        fam = famOwned.get();
+    }
+    if (fam) EmbDbg("st_fam", fr.embFam ? 1 : 0, (long)fam->GetLastStatus());
 
     int bm = cur_.bm;
     bool lay = LayerNeeded() && BeginLayer();
@@ -2319,7 +2558,8 @@ void Interp::ShowText(const std::string& bytes) {
             wchar_t one[2] = {text[i], 0};
             if (pathMode) {
                 GraphicsPath gp;
-                if (gp.AddString(one, -1, fam, (INT)font->GetStyle(), 1.0f, PointF(0.0f, -0.82f),
+                if (fam && fam->GetLastStatus() == Ok &&
+                    gp.AddString(one, -1, fam, (INT)font->GetStyle(), 1.0f, PointF(0.0f, -0.82f),
                                  &fmt) == Ok) {
                     Matrix flip(1.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f);
                     gp.Transform(&flip);
@@ -2363,6 +2603,7 @@ void Interp::ShowText(const std::string& bytes) {
     }
 
     if (lay) EndLayer(bm);
+    if (g_pdfStatsOn) g_pdfStatTextMs += (long long)(GetTickCount64() - statT0);
 }
 
 double OpNum(std::vector<ObjP>& a, size_t i, double def = 0) {
@@ -2375,6 +2616,12 @@ std::string OpName(std::vector<ObjP>& a, size_t i, const char* def = "") {
 }
 
 void Interp::Op(const std::string& o, std::vector<ObjP>& a) {
+    // 除「构路径 / 描绘路径」外，任何算子执行前先刷出攒着的描边批次：
+    // 变换、裁剪、文字、图像、颜色状态都可能改变后续绘制结果，顺序不能错。
+    if (o != "m" && o != "l" && o != "c" && o != "v" && o != "y" && o != "h" && o != "re" &&
+        o != "S" && o != "s" && o != "f" && o != "F" && o != "f*" && o != "B" && o != "b" &&
+        o != "B*" && o != "b*" && o != "n" && o != "W" && o != "W*")
+        FlushStrokeBatch();
     if (o == "q") {
         Saved s;
         s.st = cur_;
@@ -2777,11 +3024,22 @@ Bitmap* Interp::ImageBits(ObjP x) {
     if (!x) return nullptr;
     auto it = imageCache_.find((void*)x.get());
     if (it != imageCache_.end()) return it->second;
+    ULONGLONG statT0 = GetTickCount64();
 
     int w = (int)x->N("Width", 0), h = (int)x->N("Height", 0);
     if (w <= 0 || h <= 0 || w > 20000 || h > 20000) {
         imageCache_[(void*)x.get()] = nullptr;
         return nullptr;
+    }
+
+    // Doc 级像素缓存：同一张图在缩放、翻页、多页共用时只解一次。
+    // 命中时只剩一次 memcpy，省掉 WIC 解码 + CMYK→RGB 的 ICC 换算（大图可达数百毫秒）。
+    if (auto pix = doc_.GetPix(x.get())) {
+        if (Bitmap* bmp = PixelsToBitmap(*pix)) {
+            imageCache_[(void*)x.get()] = bmp;
+            if (g_pdfStatsOn) g_pdfStatImgHit++;
+            return bmp;
+        }
     }
 
     std::string filter = x->S("Filter");
@@ -3026,7 +3284,15 @@ Bitmap* Interp::ImageBits(ObjP x) {
         }
     }
 
+    // 解码结果放进 Doc 级像素缓存（软蒙版已烘进 alpha，结果确定可复用）
+    if (outBmp) doc_.PutPix(x.get(), GrabPixels(outBmp));
+
     imageCache_[(void*)x.get()] = outBmp;
+    if (outBmp && g_pdfStatsOn) {
+        g_pdfStatImg++;
+        g_pdfStatImgPx += (long long)w * h;
+        g_pdfStatImgMs += (long long)(GetTickCount64() - statT0);
+    }
     return outBmp;
 }
 
@@ -3228,6 +3494,7 @@ void Interp::DrawImageBmp(Bitmap* bmp, const PointF* pts, float alpha) {    if (
 }
 
 void Interp::DoImage(ObjP x, const Mat& ctm) {
+    FlushStrokeBatch();
     Bitmap* bmp = ImageBits(x);
     if (!bmp) return;
 
@@ -3358,8 +3625,10 @@ void Interp::DoXObject(const std::string& name) {
 
 void Interp::Run(const std::vector<uint8_t>& data, ObjP res, int depth) {
     if (depth > 8 || data.empty()) return;
+    FlushStrokeBatch();  // 外层流攒的描边先按原顺序画掉，再进入这一层
     resStack_.push_back(res);
 
+    ULONGLONG runT0 = g_pdfStatsOn ? GetTickCount64() : 0;
     Lexer l(data.data(), data.size());
     std::vector<ObjP> ops;
     while (true) {
@@ -3411,7 +3680,11 @@ void Interp::Run(const std::vector<uint8_t>& data, ObjP res, int depth) {
                 }
                 continue;
             }
-            Op(w, ops);
+            {
+                ULONGLONG opT0 = g_pdfStatsOn ? GetTickCount64() : 0;
+                Op(w, ops);
+                if (g_pdfStatsOn) g_pdfStatOpMs += (long long)(GetTickCount64() - opT0);
+            }
             ops.clear();
         } else {
             size_t before = l.Pos();
@@ -3423,7 +3696,9 @@ void Interp::Run(const std::vector<uint8_t>& data, ObjP res, int depth) {
             ops.push_back(v);
         }
     }
+    FlushStrokeBatch();  // 本层内容结束，攒下的描边立即画出（层级/裁剪即将恢复）
     resStack_.pop_back();
+    if (g_pdfStatsOn) g_pdfStatRunMs += (long long)(GetTickCount64() - runT0);
 }
 
 // ---------------- 页面定位 ----------------
@@ -3537,6 +3812,114 @@ bool CollectAllPages(Doc& doc, ObjP catalog, std::vector<PageRef>& pages) {
         CollectPages(doc, catalog, nullptr, mb0, cb0, false, 1.0, 0, pages, 0, &seen);
     }
     return !pages.empty();
+}
+
+// ---------------- 文档解析缓存 ----------------
+// 打开一个 PDF 会多次走解析入口：首屏渲染、书签、连续阅读逐页、缩放重绘、缩略图。
+// 每次 Doc::Load 都要把整个文件扫一遍并拷出所有流，几十 MB 的稿子每页重来一次就是
+// 几百毫秒。这里按 路径+大小+修改时间 缓存解析结果（对象表 + 页面树），跨调用复用。
+
+struct PdfDocRef {
+    std::shared_ptr<Doc> doc;
+    std::vector<PageRef> pages;
+    ObjP catalog;
+};
+
+struct PdfDocCacheEntry {
+    std::wstring key;
+    std::shared_ptr<Doc> doc;
+    std::vector<PageRef> pages;
+    ObjP catalog;
+    size_t bytes = 0;
+    unsigned long long lastUse = 0;
+};
+
+static std::mutex g_pdfCacheMutex;
+static std::vector<PdfDocCacheEntry> g_pdfCache;
+static unsigned long long g_pdfCacheTick = 0;
+static const size_t kPdfCacheBudget = (size_t)320 * 1024 * 1024;  // 解析结果总内存上限
+static const size_t kPdfCacheMaxFiles = 4;
+
+static std::wstring PdfCacheKey(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return std::wstring();
+    ULARGE_INTEGER sz, wt;
+    sz.LowPart = fad.nFileSizeLow;
+    sz.HighPart = fad.nFileSizeHigh;
+    wt.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    wt.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    wchar_t tail[96];
+    swprintf(tail, 96, L"|%llu|%llu", (unsigned long long)sz.QuadPart,
+             (unsigned long long)wt.QuadPart);
+    return path + tail;
+}
+
+static size_t PdfDocBytes(const Doc& doc) {
+    size_t n = doc.buf.capacity();
+    for (auto& kv : doc.objs) {
+        ObjP o = kv.second;
+        if (!o) continue;
+        n += sizeof(Obj) + o->str.capacity() + o->data.capacity();
+        n += o->arr.capacity() * sizeof(ObjP);
+        n += o->dict.capacity() * sizeof(std::pair<std::string, ObjP>);
+        for (auto& kv2 : o->dict) n += kv2.first.capacity();
+    }
+    return n;
+}
+
+// 取（或解析）一份文档；失败返回 false。pages/catalog 一并缓存，省掉每次遍历页树。
+static bool AcquirePdfDoc(const std::wstring& path, PdfDocRef& out) {
+    std::wstring key = PdfCacheKey(path);
+    if (key.empty()) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_pdfCacheMutex);
+        for (auto& e : g_pdfCache) {
+            if (e.key == key) {
+                e.lastUse = ++g_pdfCacheTick;
+                out.doc = e.doc;
+                out.pages = e.pages;
+                out.catalog = e.catalog;
+                return true;
+            }
+        }
+    }
+
+    auto doc = std::make_shared<Doc>();
+    if (!doc->Load(path)) return false;
+    ObjP catalog = FindCatalog(*doc);
+    if (!catalog) return false;
+    std::vector<PageRef> pages;
+    if (!CollectAllPages(*doc, catalog, pages)) return false;
+
+    out.doc = doc;
+    out.pages = pages;
+    out.catalog = catalog;
+
+    size_t bytes = PdfDocBytes(*doc);
+    std::lock_guard<std::mutex> lk(g_pdfCacheMutex);
+    for (auto& e : g_pdfCache)
+        if (e.key == key) return true;  // 已被别的线程放入
+    PdfDocCacheEntry e;
+    e.key = key;
+    e.doc = doc;
+    e.pages = pages;
+    e.catalog = catalog;
+    e.bytes = bytes;
+    e.lastUse = ++g_pdfCacheTick;
+    g_pdfCache.push_back(std::move(e));
+    // 超预算或超文件数：先扔最久没用的（保留正在用的那个）
+    for (;;) {
+        size_t total = 0;
+        for (auto& x : g_pdfCache) total += x.bytes + (x.doc ? x.doc->PixBytes() : 0);
+        if ((total <= kPdfCacheBudget && g_pdfCache.size() <= kPdfCacheMaxFiles) ||
+            g_pdfCache.size() <= 1)
+            break;
+        size_t victim = 0;
+        for (size_t i = 1; i < g_pdfCache.size(); ++i)
+            if (g_pdfCache[i].lastUse < g_pdfCache[victim].lastUse) victim = i;
+        g_pdfCache.erase(g_pdfCache.begin() + (std::ptrdiff_t)victim);
+    }
+    return true;
 }
 
 // ---- 书签（/Outlines） ----
@@ -3659,12 +4042,9 @@ int LookupNamedDest(Doc& doc, ObjP catalog, ObjP nameObj) {
 // 只要第一页的可见框尺寸（pt），给外部换算用，不做渲染
 bool PdfPageSizePts(const std::wstring& path, double* outW, double* outH) {
     if (!outW || !outH) return false;
-    Doc doc;
-    if (!doc.Load(path)) return false;
-    ObjP catalog = FindCatalog(doc);
-    if (!catalog) return false;
-    std::vector<PageRef> pages;
-    if (!CollectAllPages(doc, catalog, pages)) return false;
+    PdfDocRef ref;
+    if (!AcquirePdfDoc(path, ref)) return false;
+    const std::vector<PageRef>& pages = ref.pages;
     const PageRef& p = pages[0];
     double box[4] = {p.mb[0], p.mb[1], p.mb[2], p.mb[3]};
     if (p.hasCrop) {
@@ -3704,15 +4084,14 @@ bool DecodePdfFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     out = DIB32();
     if (pageCount) *pageCount = 0;
 
-    Doc doc;
-    if (!doc.Load(path)) return false;
+    PdfDocRef ref;
+    if (!AcquirePdfDoc(path, ref)) return false;
+    Doc& doc = *ref.doc;
 
-    // 找 Catalog：优先用 trailer 里 /Root 指向的那一个
-    ObjP catalog = FindCatalog(doc);
+    ObjP catalog = ref.catalog;
     if (!catalog) return false;
 
-    std::vector<PageRef> pages;
-    if (!CollectAllPages(doc, catalog, pages)) return false;
+    const std::vector<PageRef>& pages = ref.pages;
     if (pageCount) *pageCount = (int)pages.size();
 
     if (pageIndex < 0) pageIndex = 0;
@@ -3848,6 +4227,16 @@ bool DecodePdfFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         if (!content.empty()) in.Run(content, res, 0);
     }
 
+    if (getenv("PDF_STATS")) {
+        fprintf(stderr, "[pdf-stats] img=%lld imgHit=%lld imgPx=%lld imgMs=%lld paths=%lld pathMs=%lld fill=%lld stroke=%lld text=%lld textMs=%lld runMs=%lld opMs=%lld\n",
+                g_pdfStatImg, g_pdfStatImgHit, g_pdfStatImgPx, g_pdfStatImgMs, g_pdfStatPath, g_pdfStatPathMs,
+                g_pdfStatFill, g_pdfStatStroke, g_pdfStatText, g_pdfStatTextMs, g_pdfStatRunMs,
+                g_pdfStatOpMs);
+    }
+    g_pdfStatImg = g_pdfStatImgHit = g_pdfStatImgPx = g_pdfStatImgMs = g_pdfStatPath = g_pdfStatPathMs =
+        g_pdfStatFill = g_pdfStatStroke = g_pdfStatText = g_pdfStatTextMs =
+        g_pdfStatRunMs = g_pdfStatOpMs = 0;
+
     out.w = devW;
     out.h = devH;
     out.stride = devW * 4;
@@ -3870,13 +4259,12 @@ bool DecodePdfFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
 // 读取 PDF 大纲（书签）：标题 + 层级 + 目标页
 bool LoadPdfOutlines(const std::wstring& path, std::vector<PdfBookmark>& out) {
     out.clear();
-    Doc doc;
-    if (!doc.Load(path)) return false;
-    ObjP catalog = FindCatalog(doc);
-    if (!catalog) return false;
+    PdfDocRef ref;
+    if (!AcquirePdfDoc(path, ref)) return false;
+    Doc& doc = *ref.doc;
+    ObjP catalog = ref.catalog;
+    const std::vector<PageRef>& pages = ref.pages;
 
-    std::vector<PageRef> pages;
-    if (!CollectAllPages(doc, catalog, pages)) return false;
     std::unordered_map<const Obj*, int> idx;
     for (size_t i = 0; i < pages.size(); ++i) idx[pages[i].page.get()] = (int)i;
 
