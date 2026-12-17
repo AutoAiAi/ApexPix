@@ -2263,6 +2263,10 @@ void ViewerApp::OnKeyDown(WPARAM vk, bool ctrl) {
         if (vk == VK_ESCAPE) CloseSettings(false);
         return;
     }
+    if (vk == 'P' && ctrl) {
+        PrintCurrent();
+        return;
+    }
     if (vk == VK_F5) {
         if (slideOn_) StopSlideshow(); else StartSlideshow();
         return;
@@ -2654,8 +2658,8 @@ void ViewerApp::ToggleFavorite() {
     Invalidate();
 }
 
-// 打印：自己出图，不依赖文件关联的 print 动词，任何能打开的图/文档都能打。
-// 先出「纸面预览」，确认后再真正送打印队列。
+// 打印：直接调用 Windows 自带的打印对话框，确认后送入本机打印队列。
+// 不再弹出内置的纸面预览页；预览里的旧函数保留但不再进入。
 namespace {
 
 // 打一页到 DC：先把图合成进内存里的 32bpp DIB（白底），再用 GDI 搬过去。
@@ -2718,7 +2722,7 @@ bool OpenPrinterDC(HWND owner, bool withUI, PRINTDLGW& pd) {
     pd.hwndOwner = owner;
     pd.nCopies = 1;
     if (withUI) {
-        pd.Flags = PD_RETURNDC;
+        pd.Flags = PD_RETURNDC | PD_ALLPAGES | PD_NOSELECTION | PD_NOPAGENUMS;
     } else {
         // 只量纸张，不弹界面
         pd.Flags = PD_RETURNDC | PD_RETURNDEFAULT | PD_NOSELECTION | PD_NOPAGENUMS;
@@ -2733,6 +2737,100 @@ void ClosePrinterDC(PRINTDLGW& pd) {
     pd.hDC = nullptr;
     pd.hDevMode = nullptr;
     pd.hDevNames = nullptr;
+}
+
+std::wstring LowerCopy(std::wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+std::wstring FileBaseName(const std::wstring& path) {
+    size_t p = path.find_last_of(L"\\/");
+    return (p == std::wstring::npos) ? path : path.substr(p + 1);
+}
+
+// 找默认浏览器登记的 http 打开程序；找不到再退回 Edge / Chrome 常见路径。
+std::wstring DefaultBrowserExe() {
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD n = (DWORD)_countof(buf);
+    if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, L"http", nullptr, buf, &n)) &&
+        buf[0] && GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
+        return buf;
+    }
+    const wchar_t* cands[] = {
+        L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        L"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    };
+    for (auto c : cands)
+        if (GetFileAttributesW(c) != INVALID_FILE_ATTRIBUTES) return c;
+    return {};
+}
+
+bool ForegroundIsProcess(const std::wstring& exeName) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid) return false;
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return false;
+    wchar_t img[MAX_PATH * 4]{};
+    DWORD n = (DWORD)_countof(img);
+    const bool ok = QueryFullProcessImageNameW(hp, 0, img, &n) != 0;
+    CloseHandle(hp);
+    return ok && LowerCopy(FileBaseName(img)) == LowerCopy(exeName);
+}
+
+// 通知浏览器走它自带的打印：等浏览器窗口到前台后发 Ctrl+P。
+bool SendBrowserPrintShortcut(const std::wstring& browserExe) {
+    const std::wstring exeName = FileBaseName(browserExe);
+    bool front = false;
+    for (int i = 0; i < 35; ++i) {
+        Sleep(120);
+        if (ForegroundIsProcess(exeName)) {
+            front = true;
+            break;
+        }
+    }
+    if (!front) return false;
+    Sleep(900);  // 等内置 PDF 查看器载入
+    if (!ForegroundIsProcess(exeName)) return false;
+    INPUT in[4]{};
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_CONTROL;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = 'P';
+    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = 'P'; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[3].type = INPUT_KEYBOARD; in[3].ki.wVk = VK_CONTROL; in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    return SendInput((UINT)_countof(in), in, sizeof(INPUT)) == _countof(in);
+}
+
+// PDF 打印交给浏览器：用默认浏览器打开 PDF，并调出浏览器自带的打印界面。
+bool PrintPdfInBrowser(const std::wstring& path) {
+    if (path.empty()) return false;
+    wchar_t full[MAX_PATH * 4]{};
+    DWORD fl = GetFullPathNameW(path.c_str(), (DWORD)_countof(full), full, nullptr);
+    std::wstring abs = (fl && fl < _countof(full)) ? std::wstring(full, fl) : path;
+
+    std::wstring browser = DefaultBrowserExe();
+    if (browser.empty()) return false;
+
+    wchar_t url[4096]{};
+    DWORD ul = (DWORD)_countof(url);
+    if (FAILED(UrlCreateFromPathW(abs.c_str(), url, &ul, 0)) || !url[0]) return false;
+
+    std::wstring cmd = L"\"" + browser + L"\" --new-window \"" + url + L"\"";
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(0);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    SendBrowserPrintShortcut(browser);
+    return true;
 }
 
 }  // namespace
@@ -2758,43 +2856,10 @@ Gdiplus::Bitmap* ViewerApp::PrintSourcePage(int pageIndex, bool* owned) {
 
 void ViewerApp::PrintCurrent() {
     if (!doc_.Valid()) return;
-    if (printOpen_) {  // 再点一次打印按钮 = 关掉预览
-        PrintPreviewClose();
-        return;
-    }
-
-    printPages_ = (doc_.pageCount > 1) ? doc_.pageCount : 1;
-    printPage_ = 0;
-    printSheetPage_ = -1;
-
-    // 量默认打印机的纸张 / 可打印区；量不到就按 A4 竖版估
-    printAspect_ = 1.4142f;
-    printAreaX_ = printAreaY_ = 0.06f;
-    printAreaW_ = printAreaH_ = 0.88f;
-
-    PRINTDLGW pd{};
-    if (OpenPrinterDC(hwnd_, false, pd)) {
-        const int pw = GetDeviceCaps(pd.hDC, PHYSICALWIDTH);
-        const int ph = GetDeviceCaps(pd.hDC, PHYSICALHEIGHT);
-        const int ox = GetDeviceCaps(pd.hDC, PHYSICALOFFSETX);
-        const int oy = GetDeviceCaps(pd.hDC, PHYSICALOFFSETY);
-        const int dpiX = GetDeviceCaps(pd.hDC, LOGPIXELSX);
-        if (pw > 0 && ph > 0) {
-            const float margin = (float)dpiX * 0.25f;  // 四边各留 0.25 英寸
-            printAspect_ = (float)ph / (float)pw;
-            printAreaX_ = ((float)ox + margin) / (float)pw;
-            printAreaY_ = ((float)oy + margin) / (float)ph;
-            printAreaW_ = std::max(0.05f, ((float)pw - 2.0f * ox - 2.0f * margin) / (float)pw);
-            printAreaH_ = std::max(0.05f, ((float)ph - 2.0f * oy - 2.0f * margin) / (float)ph);
-        }
-        ClosePrinterDC(pd);
-    }
-
-    printOpen_ = true;
-    printHover_ = 0;
-    printPress_ = 0;
-    PrintPreviewLayout();
-    Invalidate();
+    // PDF 不走自绘光栅打印，直接交给浏览器内置 PDF 打印。
+    if (doc_.codec == Codec::Pdf && PrintPdfInBrowser(doc_.path)) return;
+    // 其余图片 / 图纸直接调用本机自带的打印对话框（PrintDlgW），不再走内置纸面预览。
+    PrintNow();
 }
 
 void ViewerApp::PrintPreviewClose() {
@@ -2957,7 +3022,7 @@ void ViewerApp::PrintNow() {
         return;
     }
 
-    const int pages = printPages_ > 0 ? printPages_ : 1;
+    const int pages = (doc_.pageCount > 1) ? doc_.pageCount : 1;
     for (int p = 0; p < pages; ++p) {
         bool owned = false;
         Gdiplus::Bitmap* page = PrintSourcePage(p, &owned);
