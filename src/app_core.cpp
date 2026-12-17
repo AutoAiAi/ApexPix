@@ -2111,6 +2111,7 @@ void ViewerApp::OnLButtonUp(int x, int y) {
             else if (fire == 2) PrintPreviewClose();
             else if (fire == 3) PrintPreviewGo(-1);
             else if (fire == 4) PrintPreviewGo(1);
+            else if (fire >= 10 && fire <= 16) PrintCycleSetting(fire - 10);
         }
         Invalidate();
         return;
@@ -2717,17 +2718,62 @@ bool BlitPageToDC(HDC hdc, Gdiplus::Bitmap* bmp, int x, int y, int w, int h) {
     return ok;
 }
 
-bool OpenPrinterDC(HWND owner, bool withUI, PRINTDLGW& pd) {
+DWORD PaperToDevMode(int paperIdx) {
+    switch (paperIdx) {
+        case 1: return DMPAPER_A3;
+        case 2: return DMPAPER_A5;
+        case 3: return DMPAPER_LETTER;
+        default: return DMPAPER_A4;
+    }
+}
+
+bool OpenPrinterDC(HWND owner, bool withUI, PRINTDLGW& pd, int paperIdx, int orient) {
     pd = PRINTDLGW{};
     pd.lStructSize = sizeof(pd);
     pd.hwndOwner = owner;
     pd.nCopies = 1;
-    if (withUI) {
-        pd.Flags = PD_RETURNDC | PD_ALLPAGES | PD_NOSELECTION | PD_NOPAGENUMS;
-    } else {
+    if (!withUI) {
         // 只量纸张，不弹界面
         pd.Flags = PD_RETURNDC | PD_RETURNDEFAULT | PD_NOSELECTION | PD_NOPAGENUMS;
+        return PrintDlgW(&pd) != FALSE && pd.hDC != nullptr;
     }
+    // 先取默认打印机的 DEVMODE，把预览里选的纸张/方向作为系统打印对话框的初始设置。
+    PRINTDLGW def{};
+    def.lStructSize = sizeof(def);
+    def.hwndOwner = owner;
+    def.Flags = PD_RETURNDEFAULT;
+    if (PrintDlgW(&def) && (def.hDevMode || def.hDevNames)) {
+        if (def.hDevMode) {
+            DEVMODEW* dm = (DEVMODEW*)GlobalLock(def.hDevMode);
+            if (dm) {
+                dm->dmFields |= DM_ORIENTATION;
+                dm->dmOrientation = orient ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
+                if (paperIdx >= 0) {
+                    dm->dmFields |= DM_PAPERSIZE;
+                    dm->dmPaperSize = PaperToDevMode(paperIdx);
+                    dm->dmFields &= ~(DM_PAPERLENGTH | DM_PAPERWIDTH);
+                }
+                GlobalUnlock(def.hDevMode);
+            }
+        }
+        pd = def;
+        pd.lStructSize = sizeof(pd);
+        pd.hwndOwner = owner;
+        pd.nCopies = 1;
+        pd.hDC = nullptr;
+        pd.Flags = PD_RETURNDC | PD_ALLPAGES | PD_NOSELECTION | PD_NOPAGENUMS;
+        if (PrintDlgW(&pd) != FALSE && pd.hDC != nullptr) return true;
+        if (pd.hDevMode) { GlobalFree(pd.hDevMode); pd.hDevMode = nullptr; }
+        if (pd.hDevNames) { GlobalFree(pd.hDevNames); pd.hDevNames = nullptr; }
+        return false;
+    }
+    if (def.hDevMode) GlobalFree(def.hDevMode);
+    if (def.hDevNames) GlobalFree(def.hDevNames);
+    pd = PRINTDLGW{};
+    pd.lStructSize = sizeof(pd);
+    pd.hwndOwner = owner;
+    pd.nCopies = 1;
+    pd.Flags = PD_RETURNDC | PD_ALLPAGES | PD_NOSELECTION | PD_NOPAGENUMS;
     return PrintDlgW(&pd) != FALSE && pd.hDC != nullptr;
 }
 
@@ -2772,10 +2818,82 @@ Gdiplus::Bitmap* ViewerApp::PrintSourcePage(int pageIndex, bool* owned) {
     return copy;
 }
 
+void ViewerApp::PrintPaperMm(float* wmm, float* hmm) const {
+    static const float kPaper[4][2] = {
+        {210.0f, 297.0f}, {297.0f, 420.0f}, {148.0f, 210.0f}, {215.9f, 279.4f}};
+    int pi = printPaper_;
+    if (pi < 0 || pi > 3) pi = 0;
+    float w = kPaper[pi][0], h = kPaper[pi][1];
+    if (printOrient_ == 1) std::swap(w, h);
+    if (wmm) *wmm = w;
+    if (hmm) *hmm = h;
+}
+
+int ViewerApp::PrintNup() const {
+    static const int kNup[4] = {1, 2, 4, 6};
+    int i = printNupIdx_;
+    if (i < 0 || i > 3) i = 0;
+    return kNup[i];
+}
+
+int ViewerApp::PrintTotalSheets() const {
+    const int src = std::max(1, printSrcPages_);
+    if (printRange_ == 1) return 1;
+    const int nup = PrintNup();
+    return std::max(1, (src + nup - 1) / nup);
+}
+
+void ViewerApp::PrintPreviewReset() {
+    printSrcPages_ = (doc_.Valid() && doc_.pageCount > 1) ? doc_.pageCount : 1;
+    printPages_ = PrintTotalSheets();
+    if (printRange_ == 1) printPage_ = 0;
+    if (printPage_ < 0) printPage_ = 0;
+    if (printPage_ > printPages_ - 1) printPage_ = printPages_ - 1;
+}
+
+void ViewerApp::PrintCycleSetting(int opt) {
+    const int oldNup = PrintNup();
+    const int firstSrc = (printRange_ == 1) ? (doc_.Valid() ? doc_.pageIndex : 0) : printPage_ * oldNup;
+    switch (opt) {
+        case 0: printPaper_ = (printPaper_ + 1) % 4; break;
+        case 1: printOrient_ ^= 1; break;
+        case 2: printMargin_ = (printMargin_ + 1) % 4; break;
+        case 3: printScaleMode_ = (printScaleMode_ + 1) % 2; break;
+        case 4: printNupIdx_ = (printNupIdx_ + 1) % 4; break;
+        case 5: printGray_ ^= 1; break;
+        case 6: printRange_ ^= 1; break;
+        default: return;
+    }
+    printSrcPages_ = (doc_.Valid() && doc_.pageCount > 1) ? doc_.pageCount : 1;
+    printPages_ = PrintTotalSheets();
+    if (printRange_ == 1) {
+        printPage_ = 0;
+    } else {
+        const int newNup = PrintNup();
+        printPage_ = std::max(0, firstSrc / newNup);
+        if (printPage_ > printPages_ - 1) printPage_ = printPages_ - 1;
+    }
+    printSheetPage_ = -1;
+    PrintPreviewLayout();
+    Invalidate();
+}
+
 void ViewerApp::PrintCurrent() {
     if (!doc_.Valid()) return;
-    // 所有格式（含 PDF）统一调用 Windows 系统打印对话框（PrintDlgW）。
-    PrintNow();
+    printOpen_ = true;
+    printHover_ = 0;
+    printPress_ = 0;
+    printSrcPages_ = (doc_.pageCount > 1) ? doc_.pageCount : 1;
+    printPages_ = PrintTotalSheets();
+    if (printRange_ == 1) {
+        printPage_ = 0;
+    } else {
+        const int cur = doc_.pageIndex >= 0 ? doc_.pageIndex : 0;
+        printPage_ = std::min(printPages_ - 1, std::max(0, cur / PrintNup()));
+    }
+    printSheetPage_ = -1;
+    PrintPreviewLayout();
+    Invalidate();
 }
 
 void ViewerApp::PrintPreviewClose() {
@@ -2803,37 +2921,55 @@ void ViewerApp::PrintPreviewGo(int delta) {
 void ViewerApp::PrintPreviewLayout() {
     if (!printOpen_) return;
 
-    // 顶部标题条 / 底部工具条之间才是纸面
-    const int toolbarTop = H_ - S(84);
-    const int bh = S(38);
-    const float availTop = (float)S(60) + SF(10);
-    const float availBot = (float)toolbarTop - SF(26) - (float)bh - SF(16);
-    float availH = availBot - availTop;
-    if (availH < SF(160)) availH = SF(160);
+    float wmm = 210.0f, hmm = 297.0f;
+    PrintPaperMm(&wmm, &hmm);
+    const float aspect = (wmm > 0.0f) ? (hmm / wmm) : 1.414f;
 
-    float paperH = availH;
-    float paperW = paperH / printAspect_;
-    const float maxW = (float)(W_ - S(160));
-    if (paperW > maxW) {
-        paperW = maxW;
-        paperH = paperW * printAspect_;
+    const int sideW = (W_ < S(900)) ? S(196) : S(236);
+    const int sideX = S(24);
+    const int topY = S(64);
+    const int bottomH = S(88);
+    const int panelH = std::max(S(280), H_ - topY - bottomH);
+    rcPrintPanel_ = {sideX, topY, sideX + sideW, topY + panelH};
+
+    const int rowX1 = sideX + S(12), rowX2 = sideX + sideW - S(12);
+    int rowY = topY + S(48);
+    const int rowH = S(42), rowGap = S(8);
+    for (int i = 0; i < 7; ++i) {
+        rcPrintOpt_[i] = {rowX1, rowY, rowX2, rowY + rowH};
+        rowY += rowH + rowGap;
     }
 
-    const float left = ((float)W_ - paperW) / 2.0f;
-    const float top = availTop + (availH - paperH) / 2.0f;
+    const int pvX = sideX + sideW + S(26);
+    const int pvY = topY;
+    const int pvW = std::max(S(160), W_ - pvX - S(28));
+    const int pvH = std::max(S(160), H_ - topY - S(96));
+
+    float paperH = (float)pvH;
+    float paperW = paperH / aspect;
+    if (paperW > (float)pvW) {
+        paperW = (float)pvW;
+        paperH = paperW * aspect;
+    }
+    if (paperH > (float)pvH) {
+        paperH = (float)pvH;
+        paperW = paperH / aspect;
+    }
+    const float left = (float)pvX + ((float)pvW - paperW) / 2.0f;
+    const float top = (float)pvY + ((float)pvH - paperH) / 2.0f;
     rcPrintPaper_ = {(LONG)lround(left), (LONG)lround(top), (LONG)lround(left + paperW),
                      (LONG)lround(top + paperH)};
 
-    // 底部一排：页码导航（多页才有） + 打印 + 关闭
-    const int gap = S(12), bw = S(104);
+    const int bh = S(38);
     int by = rcPrintPaper_.bottom + S(14);
-    const int maxBy = toolbarTop - bh - S(10);
+    const int maxBy = H_ - S(28) - bh;
     if (by > maxBy) by = maxBy;
-
+    const int gap = S(12), bw = S(112);
     const int navW = (printPages_ > 1) ? (S(34) * 2 + S(58)) : 0;
-    const int navGap = (printPages_ > 1) ? S(18) : 0;
+    const int navGap = (printPages_ > 1) ? S(20) : 0;
     const int rowW = navW + navGap + bw * 2 + gap;
-    int bx = (W_ - rowW) / 2;
+    int bx = (pvX + pvW / 2) - rowW / 2;
+    if (bx < S(16)) bx = S(16);
 
     if (printPages_ > 1) {
         rcPrintPrev_ = {bx, by, bx + S(34), by + bh};
@@ -2853,6 +2989,119 @@ void ViewerApp::PrintPreviewLayout() {
     PrintPreviewRebuild();
 }
 
+// 把一张纸画到 g 里：白纸 + 按当前设置排版（纸面尺寸 sw × sh，单位与 g 坐标一致）
+void ViewerApp::DrawPrintSheet(Gdiplus::Graphics& g, int sheetIndex, float sw, float sh) {
+    g.SetPageUnit(Gdiplus::UnitPixel);
+    g.Clear(Gdiplus::Color(255, 255, 255, 255));
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    if (sw < 8.0f || sh < 8.0f) return;
+
+    int srcPages = std::max(1, printSrcPages_);
+    if (printRange_ == 0 && srcPages > (doc_.pageCount > 1 ? doc_.pageCount : 1))
+        srcPages = (doc_.pageCount > 1) ? doc_.pageCount : 1;
+    const int nup = PrintNup();
+    const bool onlyCur = (printRange_ == 1);
+    const int gridN = onlyCur ? 1 : nup;
+    int cols = 1, rows = 1;
+    if (gridN == 2) {
+        if (printOrient_ == 0) { cols = 1; rows = 2; }
+        else { cols = 2; rows = 1; }
+    } else if (gridN == 4) {
+        cols = 2; rows = 2;
+    } else if (gridN == 6) {
+        if (printOrient_ == 0) { cols = 2; rows = 3; }
+        else { cols = 3; rows = 2; }
+    }
+
+    float wmm = 210.0f, hmm = 297.0f;
+    PrintPaperMm(&wmm, &hmm);
+    static const float kMarginMm[4] = {0.0f, 5.0f, 12.0f, 20.0f};
+    int mi = printMargin_;
+    if (mi < 0 || mi > 3) mi = 2;
+    const float m = kMarginMm[mi];
+    float mx = (wmm > 0.0f) ? sw * (m / wmm) : 0.0f;
+    float my = (hmm > 0.0f) ? sh * (m / hmm) : 0.0f;
+    if (mx * 2.0f > sw * 0.45f) mx = sw * 0.225f;
+    if (my * 2.0f > sh * 0.45f) my = sh * 0.225f;
+    const float ax = mx, ay = my;
+    const float aw = std::max(4.0f, sw - 2.0f * mx), ah = std::max(4.0f, sh - 2.0f * my);
+
+    float gapX = 0.0f, gapY = 0.0f;
+    if (gridN > 1) {
+        const float gm = 3.0f;  // 多联时页与页之间留 3mm 缝隙
+        gapX = (wmm > 0.0f) ? sw * (gm / wmm) : sw * 0.01f;
+        gapY = (hmm > 0.0f) ? sh * (gm / hmm) : sh * 0.01f;
+    }
+    const float cw = (aw - gapX * (cols - 1)) / cols;
+    const float ch = (ah - gapY * (rows - 1)) / rows;
+    if (cw < 2.0f || ch < 2.0f) return;
+
+    int startSrc = 0, count = 0;
+    if (onlyCur) {
+        startSrc = doc_.Valid() ? std::max(0, doc_.pageIndex) : 0;
+        count = 1;
+    } else {
+        startSrc = sheetIndex * nup;
+        count = std::min(nup, srcPages - startSrc);
+        if (count <= 0) return;
+    }
+
+    Gdiplus::ImageAttributes ia;
+    if (printGray_ == 1) {
+        Gdiplus::ColorMatrix cm = {{
+            {0.299f, 0.299f, 0.299f, 0.0f, 0.0f},
+            {0.587f, 0.587f, 0.587f, 0.0f, 0.0f},
+            {0.114f, 0.114f, 0.114f, 0.0f, 0.0f},
+            {0.0f, 0.0f, 0.0f, 1.0f, 0.0f},
+            {0.0f, 0.0f, 0.0f, 0.0f, 1.0f}}};
+        ia.SetColorMatrix(&cm);
+    }
+    const Gdiplus::ImageAttributes* attr = (printGray_ == 1) ? &ia : nullptr;
+
+    for (int i = 0; i < count; ++i) {
+        const int col = i % cols, row = i / cols;
+        const float cx = ax + col * (cw + gapX);
+        const float cy = ay + row * (ch + gapY);
+        bool owned = false;
+        Gdiplus::Bitmap* page = PrintSourcePage(startSrc + i, &owned);
+        if (!page) continue;
+        const float iw = (float)page->GetWidth();
+        const float ih = (float)page->GetHeight();
+        if (iw > 0.0f && ih > 0.0f) {
+            const Gdiplus::GraphicsState st = g.Save();
+            g.SetClip(Gdiplus::RectF(cx, cy, cw, ch), Gdiplus::CombineModeIntersect);
+            if (printScaleMode_ == 1) {
+                // 填满页面：按比例放大到铺满单元格，居中裁切
+                const float cellAspect = cw / ch;
+                const float imgAspect = iw / ih;
+                float sx = 0.0f, sy = 0.0f, scw = iw, sch = ih;
+                if (imgAspect > cellAspect) {
+                    scw = ih * cellAspect;
+                    sx = (iw - scw) / 2.0f;
+                } else {
+                    sch = iw / cellAspect;
+                    sy = (ih - sch) / 2.0f;
+                }
+                g.DrawImage(page, Gdiplus::RectF(cx, cy, cw, ch), sx, sy, scw, sch,
+                            Gdiplus::UnitPixel, attr);
+            } else {
+                // 适应页面：完整显示并居中
+                float s = std::min(cw / iw, ch / ih);
+                if (s <= 0.0f) s = 1.0f;
+                const float dw = iw * s, dh = ih * s;
+                const float dx = cx + (cw - dw) / 2.0f;
+                const float dy = cy + (ch - dh) / 2.0f;
+                g.DrawImage(page, Gdiplus::RectF(dx, dy, dw, dh), 0.0f, 0.0f, iw, ih,
+                            Gdiplus::UnitPixel, attr);
+            }
+            g.Restore(st);
+        }
+        if (owned) delete page;
+    }
+}
+
 void ViewerApp::PrintPreviewRebuild() {
     if (printSheet_) {
         delete printSheet_;
@@ -2868,40 +3117,16 @@ void ViewerApp::PrintPreviewRebuild() {
     const int rw = (int)lround((float)pw * 1.5f);
     const int rh = (int)lround((float)ph * 1.5f);
 
-    bool owned = false;
-    Gdiplus::Bitmap* page = PrintSourcePage(printPage_, &owned);
-    if (!page) return;
-
     Gdiplus::Bitmap* sheet = new Gdiplus::Bitmap(rw, rh, PixelFormat32bppPARGB);
     if (!sheet || sheet->GetLastStatus() != Gdiplus::Ok) {
         delete sheet;
-        if (owned) delete page;
         return;
     }
     {
         Gdiplus::Graphics g(sheet);
-        g.Clear(Gdiplus::Color(255, 255, 255, 255));
-        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-
-        const float iw = (float)page->GetWidth();
-        const float ih = (float)page->GetHeight();
-        if (iw > 0.0f && ih > 0.0f) {
-            const float areaW = printAreaW_ * (float)rw;
-            const float areaH = printAreaH_ * (float)rh;
-            float s = std::min(areaW / iw, areaH / ih);
-            if (s <= 0.0f) s = 1.0f;
-            const float dw = iw * s, dh = ih * s;
-            const float dx = printAreaX_ * (float)rw + (areaW - dw) / 2.0f;
-            const float dy = printAreaY_ * (float)rh + (areaH - dh) / 2.0f;
-            g.DrawImage(page, Gdiplus::RectF(dx, dy, dw, dh), 0.0f, 0.0f, iw, ih,
-                        Gdiplus::UnitPixel);
-        }
+        DrawPrintSheet(g, printPage_, (float)rw, (float)rh);
         g.Flush();
     }
-    if (owned) delete page;
-
     printSheet_ = sheet;
     printSheetPage_ = printPage_;
     printSheetPxW_ = pw;
@@ -2910,21 +3135,42 @@ void ViewerApp::PrintPreviewRebuild() {
 
 void ViewerApp::PrintNow() {
     if (!doc_.Valid()) return;
+    printSrcPages_ = (doc_.pageCount > 1) ? doc_.pageCount : 1;
+    printPages_ = PrintTotalSheets();
+    if (printPage_ < 0 || printPage_ > printPages_ - 1) printPage_ = 0;
 
     PRINTDLGW pd{};
-    if (!OpenPrinterDC(hwnd_, true, pd)) return;  // 用户在对话框里取消了
+    if (!OpenPrinterDC(hwnd_, true, pd, printPaper_, printOrient_)) return;  // 用户在对话框里取消了
     HDC hdc = pd.hDC;
 
     const int pw = GetDeviceCaps(hdc, PHYSICALWIDTH);
     const int ph = GetDeviceCaps(hdc, PHYSICALHEIGHT);
     const int ox = GetDeviceCaps(hdc, PHYSICALOFFSETX);
     const int oy = GetDeviceCaps(hdc, PHYSICALOFFSETY);
-    const int dpiX = GetDeviceCaps(hdc, LOGPIXELSX);
-    const float margin = (float)dpiX * 0.25f;
-    const float areaX = (float)ox + margin;
-    const float areaY = (float)oy + margin;
-    const float areaW = std::max(8.0f, (float)pw - 2.0f * ox - 2.0f * margin);
-    const float areaH = std::max(8.0f, (float)ph - 2.0f * oy - 2.0f * margin);
+    int destX = ox, destY = oy, destW = pw - 2 * ox, destH = ph - 2 * oy;
+    if (destW <= 0 || destH <= 0) {
+        destX = 0;
+        destY = 0;
+        destW = pw;
+        destH = ph;
+    }
+    if (destW <= 0 || destH <= 0) {
+        ClosePrinterDC(pd);
+        MessageBoxW(hwnd_, L"打印失败：无法读取纸张尺寸，请检查打印机设置。", L"打印",
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    // 纸张中间层最长边 2800 像素（约 240~300dpi），避免高 dpi 打印机建几百 MB 位图
+    const int kMaxSide = 2800;
+    int rw, rh;
+    if (destW >= destH) {
+        rw = kMaxSide;
+        rh = std::max(1, (int)lround((double)kMaxSide * (double)destH / (double)destW));
+    } else {
+        rh = kMaxSide;
+        rw = std::max(1, (int)lround((double)kMaxSide * (double)destW / (double)destH));
+    }
 
     std::wstring docName = BaseName(doc_.path);
     DOCINFOW di{};
@@ -2938,28 +3184,22 @@ void ViewerApp::PrintNow() {
         return;
     }
 
-    const int pages = (doc_.pageCount > 1) ? doc_.pageCount : 1;
-    for (int p = 0; p < pages; ++p) {
-        bool owned = false;
-        Gdiplus::Bitmap* page = PrintSourcePage(p, &owned);
-        if (!page) continue;
-        const float iw = (float)page->GetWidth();
-        const float ih = (float)page->GetHeight();
-        if (iw <= 0.0f || ih <= 0.0f) {
-            if (owned) delete page;
+    for (int s = 0; s < printPages_; ++s) {
+        Gdiplus::Bitmap* sheet = new Gdiplus::Bitmap(rw, rh, PixelFormat32bppPARGB);
+        if (!sheet || sheet->GetLastStatus() != Gdiplus::Ok) {
+            delete sheet;
             continue;
         }
-        float s = std::min(areaW / iw, areaH / ih);
-        if (s <= 0.0f) s = 1.0f;
-        const int dw = (int)lround(iw * s), dh = (int)lround(ih * s);
-        const int dx = (int)lround(areaX + (areaW - (float)dw) / 2.0f);
-        const int dy = (int)lround(areaY + (areaH - (float)dh) / 2.0f);
-
+        {
+            Gdiplus::Graphics g(sheet);
+            DrawPrintSheet(g, s, (float)rw, (float)rh);
+            g.Flush();
+        }
         if (StartPage(hdc) > 0) {
-            BlitPageToDC(hdc, page, dx, dy, dw, dh);
+            BlitPageToDC(hdc, sheet, destX, destY, destW, destH);
             EndPage(hdc);
         }
-        if (owned) delete page;
+        delete sheet;
     }
 
     EndDoc(hdc);
@@ -5391,11 +5631,11 @@ void ViewerApp::StartUpdateDownload(bool silent) {
         std::wstring err;
         bool ok = false;
         for (int attempt = 1; attempt <= 3 && !ok; ++attempt) {
-            InterlockedExchange(pct, 0);
+            if (attempt == 1) InterlockedExchange(pct, 0);  // 重试时保留断点百分比，不闪回 0%
             err.clear();
             ok = Upd::DownloadMulti(url, path, pct, &err, nullptr, 12, false);
             if (!ok && attempt < 3) {
-                Upd::Log(L"ui: 下载失败（第 %d 次）%ls，2 秒后重试", attempt, err.c_str());
+                Upd::Log(L"ui: 下载失败（第 %d 次）%ls，续传重试", attempt, err.c_str());
                 Sleep(1500 * attempt);
             }
         }

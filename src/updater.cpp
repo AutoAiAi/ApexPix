@@ -22,6 +22,7 @@
 #include <vector>
 #include <mutex>
 #include <deque>
+#include <algorithm>
 #include <string>
 
 namespace Upd {
@@ -840,7 +841,7 @@ double SampleSpeed(const std::wstring& url) {
 // 连接复用：con 由调用方持有，请求失败才关掉重开，避免 1MB 一块就重握一次 TLS
 long long PullChunkOnce(HINTERNET ses, HINTERNET& con, const Url& u, HANDLE file, long long from,
                         long long end, volatile LONG64* shared, volatile LONG* cancel,
-                        volatile LONG* badStatus) {
+                        volatile LONG* badStatus, volatile LONG* stop2 = nullptr) {
     if (from > end) return 0;
     if (!con) {
         con = WinHttpConnect(ses, u.host.c_str(), u.port, 0);
@@ -874,7 +875,7 @@ long long PullChunkOnce(HINTERNET ses, HINTERNET& con, const Url& u, HANDLE file
                                             ? (end - (from + written) + 1)
                                             : (long long)buf.size());
                     if (!WinHttpReadData(req, buf.data(), ask, &got) || got == 0) break;
-                    if (cancel && *cancel) break;
+                    if ((cancel && *cancel) || (stop2 && *stop2)) break;
                     DWORD wrote = 0;
                     if (!WriteFile(file, buf.data(), got, &wrote, nullptr) || wrote != got) break;
                     written += got;
@@ -892,6 +893,275 @@ long long PullChunkOnce(HINTERNET ses, HINTERNET& con, const Url& u, HANDLE file
     WinHttpCloseHandle(con);
     con = nullptr;
     return written;
+}
+
+// ---------------------------------------------------------------- 断点续传状态
+// 参考 AiPhoto 的 ai/download.mjs：下载落 `.part`，断了保留字节，重试/重启后
+// 用 Range 从已落盘的位置接着下（416 就从头，源变了/大小变了就丢弃旧进度）。
+// 多线程模式下每个 512KB~4MB 块单独记进度，进度写 `.part.state`（临时文件原子替换）。
+
+struct DlStateHeader {
+    unsigned int magic;
+    unsigned int version;
+    unsigned long long urlHash;
+    long long total;
+    long long chunk;
+    long long count;
+};
+static const unsigned int kDlStateMagic = 0x50584441u;
+static const unsigned int kDlStateVer = 2;
+
+unsigned long long HashUrl(const std::wstring& s) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (wchar_t c : s) {
+        h ^= (unsigned long long)(unsigned short)c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+bool SaveDlState(const std::wstring& statePath, const DlStateHeader& h,
+                 const std::vector<LONG64>& got) {
+    if (got.size() != (size_t)h.count) return false;
+    std::wstring tmp = statePath + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    bool ok = WriteFile(f, &h, sizeof(h), &w, nullptr) && w == sizeof(h);
+    if (ok) {
+        std::vector<LONG64> vals(got.size());
+        for (size_t i = 0; i < got.size(); ++i)
+            vals[i] = InterlockedCompareExchange64((volatile LONG64*)&got[i], 0, 0);
+        const DWORD bytes = (DWORD)(vals.size() * sizeof(LONG64));
+        ok = WriteFile(f, vals.data(), bytes, &w, nullptr) && w == bytes;
+    }
+    CloseHandle(f);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return MoveFileExW(tmp.c_str(), statePath.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+bool LoadDlState(const std::wstring& statePath, const DlStateHeader& want,
+                 std::vector<LONG64>* got) {
+    HANDLE f = CreateFileW(statePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DlStateHeader h{};
+    DWORD rd = 0;
+    bool ok = ReadFile(f, &h, sizeof(h), &rd, nullptr) && rd == sizeof(h) &&
+              h.magic == want.magic && h.version == want.version &&
+              h.urlHash == want.urlHash && h.total == want.total &&
+              h.chunk == want.chunk && h.count == want.count &&
+              h.count > 0 && h.count <= 100000;
+    std::vector<LONG64> vals;
+    if (ok) {
+        vals.resize((size_t)h.count);
+        const DWORD bytes = (DWORD)(vals.size() * sizeof(LONG64));
+        ok = ReadFile(f, vals.data(), bytes, &rd, nullptr) && rd == bytes;
+    }
+    CloseHandle(f);
+    if (!ok) return false;
+    for (long long i = 0; i < h.count; ++i) {
+        const long long start = i * h.chunk;
+        long long len = h.total - start;
+        if (len > h.chunk) len = h.chunk;
+        if (len <= 0) { vals[(size_t)i] = 0; continue; }
+        if (vals[(size_t)i] < 0) vals[(size_t)i] = 0;
+        if (vals[(size_t)i] > len) vals[(size_t)i] = len;
+    }
+    *got = vals;
+    return true;
+}
+
+// 小文件或服务器不支持 Range 时走顺序流：落 `.part`，失败保留，重试用 Range 续传。
+bool DownloadSingleResume(const std::wstring& url, const std::wstring& path,
+                          volatile LONG* pct, std::wstring* err, volatile LONG* cancel) {
+    Url u;
+    if (!CrackUrl(url, u)) {
+        if (err) *err = L"下载地址格式不对";
+        return false;
+    }
+    const std::wstring part = path + L".part";
+    const std::wstring state = part + L".state";
+    // 旧的多线程稀疏 part 不能按顺序流续传
+    if (GetFileAttributesW(state.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(part.c_str());
+        DeleteFileW(state.c_str());
+    }
+    for (int round = 0; round < 2; ++round) {
+        unsigned long long have = 0;
+        HANDLE pf = CreateFileW(part.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (pf != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz{};
+            if (GetFileSizeEx(pf, &sz) && sz.QuadPart > 0) have = (unsigned long long)sz.QuadPart;
+            CloseHandle(pf);
+        }
+        HINTERNET ses = WinHttpOpen(L"ApexPix-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!ses) {
+            if (err) *err = L"无法初始化下载";
+            return false;
+        }
+        WinHttpSetTimeouts(ses, 15000, 15000, 20000, 30000);
+        DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
+        bool got416 = false, finished = false, failed = false;
+        HINTERNET con = WinHttpConnect(ses, u.host.c_str(), u.port, 0);
+        HINTERNET req = nullptr;
+        if (con)
+            req = WinHttpOpenRequest(con, L"GET", u.path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                     u.https ? WINHTTP_FLAG_SECURE : 0);
+        if (req) {
+            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+            std::wstring hdr = L"User-Agent: ApexPix-Dl/1.0\r\nAccept-Encoding: identity\r\n";
+            if (have > 0) {
+                wchar_t rb[64];
+                wsprintfW(rb, L"Range: bytes=%I64u-\r\n", have);
+                hdr += rb;
+            }
+            if (WinHttpSendRequest(req, hdr.c_str(), (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(req, nullptr)) {
+                DWORD code = 0, cl = sizeof(code);
+                WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &code, &cl,
+                                    WINHTTP_NO_HEADER_INDEX);
+                if (code == 416) {
+                    got416 = true;
+                } else if (code == 200 || code == 206) {
+                    const bool more = (code == 206 && have > 0);
+                    if (!more) have = 0;
+                    unsigned long long total = 0;
+                    wchar_t cr[128]{};
+                    DWORD cb = sizeof(cr);
+                    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_RANGE,
+                                            WINHTTP_HEADER_NAME_BY_INDEX, cr, &cb,
+                                            WINHTTP_NO_HEADER_INDEX)) {
+                        const wchar_t* slash = wcschr(cr, L'/');
+                        if (slash) total = _wcstoui64(slash + 1, nullptr, 10);
+                    }
+                    if (!total) {
+                        wchar_t lenBuf[64]{};
+                        DWORD lb = sizeof(lenBuf);
+                        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH,
+                                                WINHTTP_HEADER_NAME_BY_INDEX, lenBuf, &lb,
+                                                WINHTTP_NO_HEADER_INDEX)) {
+                            unsigned long long clen = _wcstoui64(lenBuf, nullptr, 10);
+                            if (clen > 0) total = clen + (more ? have : 0);
+                        }
+                    }
+                    if (total && have > total) {
+                        got416 = true;
+                    } else {
+                        HANDLE f = CreateFileW(part.c_str(), GENERIC_WRITE,
+                                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                               more ? OPEN_EXISTING : CREATE_ALWAYS,
+                                               FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (f == INVALID_HANDLE_VALUE) {
+                            failed = true;
+                            if (err) *err = L"无法写入下载文件";
+                        } else {
+                            if (more) {
+                                LARGE_INTEGER off;
+                                off.QuadPart = (LONGLONG)have;
+                                SetFilePointerEx(f, off, nullptr, FILE_BEGIN);
+                            }
+                            unsigned long long done = more ? have : 0;
+                            if (pct && total) InterlockedExchange(pct, (LONG)(done * 100 / total));
+                            std::vector<char> buf(131072);
+                            bool ioOk = true;
+                            DWORD got = 0;
+                            for (;;) {
+                                if (cancel && *cancel) { ioOk = false; break; }
+                                if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &got)) {
+                                    ioOk = false;
+                                    break;
+                                }
+                                if (got == 0) break;
+                                DWORD wrote = 0;
+                                if (!WriteFile(f, buf.data(), got, &wrote, nullptr) || wrote != got) {
+                                    ioOk = false;
+                                    if (err) *err = L"写磁盘失败";
+                                    break;
+                                }
+                                done += got;
+                                if (pct && total) {
+                                    LONG p = (LONG)(done * 100 / total);
+                                    if (p > 99) p = 99;
+                                    InterlockedExchange(pct, p);
+                                }
+                            }
+                            CloseHandle(f);
+                            if (cancel && *cancel) {
+                                if (err) *err = L"已取消";
+                                failed = true;
+                            } else if (!ioOk) {
+                                if (!err || err->empty()) *err = L"下载中断，重试会从断点继续";
+                                failed = true;
+                            } else if (total && done != total) {
+                                if (err) *err = L"下载不完整，重试会从断点继续";
+                                failed = true;
+                            } else {
+                                finished = true;
+                            }
+                        }
+                    }
+                } else {
+                    failed = true;
+                    if (err) {
+                        wchar_t b[64];
+                        wsprintfW(b, L"HTTP %lu", code);
+                        *err = b;
+                    }
+                }
+            } else {
+                failed = true;
+                if (err) *err = L"下载请求失败，重试会从断点继续";
+            }
+        } else {
+            failed = true;
+            if (err) *err = L"连不上下载服务器";
+        }
+        if (req) WinHttpCloseHandle(req);
+        if (con) WinHttpCloseHandle(con);
+        WinHttpCloseHandle(ses);
+        if (got416) {
+            DeleteFileW(part.c_str());
+            if (pct) InterlockedExchange(pct, 0);
+            continue;  // .part 比远端还长/续传位置无效：清掉从头下
+        }
+        if (failed || !finished) return false;
+        HANDLE vf = CreateFileW(part.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        unsigned char magic[2]{};
+        DWORD rd = 0;
+        bool valid = vf != INVALID_HANDLE_VALUE && ReadFile(vf, magic, 2, &rd, nullptr) &&
+                     rd == 2 && ((magic[0] == 'M' && magic[1] == 'Z') ||
+                                 (magic[0] == 'P' && magic[1] == 'K'));
+        if (vf != INVALID_HANDLE_VALUE) CloseHandle(vf);
+        if (!valid) {
+            DeleteFileW(part.c_str());
+            if (pct) InterlockedExchange(pct, 0);
+            if (err) *err = L"下载到的不是可执行文件";
+            return false;
+        }
+        if (!MoveFileExW(part.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            if (err) *err = L"无法保存下载文件";
+            return false;
+        }
+        if (pct) InterlockedExchange(pct, 100);
+        Log(L"dl-single: 完成 -> %ls", path.c_str());
+        return true;
+    }
+    if (err) *err = L"续传位置无效";
+    return false;
 }
 
 }  // namespace
@@ -980,57 +1250,94 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
     }
     Log(L"dl-multi: url=%ls total=%lld ranges=%d threads=%d", useUrl.c_str(), total,
         ranges ? 1 : 0, threads);
-    // 太小或者不分段：直接单线程，省事；1MB 以上就走分段并发，GitHub 单连接限速很严重
-    if (!ranges || total < (1LL << 20) || threads < 2) return Download(useUrl, path, pct, err);
-
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) {
-        if (err) *err = L"无法写入下载文件";
-        return false;
-    }
-    LARGE_INTEGER sz;
-    sz.QuadPart = total;
-    SetFilePointerEx(f, sz, nullptr, FILE_BEGIN);
-    SetEndOfFile(f);
-    CloseHandle(f);
+    // 太小或者不分段：顺序流，同样落 .part，断了从已有字节续传
+    if (!ranges || total < (1LL << 20) || threads < 2)
+        return DownloadSingleResume(useUrl, path, pct, err, cancel);
 
     if (threads > 24) threads = 24;
-    // 分块 + 多轮：东西切成 1~8 MB 的小块，谁抢到谁拉；
+    // 分块 + 多轮：东西切成 1~4 MB 的小块，谁抢到谁拉；
     // 某块中途断了就留到下一轮给别的连接接手，只补没拿到的那一段。
     long long chunk = total / (long long)(threads * 6);
     if (chunk < (512LL << 10)) chunk = 512LL << 10;
     if (chunk > (4LL << 20)) chunk = 4LL << 20;
     std::vector<std::pair<long long, long long>> chunks;
     chunks.reserve((size_t)(total / chunk + 1));
-    for (long long s = 0; s < total; s += chunk) {
-        long long e = s + chunk - 1;
+    for (long long st = 0; st < total; st += chunk) {
+        long long e = st + chunk - 1;
         if (e > total - 1) e = total - 1;
-        chunks.emplace_back(s, e);
+        chunks.emplace_back(st, e);
     }
-    std::vector<long long> gotChunk(chunks.size(), 0);
-    int workers = 0;
-    std::vector<int> workerSrc;
+
+    const std::wstring partPath = path + L".part";
+    const std::wstring statePath = partPath + L".state";
+    std::vector<LONG64> gotChunk(chunks.size(), 0);
+    DlStateHeader sh{};
+    sh.magic = kDlStateMagic;
+    sh.version = kDlStateVer;
+    sh.urlHash = HashUrl(url);
+    sh.total = total;
+    sh.chunk = chunk;
+    sh.count = (long long)chunks.size();
+    bool resumed = false;
     {
-        // 连接数按 threads 走，具体用哪条源在 worker 里动态选
-        // （某条 429 被封就自动换另一条，不再固定分配）
-        workers = threads;
-        if ((int)chunks.size() < workers) workers = (int)chunks.size();
-        if (workers < 1) workers = 1;
-        workerSrc.assign((size_t)workers, 0);
+        HANDLE pf = CreateFileW(partPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool partSizeOk = false;
+        if (pf != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz{};
+            partSizeOk = GetFileSizeEx(pf, &sz) && sz.QuadPart == total;
+            CloseHandle(pf);
+        }
+        if (partSizeOk) resumed = LoadDlState(statePath, sh, &gotChunk);
+        if (!resumed) {
+            DeleteFileW(partPath.c_str());
+            DeleteFileW(statePath.c_str());
+            gotChunk.assign(chunks.size(), 0);
+            HANDLE nf = CreateFileW(partPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (nf == INVALID_HANDLE_VALUE) {
+                if (err) *err = L"无法写入下载文件";
+                return false;
+            }
+            LARGE_INTEGER sz;
+            sz.QuadPart = total;
+            SetFilePointerEx(nf, sz, nullptr, FILE_BEGIN);
+            SetEndOfFile(nf);
+            CloseHandle(nf);
+        }
+    }
+    long long resumedBytes = 0;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const long long len = chunks[i].second - chunks[i].first + 1;
+        long long g = (long long)InterlockedCompareExchange64((volatile LONG64*)&gotChunk[i], 0, 0);
+        if (g < 0) g = 0;
+        if (g > len) g = len;
+        InterlockedExchange64((volatile LONG64*)&gotChunk[i], (LONG64)g);
+        resumedBytes += g;
+    }
+    if (resumedBytes > 0) {
+        Log(L"dl-multi: 断点续传，已有 %lld/%lld 字节（%lld%%）", resumedBytes, total,
+            total ? resumedBytes * 100 / total : 0);
+        if (pct) InterlockedExchange(pct, total ? (LONG)(resumedBytes * 100 / total) : 0);
+    } else if (pct) {
+        InterlockedExchange(pct, 0);
     }
 
     std::vector<Url> srcUrls(live.size());
-    for (size_t s = 0; s < live.size(); ++s) {
-        if (!CrackUrl(live[s], srcUrls[s])) {
+    for (size_t sidx = 0; sidx < live.size(); ++sidx) {
+        if (!CrackUrl(live[sidx], srcUrls[sidx])) {
             if (err) *err = L"下载地址解析失败";
             return false;
         }
     }
-
-    volatile LONG64 done = 0;
+    int workers = threads;
+    if ((int)chunks.size() < workers) workers = (int)chunks.size();
+    if (workers < 1) workers = 1;
+    volatile LONG64 done = resumedBytes;
     volatile LONG badStatus = 0;
-    std::wstring pathCopy = path;
+    volatile LONG abortNow = 0;
+    std::wstring pathCopy = partPath;
     // 每条源的冷却时间（GetTickCount64）：撞 429 就先别碰它，任务自动走另一条
     std::vector<long long> banUntil(live.size(), 0);
     std::vector<long long> srcBytes(live.size(), 0);
@@ -1038,177 +1345,201 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
     // 抢块队列：没有轮次屏障，谁空谁拿，拉不动的块立刻回队给别人
     std::mutex qm;
     std::deque<size_t> qd;
-    for (size_t k = 0; k < chunks.size(); ++k) qd.push_back(k);
+    for (size_t k = 0; k < chunks.size(); ++k) {
+        const long long len = chunks[k].second - chunks[k].first + 1;
+        long long g = (long long)InterlockedCompareExchange64((volatile LONG64*)&gotChunk[k], 0, 0);
+        if (g < len) qd.push_back(k);
+    }
     std::vector<int> ctry(chunks.size(), 0);
-    std::atomic<int> remaining{(int)chunks.size()};
+    std::atomic<int> remaining{(int)qd.size()};
     std::vector<std::thread> pool;
-    for (int i = 0; i < workers; ++i) {
-        pool.emplace_back([&, i]() {
-            HANDLE file = CreateFileW(pathCopy.c_str(), GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                                      FILE_ATTRIBUTE_NORMAL, nullptr);
-            HINTERNET ses = WinHttpOpen(L"ApexPix-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-            if (file == INVALID_HANDLE_VALUE || !ses) {
-                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-                if (ses) WinHttpCloseHandle(ses);
-                return;
-            }
-            WinHttpSetTimeouts(ses, 6000, 6000, 5000, 5000);
-            DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-            WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
-            std::vector<HINTERNET> con(live.size(), nullptr);
-            while (remaining.load() > 0) {
-                if (cancel && *cancel) break;
-                size_t idx = 0;
-                bool took = false;
-                {
-                    std::lock_guard<std::mutex> lk(qm);
-                    if (!qd.empty()) {
-                        idx = qd.front();
-                        qd.pop_front();
-                        took = true;
-                    }
+    if (remaining.load() > 0) {
+        if (workers > (int)qd.size()) workers = (int)qd.size();
+        for (int i = 0; i < workers; ++i) {
+            pool.emplace_back([&, i]() {
+                HANDLE file = CreateFileW(pathCopy.c_str(), GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr);
+                HINTERNET ses = WinHttpOpen(L"ApexPix-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                if (file == INVALID_HANDLE_VALUE || !ses) {
+                    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+                    if (ses) WinHttpCloseHandle(ses);
+                    InterlockedExchange(&abortNow, 1);
+                    return;
                 }
-                if (!took) {
-                    Sleep(20);
-                    continue;
-                }
-                const long long chunkLen = chunks[idx].second - chunks[idx].first + 1;
-                bool full = false;
-                for (int t = 0; t < 4 && !full; ++t) {
-                    if (cancel && *cancel) break;
-                    long long from = chunks[idx].first + gotChunk[idx];
-                    if (from > chunks[idx].second) {
-                        full = true;
-                        break;
-                    }
-                    // 跳过冷却中的源，再按成功率挑最靠谱的那条；
-                    // 一直超时的源分数会掉到 0，不会再让 worker 白等
-                    size_t pick = live.size();
-                    size_t startAt = (idx + (size_t)i) % live.size();
-                    int bestScore = -1;
-                    for (size_t k = 0; k < live.size(); ++k) {
-                        size_t cand = (startAt + k) % live.size();
-                        if ((long long)InterlockedCompareExchange64(
-                                (volatile LONG64*)&banUntil[cand], 0, 0) >
-                            (long long)GetTickCount64())
-                            continue;
-                        int sc = (int)srcGood[cand];
-                        if (sc > bestScore) {
-                            bestScore = sc;
-                            pick = cand;
-                        }
-                    }
-                    if (pick == live.size()) {  // 全在冷却，等一下再来
-                        Sleep(80);
-                        continue;
-                    }
-                    long long n = PullChunkOnce(ses, con[pick], srcUrls[pick], file, from,
-                                                chunks[idx].second, &done, cancel, &badStatus);
-                    if (n > 0) {
-                        gotChunk[idx] += n;
-                        InterlockedExchangeAdd64((volatile LONG64*)&srcBytes[pick], (LONG64)n);
-                        InterlockedExchange((volatile LONG*)&srcGood[pick], srcGood[pick] + 1);
-                        if (gotChunk[idx] >= chunkLen) full = true;
-                        continue;
-                    }
-                    // 冷却别太长：一个 429 不该让一堆连接一起等 3 秒
-                    long long cool = (badStatus == 429 || badStatus == 403) ? 1200 : 500;
-                    InterlockedExchange64((volatile LONG64*)&banUntil[pick],
-                                          (LONG64)(GetTickCount64() + (ULONGLONG)cool));
-                    if (srcGood[pick] > 0)
-                        InterlockedExchange((volatile LONG*)&srcGood[pick], srcGood[pick] - 1);
-                    Sleep(60);
-                }
-                if (cancel && *cancel) break;
-                if (full) {
-                    remaining.fetch_sub(1);
-                } else {
-                    int c = 0;
+                WinHttpSetTimeouts(ses, 6000, 6000, 5000, 5000);
+                DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof(proto));
+                std::vector<HINTERNET> con(live.size(), nullptr);
+                while (remaining.load() > 0) {
+                    if ((cancel && *cancel) || abortNow) break;
+                    size_t idx = 0;
+                    bool took = false;
                     {
                         std::lock_guard<std::mutex> lk(qm);
-                        c = ++ctry[idx];
-                        if (c <= 12) qd.push_back(idx);
+                        if (!qd.empty()) {
+                            idx = qd.front();
+                            qd.pop_front();
+                            took = true;
+                        }
                     }
-                    if (c > 12) {
-                        Log(L"dl-multi: 块 %zu 放弃（重试 %d 次）", idx, c);
+                    if (!took) {
+                        Sleep(20);
+                        continue;
+                    }
+                    const long long chunkLen = chunks[idx].second - chunks[idx].first + 1;
+                    bool full = false;
+                    for (int t = 0; t < 4 && !full; ++t) {
+                        if ((cancel && *cancel) || abortNow) break;
+                        long long curGot =
+                            (long long)InterlockedCompareExchange64((volatile LONG64*)&gotChunk[idx], 0, 0);
+                        long long from = chunks[idx].first + curGot;
+                        if (from > chunks[idx].second) {
+                            full = true;
+                            break;
+                        }
+                        // 跳过冷却中的源，再按成功率挑最靠谱的那条；
+                        // 一直超时的源分数会掉到 0，不会再让 worker 白等
+                        size_t pick = live.size();
+                        size_t startAt = (idx + (size_t)i) % live.size();
+                        int bestScore = -1;
+                        for (size_t k = 0; k < live.size(); ++k) {
+                            size_t cand = (startAt + k) % live.size();
+                            if ((long long)InterlockedCompareExchange64(
+                                    (volatile LONG64*)&banUntil[cand], 0, 0) >
+                                (long long)GetTickCount64())
+                                continue;
+                            int sc = (int)srcGood[cand];
+                            if (sc > bestScore) {
+                                bestScore = sc;
+                                pick = cand;
+                            }
+                        }
+                        if (pick == live.size()) {  // 全在冷却，等一下再来
+                            Sleep(80);
+                            continue;
+                        }
+                        long long n = PullChunkOnce(ses, con[pick], srcUrls[pick], file, from,
+                                                    chunks[idx].second, &done, cancel, &badStatus,
+                                                    &abortNow);
+                        if (n > 0) {
+                            LONG64 newGot = InterlockedExchangeAdd64(
+                                                (volatile LONG64*)&gotChunk[idx], (LONG64)n) +
+                                            (LONG64)n;
+                            InterlockedExchangeAdd64((volatile LONG64*)&srcBytes[pick], (LONG64)n);
+                            InterlockedExchange((volatile LONG*)&srcGood[pick], srcGood[pick] + 1);
+                            if (newGot >= chunkLen) full = true;
+                            continue;
+                        }
+                        // 冷却别太长：一个 429 不该让一堆连接一起等 3 秒
+                        long long cool = (badStatus == 429 || badStatus == 403) ? 1200 : 500;
+                        InterlockedExchange64((volatile LONG64*)&banUntil[pick],
+                                              (LONG64)(GetTickCount64() + (ULONGLONG)cool));
+                        if (srcGood[pick] > 0)
+                            InterlockedExchange((volatile LONG*)&srcGood[pick], srcGood[pick] - 1);
+                        Sleep(60);
+                    }
+                    if ((cancel && *cancel) || abortNow) break;
+                    if (full) {
                         remaining.fetch_sub(1);
+                    } else {
+                        int c = 0;
+                        {
+                            std::lock_guard<std::mutex> lk(qm);
+                            c = ++ctry[idx];
+                            if (c <= 12) qd.push_back(idx);
+                        }
+                        if (c > 12) {
+                            Log(L"dl-multi: 块 %zu 本轮放弃（重试 %d 次），已下部分保留", idx, c);
+                            remaining.fetch_sub(1);
+                        }
                     }
                 }
-            }
-            for (HINTERNET& c : con)
-                if (c) WinHttpCloseHandle(c);
-            WinHttpCloseHandle(ses);
-            CloseHandle(file);
-        });
+                for (HINTERNET& c : con)
+                    if (c) WinHttpCloseHandle(c);
+                WinHttpCloseHandle(ses);
+                CloseHandle(file);
+            });
+        }
     }
-    if (pct) InterlockedExchange(pct, 0);
     {
         LONG lastPct = -1;
-        long long lastD = 0;
+        long long lastD = resumedBytes;
         DWORD lastMove = GetTickCount();
         DWORD lastClear = lastMove;
-        while (remaining.load() > 0) {
+        DWORD lastSave = lastMove;
+        while (remaining.load() > 0 && !abortNow) {
             Sleep(150);
+            const DWORD now = GetTickCount();
             long long d = (long long)InterlockedCompareExchange64(&done, 0, 0);
             LONG p = total ? (LONG)(d * 100 / total) : 0;
-            if (p > 100) p = 100;
+            if (p > 99) p = 99;
             if (pct) InterlockedExchange(pct, p);
             if (p / 10 != lastPct / 10) {
                 lastPct = p;
                 Log(L"dl-multi: %ld%% (%lld/%lld)", p, d, total);
             }
+            if (now - lastSave >= 500) {
+                SaveDlState(statePath, sh, gotChunk);
+                lastSave = now;
+            }
             if (d > lastD) {
                 lastD = d;
-                lastMove = GetTickCount();
+                lastMove = now;
             } else {
-                DWORD idle = GetTickCount() - lastMove;
+                DWORD idle = now - lastMove;
                 // 全源同时被限流/抖起来时，光靠冷却会一直干等：定期全部解封
-                if (idle > 12000 && GetTickCount() - lastClear > 12000) {
-                    lastClear = GetTickCount();
-                    for (size_t s = 0; s < live.size(); ++s)
-                        InterlockedExchange64((volatile LONG64*)&banUntil[s], 0);
+                if (idle > 12000 && now - lastClear > 12000) {
+                    lastClear = now;
+                    for (size_t si = 0; si < live.size(); ++si)
+                        InterlockedExchange64((volatile LONG64*)&banUntil[si], 0);
                     Log(L"dl-multi: 卡了 %lu 秒，清空源冷却重试", idle / 1000);
                 }
-                // 一点字节都进不来超过 45 秒：别让窗口永远停在 0%，交回单线程报错
-                if (d == 0 && idle > 45000) {
-                    Log(L"dl-multi: 45 秒零字节，放弃分段转单线程");
+                // 45 秒没有新字节：保留 .part 和进度退出本轮，外层重试会接着下
+                if (idle > 45000) {
+                    Log(L"dl-multi: 45 秒没有新数据，保留进度退出本轮");
+                    InterlockedExchange(&abortNow, 1);
                     break;
                 }
             }
-            if (cancel && *cancel) break;
+            if (cancel && *cancel) {
+                InterlockedExchange(&abortNow, 1);
+                break;
+            }
         }
     }
     for (auto& t : pool) t.join();
+    SaveDlState(statePath, sh, gotChunk);
+
+    if (cancel && *cancel) {
+        if (err) *err = L"已取消";
+        Log(L"dl-multi: 已取消，保留 .part 进度");
+        return false;
+    }
     bool allFull = true;
     for (size_t k = 0; k < chunks.size(); ++k) {
-        if (gotChunk[k] < chunks[k].second - chunks[k].first + 1) {
+        const long long len = chunks[k].second - chunks[k].first + 1;
+        long long g = (long long)InterlockedCompareExchange64((volatile LONG64*)&gotChunk[k], 0, 0);
+        if (g < len) {
             allFull = false;
             break;
         }
     }
-
-    if (cancel && *cancel) {
-        DeleteFileW(path.c_str());
-        if (err) *err = L"已取消";
+    if (!allFull) {
+        Log(L"dl-multi: 本轮未完成 got=%lld/%lld，保留 .part 与进度", (long long)done, total);
+        if (err) *err = L"下载中断，已保留进度，重试会继续";
         return false;
     }
-    if (!allFull) {
-        Log(L"dl-multi: 分段失败 bad=%ld got=%lld/%lld，转单线程", (long)badStatus, (long long)done,
-            total);
-        DeleteFileW(path.c_str());
-        if (pct) InterlockedExchange(pct, 0);
-        return Download(useUrl, path, pct, err);
-    }
     if (pct) InterlockedExchange(pct, 100);
-    for (size_t s = 0; s < live.size(); ++s)
+
+    for (size_t sidx = 0; sidx < live.size(); ++sidx)
         Log(L"dl-multi: %ls 贡献 %lld 字节",
-            live[s].find(L"ghfast.top") != std::wstring::npos ? L"ghfast" : L"直链",
-            (long long)srcBytes[s]);
+            live[sidx].find(L"ghfast.top") != std::wstring::npos ? L"ghfast" : L"直链",
+            (long long)srcBytes[sidx]);
     {
-        HANDLE vf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE vf = CreateFileW(partPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         unsigned char magic[2]{};
         DWORD rd = 0;
         bool valid = vf != INVALID_HANDLE_VALUE && ReadFile(vf, magic, 2, &rd, nullptr) &&
@@ -1216,7 +1547,7 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
                                  (magic[0] == 'P' && magic[1] == 'K'));
         if (vf != INVALID_HANDLE_VALUE) CloseHandle(vf);
         LARGE_INTEGER fsz{};
-        HANDLE sf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        HANDLE sf = CreateFileW(partPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         bool sizeOk = sf != INVALID_HANDLE_VALUE && GetFileSizeEx(sf, &fsz) &&
                       fsz.QuadPart == total;
@@ -1224,12 +1555,20 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
         if (!valid || !sizeOk) {
             Log(L"dl-multi: 校验失败 valid=%d size=%lld/%lld", valid ? 1 : 0,
                 (long long)fsz.QuadPart, total);
-            DeleteFileW(path.c_str());
+            DeleteFileW(partPath.c_str());
+            DeleteFileW(statePath.c_str());
             if (err) *err = L"下载文件校验失败";
             if (pct) InterlockedExchange(pct, 0);
             return false;
         }
     }
+    if (!MoveFileExW(partPath.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (err) *err = L"无法保存下载文件";
+        Log(L"dl-multi: 保存失败 %ls -> %ls", partPath.c_str(), path.c_str());
+        return false;
+    }
+    DeleteFileW(statePath.c_str());
     Log(L"dl-multi: 完成 %lld 字节", total);
     return true;
 }

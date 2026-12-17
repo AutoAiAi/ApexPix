@@ -356,9 +356,15 @@ private:
     void PrintPreviewGo(int delta);
     void PrintPreviewLayout();           // 算纸面位置 / 重建预览图
     void PrintPreviewRebuild();
+    void PrintPreviewReset();            // 重算总张数并夹紧当前页
+    void PrintCycleSetting(int opt);     // 0纸张 1方向 2边距 3缩放 4每张纸 5颜色 6范围
+    void PrintPaperMm(float* wmm, float* hmm) const;
+    int PrintNup() const;
+    int PrintTotalSheets() const;
+    void DrawPrintSheet(Gdiplus::Graphics& g, int sheetIndex, float sw, float sh);
     void PrintNow();                     // 真正出纸
     void PaintPrintPreview(Gdiplus::Graphics& g);
-    int PrintHitTest(int x, int y) const;  // 1 打印 2 关闭 3 上一页 4 下一页
+    int PrintHitTest(int x, int y) const;  // 1 打印 2 关闭 3 上一页 4 下一页 10~16 设置项
     Gdiplus::Bitmap* PrintSourcePage(int pageIndex, bool* owned);
     bool IsFavorite(const std::wstring& path) const;
     void ToggleFavorite();
@@ -634,16 +640,20 @@ private:
 
     // ---- 打印预览 ----
     bool printOpen_ = false;
-    int printPage_ = 0;
-    int printPages_ = 1;
+    int printSrcPages_ = 1;                   // 源文档页数
+    int printPages_ = 1;                      // 预览/输出张数（多联一页时少于源页数）
+    int printPage_ = 0;                       // 当前预览张
+    int printPaper_ = 0;                      // 0 A4 1 A3 2 A5 3 Letter
+    int printOrient_ = 0;                     // 0 纵向 1 横向
+    int printMargin_ = 2;                     // 0 无 1 窄 2 标准 3 宽
+    int printScaleMode_ = 0;                  // 0 适应页面 1 填满页面（居中裁切）
+    int printNupIdx_ = 0;                     // 0 1页 1 2页 2 4页 3 6页
+    int printGray_ = 0;                       // 0 彩色 1 黑白
+    int printRange_ = 0;                      // 0 全部页面 1 仅当前页
     Gdiplus::Bitmap* printSheet_ = nullptr;   // 纸面预渲染（白纸 + 图）
-    float printAspect_ = 1.414f;              // 纸张 高/宽
-    float printImgX_ = 0.06f, printImgY_ = 0.06f;   // 图在纸面上的位置（0~1）
-    float printImgW_ = 0.88f, printImgH_ = 0.88f;
-    float printAreaX_ = 0.05f, printAreaY_ = 0.05f;   // 可打印区（已扣 0.25" 边）在纸面占的比例
-    float printAreaW_ = 0.90f, printAreaH_ = 0.90f;
     int printSheetPage_ = -1, printSheetPxW_ = 0, printSheetPxH_ = 0;
     RECT rcPrintPaper_{}, rcPrintB1_{}, rcPrintB2_{}, rcPrintPrev_{}, rcPrintNext_{};
+    RECT rcPrintPanel_{}, rcPrintOpt_[7]{};
     int printHover_ = 0, printPress_ = 0;
 
     // ---- 自动更新（GitHub Release，做法参考 AiPhoto）----

@@ -1833,6 +1833,10 @@ int ViewerApp::PrintHitTest(int x, int y) const {
         if (PtInRect(&rcPrintPrev_, p)) return 3;
         if (PtInRect(&rcPrintNext_, p)) return 4;
     }
+    for (int i = 0; i < 7; ++i) {
+        if (rcPrintOpt_[i].right > rcPrintOpt_[i].left && PtInRect(&rcPrintOpt_[i], p))
+            return 10 + i;
+    }
     return 0;
 }
 
@@ -1841,8 +1845,104 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
     PrintPreviewLayout();  // 窗口尺寸变了也重新对位
 
     // 背景压暗
-    SolidBrush dim(Color(255, 12, 13, 16));
+    SolidBrush dim(Color(246, 10, 12, 16));
     g.FillRectangle(&dim, 0.0f, 0.0f, (REAL)W_, (REAL)H_);
+
+    const Color cTitle(255, 244, 246, 250);
+    const Color cLabel(255, 156, 164, 178);
+    const Color cValue(255, 236, 240, 246);
+    const Color cMuted(255, 124, 132, 148);
+
+    // 顶部标题
+    Text(g, L"打印预览", fBold_, RectF(SF(24), SF(16), SF(150), SF(30)), cTitle, 0);
+    std::wstring fname = BaseNameOf(doc_.path);
+    if (!fname.empty()) {
+        Text(g, fname, fSmall_, RectF(SF(132), SF(18), (REAL)W_ - SF(340), SF(26)), cMuted, 0);
+    }
+    if (printPages_ > 1) {
+        wchar_t pg[64];
+        if (PrintNup() > 1)
+            wsprintfW(pg, L"第 %d / %d 张", printPage_ + 1, printPages_);
+        else
+            wsprintfW(pg, L"第 %d / %d 页", printPage_ + 1, printPages_);
+        Text(g, pg, fSmall_, RectF((REAL)W_ - SF(220), SF(18), SF(196), SF(26)), cMuted, 2);
+    }
+
+    // 左侧设置面板
+    if (rcPrintPanel_.right > rcPrintPanel_.left) {
+        RectF panel((REAL)rcPrintPanel_.left, (REAL)rcPrintPanel_.top,
+                    (REAL)(rcPrintPanel_.right - rcPrintPanel_.left),
+                    (REAL)(rcPrintPanel_.bottom - rcPrintPanel_.top));
+        FillRR(g, panel, SF(12), Color(255, 24, 27, 33));
+        StrokeRR(g, RectF(panel.X + 0.5f, panel.Y + 0.5f, panel.Width - 1.0f, panel.Height - 1.0f),
+                 SF(12), Color(255, 48, 53, 63), 1.0f);
+        Text(g, L"打印设置", fBold_,
+             RectF(panel.X + SF(14), panel.Y + SF(10), panel.Width - SF(28), SF(28)),
+             cTitle, 0);
+
+        const wchar_t* labels[7] = {L"纸张", L"方向", L"页边距", L"缩放", L"每张纸", L"颜色", L"页面范围"};
+        static const wchar_t* kPaperName[4] = {L"A4", L"A3", L"A5", L"Letter"};
+        static const wchar_t* kOrientName[2] = {L"纵向", L"横向"};
+        static const wchar_t* kMarginName[4] = {L"无", L"窄 5mm", L"标准 12mm", L"宽 20mm"};
+        static const wchar_t* kScaleName[2] = {L"适应页面", L"填满页面（裁切）"};
+        static const wchar_t* kNupName[4] = {L"1 页", L"2 页", L"4 页", L"6 页"};
+        static const wchar_t* kColorName[2] = {L"彩色", L"黑白"};
+        const wchar_t* vals[7];
+        int pi = (printPaper_ >= 0 && printPaper_ < 4) ? printPaper_ : 0;
+        int oi = printOrient_ ? 1 : 0;
+        int mi = (printMargin_ >= 0 && printMargin_ < 4) ? printMargin_ : 0;
+        int si = (printScaleMode_ >= 0 && printScaleMode_ < 2) ? printScaleMode_ : 0;
+        int ni = (printNupIdx_ >= 0 && printNupIdx_ < 4) ? printNupIdx_ : 0;
+        int ci = printGray_ ? 1 : 0;
+        vals[0] = kPaperName[pi];
+        vals[1] = kOrientName[oi];
+        vals[2] = kMarginName[mi];
+        vals[3] = kScaleName[si];
+        vals[4] = kNupName[ni];
+        vals[5] = kColorName[ci];
+        vals[6] = printRange_ == 0 ? L"全部页面" : L"仅当前页";
+
+        for (int i = 0; i < 7; ++i) {
+            const RECT& rc = rcPrintOpt_[i];
+            if (rc.right <= rc.left) continue;
+            RectF r((REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left),
+                    (REAL)(rc.bottom - rc.top));
+            const bool hot = (printHover_ == 10 + i);
+            const bool down = (printPress_ == 10 + i);
+            Color bg = down ? Color(255, 52, 59, 74)
+                            : (hot ? Color(255, 42, 47, 59) : Color(255, 33, 37, 46));
+            FillRR(g, r, SF(8), bg);
+            if (hot)
+                StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f),
+                         SF(8), Color(110, 96, 156, 255), 1.0f);
+            Text(g, labels[i], fSmall_,
+                 RectF(r.X + SF(12), r.Y, r.Width * 0.44f - SF(12), r.Height), cLabel, 0);
+            Text(g, vals[i], fSmall_,
+                 RectF(r.X + r.Width * 0.42f, r.Y, r.Width * 0.58f - SF(24), r.Height), cValue, 2);
+            Text(g, L"›", fBody_,
+                 RectF(r.X + r.Width - SF(22), r.Y, SF(14), r.Height), cMuted, 1, false);
+        }
+
+        // 汇总信息 + 操作提示
+        wchar_t sum1[128] = L"", sum2[128] = L"";
+        if (PrintNup() > 1) {
+            wsprintfW(sum1, L"共 %d 页 · 每张 %d 页", printSrcPages_, PrintNup());
+            wsprintfW(sum2, L"输出 %d 张 · 点击选项可切换", printPages_);
+        } else {
+            wsprintfW(sum1, L"共 %d 页 · 每次打印 1 页", printSrcPages_);
+            wsprintfW(sum2, L"点击选项可切换设置");
+        }
+        float sy = (REAL)rcPrintOpt_[6].bottom + SF(16);
+        float maxY = (REAL)rcPrintPanel_.bottom - SF(54);
+        if (sy + SF(40) > maxY && maxY > (REAL)rcPrintPanel_.top + SF(60)) sy = maxY - SF(40);
+        Text(g, sum1, fSmall_,
+             RectF(panel.X + SF(14), sy, panel.Width - SF(28), SF(20)), cLabel, 0);
+        Text(g, sum2, fSmall_,
+             RectF(panel.X + SF(14), sy + SF(20), panel.Width - SF(28), SF(20)), cMuted, 0);
+        Text(g, L"打印时将打开系统打印对话框", fSmall_,
+             RectF(panel.X + SF(14), panel.Y + panel.Height - SF(32), panel.Width - SF(28), SF(20)),
+             cMuted, 0);
+    }
 
     RectF paper((REAL)rcPrintPaper_.left, (REAL)rcPrintPaper_.top,
                 (REAL)(rcPrintPaper_.right - rcPrintPaper_.left),
@@ -1850,12 +1950,12 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
 
     // 投影
     for (int i = 10; i >= 1; --i) {
-        SolidBrush sh(Color((BYTE)(6 + i * 4), 0, 0, 0));
+        SolidBrush sh(Color((BYTE)(8 + i * 5), 0, 0, 0));
         g.FillRectangle(&sh, paper.X - i * 1.6f, paper.Y - i * 1.6f + SF(10),
                         paper.Width + i * 3.2f, paper.Height + i * 3.2f);
     }
 
-    // 纸面（白纸 + 按可打印区缩放的图）
+    // 纸面（白纸 + 按当前设置排版好的内容）
     if (printSheet_) {
         g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
         g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
@@ -1866,33 +1966,27 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
         SolidBrush white(Color(255, 255, 255, 255));
         g.FillRectangle(&white, paper);
     }
-    Pen edge(Color(58, 0, 0, 0), 1.0f);
+    Pen edge(Color(255, 72, 78, 92), 1.0f);
     g.DrawRectangle(&edge, paper.X, paper.Y, paper.Width, paper.Height);
-
-    // 标题 / 页码（顶部条，压在纸面上方）
-    Text(g, L"打印预览", fBold_, RectF(SF(24), SF(16), SF(220), SF(26)), UI::Col(UI::kText), 0);
-    if (printPages_ > 1) {
-        wchar_t pg[64];
-        wsprintfW(pg, L"第 %d / %d 页", printPage_ + 1, printPages_);
-        Text(g, pg, fSmall_, RectF((REAL)W_ - SF(224), SF(20), SF(200), SF(22)),
-             UI::Col(UI::kTextDim), 2);
-    }
 
     auto paintBtn = [&](const RECT& rc, const std::wstring& label, bool primary, bool hot,
                         bool enabled) {
         if (rc.right <= rc.left) return;
         RectF r((REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left),
                 (REAL)(rc.bottom - rc.top));
-        Color accent = UI::Col(UI::kAccent);
-        Color fill = primary ? (hot ? UI::Col(UI::kAccentHover) : accent) : UI::Col(UI::kHover);
-        if (!primary && hot) fill = UI::Col(UI::kPressed);
-        if (!enabled) fill = Color(56, fill.GetR(), fill.GetG(), fill.GetB());
-        FillRR(g, r, SF(7), fill);
+        Color fill;
+        if (primary) {
+            fill = hot ? Color(255, 92, 152, 255) : Color(255, 59, 130, 246);
+            if (!enabled) fill = Color(120, 59, 130, 246);
+        } else {
+            fill = hot ? Color(255, 58, 64, 78) : Color(255, 40, 44, 55);
+        }
+        FillRR(g, r, SF(8), fill);
         if (!primary)
-            StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(7),
-                     Color(70, 255, 255, 255), 1.0f);
+            StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f),
+                     SF(8), Color(255, 64, 70, 84), 1.0f);
         Color fg = primary ? Color(255, 255, 255, 255)
-                           : (enabled ? UI::Col(UI::kText) : Color(120, 255, 255, 255));
+                           : (enabled ? cValue : Color(120, 200, 205, 215));
         Text(g, label, fSmall_, r, fg, 1);
     };
 
@@ -1901,8 +1995,8 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
         auto paintNav = [&](const RECT& rc, const wchar_t* glyph, bool hot, bool enabled) {
             RectF r((REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left),
                     (REAL)(rc.bottom - rc.top));
-            if (hot && enabled) FillRR(g, r, SF(7), UI::Col(UI::kHover));
-            Color c = enabled ? Color(228, 255, 255, 255) : Color(96, 255, 255, 255);
+            if (hot && enabled) FillRR(g, r, SF(8), Color(255, 44, 49, 61));
+            Color c = enabled ? Color(255, 232, 236, 244) : Color(255, 96, 102, 116);
             Text(g, glyph, fBody_, r, c, 1, false);
         };
         paintNav(rcPrintPrev_, L"‹", printHover_ == 3, printPage_ > 0);
@@ -1912,9 +2006,9 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
                   (REAL)(rcPrintPrev_.bottom - rcPrintPrev_.top));
         wchar_t pg[64];
         wsprintfW(pg, L"%d / %d", printPage_ + 1, printPages_);
-        Text(g, pg, fSmall_, mid, UI::Col(UI::kTextDim), 1);
+        Text(g, pg, fSmall_, mid, cValue, 1);
     }
 
-    paintBtn(rcPrintB1_, L"打印", true, printHover_ == 1, true);
+    paintBtn(rcPrintB1_, L"打印…", true, printHover_ == 1, true);
     paintBtn(rcPrintB2_, L"关闭", false, printHover_ == 2, true);
 }
