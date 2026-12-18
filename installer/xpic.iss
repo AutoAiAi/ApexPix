@@ -2,7 +2,7 @@
 ; 使用 Inno Setup 7 编译：ISCC.exe installer\xpic.iss
 
 #define MyAppName "3A 全能看图王"
-#define MyAppVersion "1.0.2"
+#define MyAppVersion "1.0.3"
 #define MyAppPublisher "ApexPix"
 #define MyAppURL "https://autoaiai.com/apexpix/"
 #define MyAppSupportURL "https://github.com/AutoAiAi/ApexPix/issues"
@@ -82,8 +82,8 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait 
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: IsSilentMode
 
 [Registry]
-Root: HKCU; Subkey: "Software\ApexPix"; ValueType: dword; ValueName: "Language"; ValueData: "0"; Check: IsChineseLang
-Root: HKCU; Subkey: "Software\ApexPix"; ValueType: dword; ValueName: "Language"; ValueData: "1"; Check: IsEnglishLang
+Root: HKCU; Subkey: "Software\ApexPix"; ValueType: dword; ValueName: "Language"; ValueData: "0"; Check: ShouldWriteChineseLang
+Root: HKCU; Subkey: "Software\ApexPix"; ValueType: dword; ValueName: "Language"; ValueData: "1"; Check: ShouldWriteEnglishLang
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--unregister-thumbs"; Flags: runhidden; RunOnceId: "UnregisterThumbs"
@@ -112,6 +112,25 @@ end;
 function IsEnglishLang(): Boolean;
 begin
   Result := ActiveLanguage = 'english';
+end;
+
+function ShouldWriteLanguage(): Boolean;
+var
+  v: DWORD;
+begin
+  // 已有用户配置或安装过语言选择时保留原设置，升级不重置
+  Result := (not FileExists(ExpandConstant('{userappdata}\ApexPix\settings.ini'))) and
+            (not RegQueryDWordValue(HKCU, 'Software\ApexPix', 'Language', v));
+end;
+
+function ShouldWriteChineseLang(): Boolean;
+begin
+  Result := ShouldWriteLanguage() and IsChineseLang();
+end;
+
+function ShouldWriteEnglishLang(): Boolean;
+begin
+  Result := ShouldWriteLanguage() and IsEnglishLang();
 end;
 
 procedure InitAssocExts();

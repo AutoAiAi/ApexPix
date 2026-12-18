@@ -4719,6 +4719,7 @@ void ViewerApp::LoadSettings() {
     cfg_.shotKey = IniInt(L"Habit", L"ShotKey", d.shotKey) != 0;
     cfg_.shotKeyChar = IniInt(L"Habit", L"ShotKeyChar", d.shotKeyChar) % 4;
     int langVal = IniInt(L"Habit", L"Language", -1);
+    bool langFromRegistry = false;
     if (langVal < 0) {
         // 首次运行且配置里还没记录语言：读取安装程序按安装语言写入的注册表项
         HKEY hkLang = nullptr;
@@ -4727,13 +4728,17 @@ void ViewerApp::LoadSettings() {
             DWORD v = 0, sz = sizeof(v), type = 0;
             if (RegQueryValueExW(hkLang, L"Language", nullptr, &type, (BYTE*)&v, &sz) ==
                     ERROR_SUCCESS &&
-                type == REG_DWORD)
+                type == REG_DWORD) {
                 langVal = (int)v;
+                langFromRegistry = true;
+            }
             RegCloseKey(hkLang);
         }
     }
     cfg_.lang = langVal >= 0 ? langVal : d.lang;
     if (cfg_.lang < 0 || cfg_.lang > 1) cfg_.lang = 0;
+    // 首次从安装器读取的语言立即写入配置，后续升级不再被安装器覆盖
+    if (langFromRegistry) IniSet(L"Habit", L"Language", cfg_.lang);
 
     cfg_.assocHint = IniInt(L"Assoc", L"Hint", d.assocHint) != 0;
     cfg_.assocProtect = IniInt(L"Assoc", L"Protect", d.assocProtect) != 0;
