@@ -1,4 +1,5 @@
 #include "viewer_app.h"
+#include "i18n.h"
 #include "updater.h"
 
 #include <algorithm>
@@ -510,21 +511,21 @@ void ViewerApp::PaintToolbar(Graphics& g) {
     if (cont_ && rcPdfPill_.right > rcPdfPill_.left)
         rightLimit = std::min(rightLimit, (float)rcPdfPill_.left - SF(12));
 
-    std::wstring name = doc_.Valid() ? BaseNameOf(doc_.path) : L"3A 全能看图王";
+    std::wstring name = doc_.Valid() ? BaseNameOf(doc_.path) : Tr(L"3A 全能看图王");
     std::wstring meta;
     if (doc_.Valid()) {
         wchar_t mb[96];
-        swprintf(mb, 96, L" (%d×%d像素, ", doc_.w, doc_.h);
-        meta = mb + FormatSize(doc_.bytes) + L") - 3A 全能看图王";
+        swprintf(mb, 96, Tr(L" (%d×%d像素, "), doc_.w, doc_.h);
+        meta = mb + FormatSize(doc_.bytes) + Tr(L") - 3A 全能看图王");
     }
     std::wstring tail;
     if (doc_.Valid()) {
         if (doc_.pageCount > 1) {
-            tail = L" - 第" + std::to_wstring(doc_.pageIndex + 1) + L"/" +
-                   std::to_wstring(doc_.pageCount) + L"页";
+            tail = Tr(L" - 第") + std::to_wstring(doc_.pageIndex + 1) + L"/" +
+                   std::to_wstring(doc_.pageCount) + Tr(L"页");
         } else if (files_.size() > 1 && sel_ >= 0) {
-            tail = L" - 第" + std::to_wstring(sel_ + 1) + L"/" +
-                   std::to_wstring((int)files_.size()) + L"张";
+            tail = Tr(L" - 第") + std::to_wstring(sel_ + 1) + L"/" +
+                   std::to_wstring((int)files_.size()) + Tr(L"张");
         }
         wchar_t zb[24];
         swprintf(zb, 24, L" %d%%", (int)(zoom_ * 100.0f + 0.5f));
@@ -618,12 +619,12 @@ void ViewerApp::PaintSidebar(Graphics& g) {
     const int count = ListCount();
     std::wstring title;
     if (!pages && files_.size() > 1) {
-        title = folder_.empty() ? L"未打开文件夹" : BaseNameOf(folder_);
+        title = folder_.empty() ? Tr(L"未打开文件夹") : BaseNameOf(folder_);
     } else if (!files_.empty()) {
         int i = (sel_ >= 0 && sel_ < (int)files_.size()) ? sel_ : 0;
         title = files_[i].name;
     } else {
-        title = L"未打开文件";
+        title = Tr(L"未打开文件");
     }
     float titleW = (float)(rcSide_.right - rcSide_.left) - SF(16) - SF(44);
     RectF titleR((REAL)rcSide_.left + SF(16), (REAL)rcSide_.top + SF(10), titleW, SF(22));
@@ -631,11 +632,11 @@ void ViewerApp::PaintSidebar(Graphics& g) {
 
     std::wstring sub;
     if (marks) {
-        sub = L"共 " + std::to_wstring(count) + L" 条书签";
+        sub = Tr(L"共 ") + std::to_wstring(count) + Tr(L" 条书签");
     } else if (pages) {
-        sub = L"共 " + std::to_wstring(count) + L" 页";
+        sub = Tr(L"共 ") + std::to_wstring(count) + Tr(L" 页");
     } else if (files_.size() > 1) {
-        sub = L"共 " + std::to_wstring(count) + L" 张图片";
+        sub = Tr(L"共 ") + std::to_wstring(count) + Tr(L" 张图片");
     } else if (!files_.empty()) {
         sub = FormatSize(files_[0].size);
     }
@@ -668,8 +669,8 @@ void ViewerApp::PaintSidebar(Graphics& g) {
             Text(g, label, on ? fBold_ : fSmall_, tr,
                  UI::Col(on ? UI::kAccentHover : UI::kTextDim), 1, false);
         };
-        tab(rcSideTabA_, L"页面", 0, 2);
-        tab(rcSideTabB_, L"书签", 1, 3);
+        tab(rcSideTabA_, Tr(L"页面"), 0, 2);
+        tab(rcSideTabB_, Tr(L"书签"), 1, 3);
     }
 
     // 排序按钮（只有文件列表才有）
@@ -681,7 +682,7 @@ void ViewerApp::PaintSidebar(Graphics& g) {
         DrawIcon(g, IC_SORT, RectF(sb.X + SF(7), sb.Y + SF(4), SF(12), SF(12)),
                  UI::Col(hov ? UI::kText : UI::kTextDim), SF(1.3f));
         RectF tr(sb.X + SF(23), sb.Y, sb.Width - SF(26), sb.Height);
-        const wchar_t* modeName = sortMode_ == 1 ? L"大小" : (sortMode_ == 2 ? L"时间" : L"名称");
+        const wchar_t* modeName = sortMode_ == 1 ? Tr(L"大小") : (sortMode_ == 2 ? Tr(L"时间") : Tr(L"名称"));
         Text(g, modeName, fSmall_, tr, UI::Col(hov ? UI::kText : UI::kTextDim), 0);
     }
 
@@ -756,7 +757,7 @@ void ViewerApp::PaintSidebar(Graphics& g) {
                     RequestPageThumb(i);
                 }
                 wchar_t num[32];
-                swprintf(num, 32, L"第 %d 页", i + 1);
+                swprintf(num, 32, Tr(L"第 %d 页"), i + 1);
                 Text(g, num, selected ? fBold_ : fBody_,
                      RectF(box.X + box.Width + SF(10), row.Y, row.Width - bs - SF(24),
                            row.Height),
@@ -915,11 +916,11 @@ void ViewerApp::PaintEmptyState(Graphics& g) {
     DrawIcon(g, IC_IMAGE, RectF(box.X + (boxW - iconS) / 2.0f, box.Y + SF(52), iconS, iconS),
              UI::Col(UI::kTextFaint, 220), SF(2.4f));
 
-    std::wstring line1 = errMsg_.empty() ? L"把图片拖到这里" : errMsg_;
+    std::wstring line1 = errMsg_.empty() ? Tr(L"把图片拖到这里") : errMsg_;
     Text(g, line1, fTitle_, RectF(box.X, box.Y + SF(120), boxW, SF(26)), UI::Col(UI::kText), 1);
 
-    std::wstring line2 = folder_.empty() ? L"按 Ctrl+O 打开、拖进来，或双击这里打开图片"
-                                         : L"也可以点击左侧列表切换图片";
+    std::wstring line2 = folder_.empty() ? Tr(L"按 Ctrl+O 打开、拖进来，或双击这里打开图片")
+                                         : Tr(L"也可以点击左侧列表切换图片");
     Text(g, line2, fBody_, RectF(box.X, box.Y + SF(152), boxW, SF(22)), UI::Col(UI::kTextDim), 1);
 
     // 支持的全部格式：四行排开
@@ -974,7 +975,7 @@ void ViewerApp::ContPaint(Graphics& g) {
             } else {
                 ContRequest(i);
                 wchar_t buf[64];
-                swprintf(buf, 64, L"正在渲染第 %d / %d 页…", i + 1, doc_.pageCount);
+                swprintf(buf, 64, Tr(L"正在渲染第 %d / %d 页…"), i + 1, doc_.pageCount);
                 Text(g, buf, fSmall_, RectF(r.X, r.Y + ph / 2.0f - SF(10), r.Width, SF(20)),
                      UI::Col(UI::kTextDim), 1, false);
             }
@@ -1215,7 +1216,7 @@ void ViewerApp::PaintCropOverlay(Graphics& g) {
 
     if (!cropHasSel_) {
         // 顶部提示条
-        std::wstring hint = L"拖动鼠标框选裁剪区域 · Enter 保存 · Esc 取消";
+        std::wstring hint = Tr(L"拖动鼠标框选裁剪区域 · Enter 保存 · Esc 取消");
         RectF box((REAL)c.left + SF(16), (REAL)c.top + SF(14), SF(400), SF(34));
         FillRR(g, box, SF(8), Color(190, 20, 23, 30));
         Text(g, hint, fSmall_, RectF(box.X + SF(12), box.Y, box.Width - SF(24), box.Height),
@@ -1290,13 +1291,13 @@ void ViewerApp::PaintInfoPanel(Graphics& g) {
         std::wstring k, v;
     };
     std::vector<Row> rows;
-    rows.push_back({L"尺寸", std::to_wstring(doc_.w) + L" × " + std::to_wstring(doc_.h)});
-    rows.push_back({L"格式", doc_.format});
-    rows.push_back({L"体积", FormatSize(doc_.bytes)});
+    rows.push_back({Tr(L"尺寸"), std::to_wstring(doc_.w) + L" × " + std::to_wstring(doc_.h)});
+    rows.push_back({Tr(L"格式"), doc_.format});
+    rows.push_back({Tr(L"体积"), FormatSize(doc_.bytes)});
     if (isAnim_)
-        rows.push_back({L"帧数", std::to_wstring(anim_.FrameCount()) + L" 帧"});
+        rows.push_back({Tr(L"帧数"), std::to_wstring(anim_.FrameCount()) + Tr(L" 帧")});
     if (doc_.rotation != 0)
-        rows.push_back({L"方向", L"旋转 " + std::to_wstring(doc_.rotation) + L"°"});
+        rows.push_back({Tr(L"方向"), Tr(L"旋转 ") + std::to_wstring(doc_.rotation) + L"°"});
     bool hasExif = !exif_.empty();
     for (auto& e : exif_) rows.push_back({e.label, e.value});
 
@@ -1322,7 +1323,7 @@ void ViewerApp::PaintInfoPanel(Graphics& g) {
     delete clip;
 
     // 标题
-    Text(g, L"图像信息", fBold_, RectF(card.X + SF(16), card.Y + SF(10), card.Width - SF(32), SF(22)),
+    Text(g, Tr(L"图像信息"), fBold_, RectF(card.X + SF(16), card.Y + SF(10), card.Width - SF(32), SF(22)),
          UI::Col(UI::kText), 0);
     Text(g, BaseNameOf(doc_.path), fTiny_,
          RectF(card.X + SF(16), card.Y + SF(31), card.Width - SF(32), SF(16)),
@@ -1341,7 +1342,7 @@ void ViewerApp::PaintInfoPanel(Graphics& g) {
     }
 
     if (!hasExif)
-        Text(g, L"该文件不含拍摄元数据（EXIF）", fTiny_,
+        Text(g, Tr(L"该文件不含拍摄元数据（EXIF）"), fTiny_,
              RectF(card.X + SF(16), ry + SF(4), card.Width - SF(32), SF(34)),
              UI::Col(UI::kTextDim), 0, false);
 
@@ -1382,27 +1383,27 @@ void ViewerApp::PaintAbout(Graphics& g) {
     const float y = card.Y;
 
     // 标题与副标题
-    Text(g, L"3A 全能看图王", &fTitle, RectF(x, y + SF(16), right - x, SF(38)),
+    Text(g, Tr(L"3A 全能看图王"), &fTitle, RectF(x, y + SF(16), right - x, SF(38)),
          UI::Col(UI::kText), 0, false);
-    Text(g, std::wstring(L"ApexPix · v") + Upd::CurrentVersion() + L" · 图片 · CDR · AI · PDF",
+    Text(g, std::wstring(L"ApexPix · v") + Upd::CurrentVersion() + Tr(L" · 图片 · CDR · AI · PDF"),
          &fSub, RectF(x, y + SF(55), right - x, SF(23)), kDim, 0, false);
     Pen line(UI::Col(UI::kBorder), 1.0f);
     g.DrawLine(&line, x, y + SF(88), right, y + SF(88));
 
     // 软件更新
-    Text(g, L"软件更新", &fSect, RectF(x, y + SF(101), right - x, SF(21)), kAccent, 0, false);
-    std::wstring ver = std::wstring(L"当前版本  v") + Upd::CurrentVersion();
-    if (!aboutBuildDate_.empty()) ver += L"  ·  构建于 " + aboutBuildDate_;
+    Text(g, Tr(L"软件更新"), &fSect, RectF(x, y + SF(101), right - x, SF(21)), kAccent, 0, false);
+    std::wstring ver = std::wstring(Tr(L"当前版本  v")) + Upd::CurrentVersion();
+    if (!aboutBuildDate_.empty()) ver += Tr(L"  ·  构建于 ") + aboutBuildDate_;
     Text(g, ver, &fText, RectF(x, y + SF(126), right - x, SF(21)), kText, 0, false);
 
     // 官网
-    Text(g, L"官网", &fSect, RectF(x, y + SF(222), right - x, SF(20)), kAccent, 0, false);
+    Text(g, Tr(L"官网"), &fSect, RectF(x, y + SF(222), right - x, SF(20)), kAccent, 0, false);
     Text(g, L"https://autoaiai.com/apexpix/", &fText, RectF(x, y + SF(246), right - x, SF(20)),
          kText, 0, false);
 
     // 交流群
-    Text(g, L"交流群", &fSect, RectF(x, y + SF(320), right - x, SF(20)), kAccent, 0, false);
-    Text(g, L"问题反馈与功能建议（GitHub Issues）", &fText,
+    Text(g, Tr(L"交流群"), &fSect, RectF(x, y + SF(320), right - x, SF(20)), kAccent, 0, false);
+    Text(g, Tr(L"问题反馈与功能建议（GitHub Issues）"), &fText,
          RectF(x, y + SF(344), right - x, SF(18)), kText, 0, false);
     Text(g, L"https://github.com/AutoAiAi/ApexPix/issues", &fSmall,
          RectF(x, y + SF(362), right - x, SF(18)), kDim, 0, false);
@@ -1417,10 +1418,10 @@ void ViewerApp::PaintAbout(Graphics& g) {
                  press ? UI::Col(UI::kAccent) : UI::Col(UI::kBorder), 1.0f);
         Text(g, label, &fBtn, r, press ? Color(255, 255, 255, 255) : UI::Col(UI::kText), 1);
     };
-    button(rcAboutCheck_, L"检查更新", 2);
-    button(rcAboutSite_, L"访问官网", 3);
-    button(rcAboutGroup_, L"加入交流群", 4);
-    button(rcAboutClose_, L"关闭", 1);
+    button(rcAboutCheck_, Tr(L"检查更新"), 2);
+    button(rcAboutSite_, Tr(L"访问官网"), 3);
+    button(rcAboutGroup_, Tr(L"加入交流群"), 4);
+    button(rcAboutClose_, Tr(L"关闭"), 1);
 }
 
 // ---------------- 设置面板（模态，参照 2345 看图王的设置窗口） ----------------
@@ -1447,10 +1448,13 @@ void ViewerApp::PaintSettings(Graphics& g) {
     g.FillRectangle(&tb, card.X, card.Y, card.Width, (REAL)S(40));
     Pen titleLine(UI::Col(UI::kBorder), 1.0f);
     g.DrawLine(&titleLine, card.X, card.Y + S(40), card.X + card.Width, card.Y + S(40));
-    Text(g, L"设置", fBold_, RectF(card.X + SF(18), card.Y, SF(120), (REAL)S(40)),
+    std::wstring settingsTitle = Tr(L"设置");
+    Text(g, settingsTitle, fBold_, RectF(card.X + SF(18), card.Y, SF(120), (REAL)S(40)),
          UI::Col(UI::kText), 0);
-    Text(g, L"3A 全能看图王", fSmall_,
-         RectF(card.X + SF(58), card.Y, SF(220), (REAL)S(40)), UI::Col(UI::kTextFaint), 0);
+    SizeF stSize = MeasureText(g, settingsTitle, fBold_);
+    Text(g, Tr(L"3A 全能看图王"), fSmall_,
+         RectF(card.X + SF(18) + stSize.Width + SF(14), card.Y, SF(240), (REAL)S(40)),
+         UI::Col(UI::kTextFaint), 0);
 
     // 关闭按钮
     bool closeHover = setHover_ == SETID_CLOSE;
@@ -1470,7 +1474,7 @@ void ViewerApp::PaintSettings(Graphics& g) {
               (REAL)(rcSetNav_[0].right - rcSetNav_[0].left) + SF(12),
               (REAL)(rcSetNav_[4].bottom - rcSetNav_[0].top) + SF(8));
     FillRR(g, nav, SF(8), UI::Col(UI::kThumbBg));
-    const wchar_t* navText[5] = {L"常规设置", L"习惯设置", L"文件关联", L"幻灯片", L"关于"};
+    const wchar_t* navText[5] = {Tr(L"常规设置"), Tr(L"习惯设置"), Tr(L"文件关联"), Tr(L"幻灯片"), Tr(L"关于")};
     for (int i = 0; i < 5; ++i) {
         RectF r((REAL)rcSetNav_[i].left, (REAL)rcSetNav_[i].top,
                 (REAL)(rcSetNav_[i].right - rcSetNav_[i].left),
@@ -1665,11 +1669,11 @@ void ViewerApp::PaintSettings(Graphics& g) {
             bool all = true;
             for (int i = 0; i < kAssocCount; i++) all = all && cfg_.assocPick[i];
             box(RectF(r.X, r.Y, r.Width, r.Height), all, false);
-            Text(g, L"全选", fSmall_, RectF(r.X + SF(28), r.Y, SF(80), r.Height),
+            Text(g, Tr(L"全选"), fSmall_, RectF(r.X + SF(28), r.Y, SF(80), r.Height),
                  UI::Col(UI::kText), 0);
-            Text(g, L"格式", fTiny_, RectF(r.X + SF(150), r.Y, SF(80), r.Height),
+            Text(g, Tr(L"格式"), fTiny_, RectF(r.X + SF(150), r.Y, SF(80), r.Height),
                  UI::Col(UI::kTextFaint), 0);
-            Text(g, L"默认应用", fTiny_, RectF(r.X + SF(210), r.Y, SF(120), r.Height),
+            Text(g, Tr(L"默认应用"), fTiny_, RectF(r.X + SF(210), r.Y, SF(120), r.Height),
                  UI::Col(UI::kTextFaint), 0);
             Pen l(UI::Col(UI::kBorder), 1.0f);
             g.DrawLine(&l, r.X, r.Y + r.Height - 1.0f, r.X + r.Width, r.Y + r.Height - 1.0f);
@@ -1689,7 +1693,7 @@ void ViewerApp::PaintSettings(Graphics& g) {
         if (it.kind == 14) {  // 间隔秒数
             Text(g, it.text, fBody_, RectF(r.X, r.Y, SF(60), r.Height), UI::Col(UI::kTextBtn), 0);
             wchar_t buf[32];
-            wsprintfW(buf, L"%d 秒", cfg_.slideInterval);
+            wsprintfW(buf, Tr(L"%d 秒"), cfg_.slideInterval);
             Text(g, buf, fBody_, RectF(r.X + SF(64), r.Y, SF(70), r.Height),
                  UI::Col(UI::kText), 0);
             // − / +
@@ -1818,32 +1822,32 @@ void ViewerApp::PaintUpdateCard(Graphics& g) {
     std::wstring title, sub;
     switch (updState_) {
         case 1:
-            title = L"正在检查更新…";
-            sub = std::wstring(L"当前版本 v") + XPIC_VERSION;
+            title = Tr(L"正在检查更新…");
+            sub = std::wstring(Tr(L"当前版本 v")) + XPIC_VERSION;
             break;
         case 2:
-            title = L"发现新版本 v" + updVersion_;
-            sub = updNotes_.empty() ? (std::wstring(L"当前版本 v") + XPIC_VERSION +
-                                       L"，更新后自动重启")
+            title = Tr(L"发现新版本 v") + updVersion_;
+            sub = updNotes_.empty() ? (std::wstring(Tr(L"当前版本 v")) + XPIC_VERSION +
+                                       Tr(L"，更新后自动重启"))
                                     : updNotes_;
             break;
         case 3: {
             wchar_t b[96];
-            wsprintfW(b, L"正在下载 v%ls … %d%%", updVersion_.c_str(), (int)updPct_);
+            wsprintfW(b, Tr(L"正在下载 v%ls … %d%%"), updVersion_.c_str(), (int)updPct_);
             title = b;
-            sub = L"下载完成后会自动安装并重启到新版本";
+            sub = Tr(L"下载完成后会自动安装并重启到新版本");
             break;
         }
         case 4:
-            title = L"新版本 v" + updVersion_ + L" 已就绪";
-            sub = L"点击「立即重启」完成更新，下次启动也会自动装";
+            title = Tr(L"新版本 v") + updVersion_ + Tr(L" 已就绪");
+            sub = Tr(L"点击「立即重启」完成更新，下次启动也会自动装");
             break;
         case 5:
-            title = L"已是最新版本";
-            sub = std::wstring(L"当前 v") + XPIC_VERSION;
+            title = Tr(L"已是最新版本");
+            sub = std::wstring(Tr(L"当前 v")) + XPIC_VERSION;
             break;
         default:
-            title = L"更新失败";
+            title = Tr(L"更新失败");
             sub = updError_;
             break;
     }
@@ -1889,20 +1893,30 @@ void ViewerApp::PaintUpdateCard(Graphics& g) {
         Text(g, label, fSmall_, r, primary ? Color(255, 255, 255, 255) : UI::Col(UI::kText), 1);
     };
 
-    const wchar_t* b1 = L"确定";
-    if (updState_ == 2) b1 = L"立即更新";
-    else if (updState_ == 3) b1 = L"后台下载";
-    else if (updState_ == 4) b1 = L"立即重启";
-    else if (updState_ == 5) b1 = L"好";
-    else if (updState_ == 6) b1 = L"重试";
+    const wchar_t* b1 = Tr(L"确定");
+    if (updState_ == 2) b1 = Tr(L"立即更新");
+    else if (updState_ == 3) b1 = Tr(L"后台下载");
+    else if (updState_ == 4) b1 = Tr(L"立即重启");
+    else if (updState_ == 5) b1 = Tr(L"好");
+    else if (updState_ == 6) b1 = Tr(L"重试");
     paintBtn(rcUpdB1_, b1, true, updHover_ == 1);
     if (rcUpdB2_.right > rcUpdB2_.left)
-        paintBtn(rcUpdB2_, updState_ == 6 ? L"关闭" : L"稍后", false, updHover_ == 2);
+        paintBtn(rcUpdB2_, updState_ == 6 ? Tr(L"关闭") : Tr(L"稍后"), false, updHover_ == 2);
 }
 
 int ViewerApp::PrintHitTest(int x, int y) const {
     if (!printOpen_) return 0;
     POINT p{x, y};
+    if (printDrop_ >= 0 && printDrop_ < 7) {
+        int item = PrintDropItemAt(x, y, printDrop_);
+        if (item >= 0) return 100 + printDrop_ * 8 + item;
+        // 下拉展开时仍允许点击其它选项标题切换菜单
+        for (int i = 0; i < 7; ++i) {
+            if (rcPrintOpt_[i].right > rcPrintOpt_[i].left && PtInRect(&rcPrintOpt_[i], p))
+                return 10 + i;
+        }
+        return 0;
+    }
     if (PtInRect(&rcPrintB1_, p)) return 1;
     if (PtInRect(&rcPrintB2_, p)) return 2;
     if (rcPrintPrev_.right > rcPrintPrev_.left) {
@@ -1930,7 +1944,7 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
     const Color cMuted(255, 124, 132, 148);
 
     // 顶部标题
-    Text(g, L"打印预览", fBold_, RectF(SF(24), SF(16), SF(150), SF(30)), cTitle, 0);
+    Text(g, Tr(L"打印预览"), fBold_, RectF(SF(24), SF(16), SF(150), SF(30)), cTitle, 0);
     std::wstring fname = BaseNameOf(doc_.path);
     if (!fname.empty()) {
         Text(g, fname, fSmall_, RectF(SF(132), SF(18), (REAL)W_ - SF(340), SF(26)), cMuted, 0);
@@ -1938,9 +1952,9 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
     if (printPages_ > 1) {
         wchar_t pg[64];
         if (PrintNup() > 1)
-            wsprintfW(pg, L"第 %d / %d 张", printPage_ + 1, printPages_);
+            wsprintfW(pg, Tr(L"第 %d / %d 张"), printPage_ + 1, printPages_);
         else
-            wsprintfW(pg, L"第 %d / %d 页", printPage_ + 1, printPages_);
+            wsprintfW(pg, Tr(L"第 %d / %d 页"), printPage_ + 1, printPages_);
         Text(g, pg, fSmall_, RectF((REAL)W_ - SF(220), SF(18), SF(196), SF(26)), cMuted, 2);
     }
 
@@ -1952,32 +1966,11 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
         FillRR(g, panel, SF(12), Color(255, 24, 27, 33));
         StrokeRR(g, RectF(panel.X + 0.5f, panel.Y + 0.5f, panel.Width - 1.0f, panel.Height - 1.0f),
                  SF(12), Color(255, 48, 53, 63), 1.0f);
-        Text(g, L"打印设置", fBold_,
+        Text(g, Tr(L"打印设置"), fBold_,
              RectF(panel.X + SF(14), panel.Y + SF(10), panel.Width - SF(28), SF(28)),
              cTitle, 0);
 
-        const wchar_t* labels[7] = {L"纸张", L"方向", L"页边距", L"缩放", L"每张纸", L"颜色", L"页面范围"};
-        static const wchar_t* kPaperName[4] = {L"A4", L"A3", L"A5", L"Letter"};
-        static const wchar_t* kOrientName[2] = {L"纵向", L"横向"};
-        static const wchar_t* kMarginName[4] = {L"无", L"窄 5mm", L"标准 12mm", L"宽 20mm"};
-        static const wchar_t* kScaleName[2] = {L"适应页面", L"填满页面（裁切）"};
-        static const wchar_t* kNupName[4] = {L"1 页", L"2 页", L"4 页", L"6 页"};
-        static const wchar_t* kColorName[2] = {L"彩色", L"黑白"};
-        const wchar_t* vals[7];
-        int pi = (printPaper_ >= 0 && printPaper_ < 4) ? printPaper_ : 0;
-        int oi = printOrient_ ? 1 : 0;
-        int mi = (printMargin_ >= 0 && printMargin_ < 4) ? printMargin_ : 0;
-        int si = (printScaleMode_ >= 0 && printScaleMode_ < 2) ? printScaleMode_ : 0;
-        int ni = (printNupIdx_ >= 0 && printNupIdx_ < 4) ? printNupIdx_ : 0;
-        int ci = printGray_ ? 1 : 0;
-        vals[0] = kPaperName[pi];
-        vals[1] = kOrientName[oi];
-        vals[2] = kMarginName[mi];
-        vals[3] = kScaleName[si];
-        vals[4] = kNupName[ni];
-        vals[5] = kColorName[ci];
-        vals[6] = printRange_ == 0 ? L"全部页面" : L"仅当前页";
-
+        const wchar_t* labels[7] = {Tr(L"纸张"), Tr(L"方向"), Tr(L"页边距"), Tr(L"缩放"), Tr(L"每张纸"), Tr(L"颜色"), Tr(L"页面范围")};
         for (int i = 0; i < 7; ++i) {
             const RECT& rc = rcPrintOpt_[i];
             if (rc.right <= rc.left) continue;
@@ -1985,28 +1978,30 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
                     (REAL)(rc.bottom - rc.top));
             const bool hot = (printHover_ == 10 + i);
             const bool down = (printPress_ == 10 + i);
+            const bool open = (printDrop_ == i);
             Color bg = down ? Color(255, 52, 59, 74)
-                            : (hot ? Color(255, 42, 47, 59) : Color(255, 33, 37, 46));
+                            : ((hot || open) ? Color(255, 42, 47, 59) : Color(255, 33, 37, 46));
             FillRR(g, r, SF(8), bg);
-            if (hot)
+            if (hot || open)
                 StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f),
-                         SF(8), Color(110, 96, 156, 255), 1.0f);
+                         SF(8), open ? Color(210, 96, 156, 255) : Color(110, 96, 156, 255), 1.0f);
             Text(g, labels[i], fSmall_,
                  RectF(r.X + SF(12), r.Y, r.Width * 0.44f - SF(12), r.Height), cLabel, 0);
-            Text(g, vals[i], fSmall_,
-                 RectF(r.X + r.Width * 0.42f, r.Y, r.Width * 0.58f - SF(24), r.Height), cValue, 2);
-            Text(g, L"›", fBody_,
-                 RectF(r.X + r.Width - SF(22), r.Y, SF(14), r.Height), cMuted, 1, false);
+            Text(g, PrintOptionLabel(i, PrintOptionCurrent(i)), fSmall_,
+                 RectF(r.X + r.Width * 0.42f, r.Y, r.Width * 0.58f - SF(26), r.Height), cValue, 2);
+            Text(g, L"▾", fSmall_,
+                 RectF(r.X + r.Width - SF(22), r.Y, SF(14), r.Height),
+                 open ? Color(255, 96, 156, 255) : cMuted, 1, false);
         }
 
         // 汇总信息 + 操作提示
         wchar_t sum1[128] = L"", sum2[128] = L"";
         if (PrintNup() > 1) {
-            wsprintfW(sum1, L"共 %d 页 · 每张 %d 页", printSrcPages_, PrintNup());
-            wsprintfW(sum2, L"输出 %d 张 · 点击选项可切换", printPages_);
+            wsprintfW(sum1, Tr(L"共 %d 页 · 每张 %d 页"), printSrcPages_, PrintNup());
+            wsprintfW(sum2, Tr(L"输出 %d 张 · 从下拉菜单选择"), printPages_);
         } else {
-            wsprintfW(sum1, L"共 %d 页 · 每次打印 1 页", printSrcPages_);
-            wsprintfW(sum2, L"点击选项可切换设置");
+            wsprintfW(sum1, Tr(L"共 %d 页 · 每次打印 1 页"), printSrcPages_);
+            wsprintfW(sum2, Tr(L"点击选项打开下拉菜单"));
         }
         float sy = (REAL)rcPrintOpt_[6].bottom + SF(16);
         float maxY = (REAL)rcPrintPanel_.bottom - SF(54);
@@ -2015,7 +2010,7 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
              RectF(panel.X + SF(14), sy, panel.Width - SF(28), SF(20)), cLabel, 0);
         Text(g, sum2, fSmall_,
              RectF(panel.X + SF(14), sy + SF(20), panel.Width - SF(28), SF(20)), cMuted, 0);
-        Text(g, L"打印时将打开系统打印对话框", fSmall_,
+        Text(g, Tr(L"打印时将打开系统打印对话框"), fSmall_,
              RectF(panel.X + SF(14), panel.Y + panel.Height - SF(32), panel.Width - SF(28), SF(20)),
              cMuted, 0);
     }
@@ -2085,6 +2080,36 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
         Text(g, pg, fSmall_, mid, cValue, 1);
     }
 
-    paintBtn(rcPrintB1_, L"打印…", true, printHover_ == 1, true);
-    paintBtn(rcPrintB2_, L"关闭", false, printHover_ == 2, true);
+    paintBtn(rcPrintB1_, Tr(L"打印…"), true, printHover_ == 1, true);
+    paintBtn(rcPrintB2_, Tr(L"关闭"), false, printHover_ == 2, true);
+
+    // 展开的下拉列表（放在最上层）
+    if (printDrop_ >= 0 && printDrop_ < 7) {
+        RECT dr = PrintDropRect(printDrop_);
+        RectF r((REAL)dr.left, (REAL)dr.top, (REAL)(dr.right - dr.left),
+                (REAL)(dr.bottom - dr.top));
+        for (int i = 4; i >= 1; --i)
+            FillRR(g, RectF(r.X - i * 1.5f, r.Y - i * 1.5f + SF(5), r.Width + i * 3.0f,
+                            r.Height + i * 3.0f),
+                   SF(9), Color((BYTE)(10 + i * 7), 0, 0, 0));
+        FillRR(g, r, SF(8), Color(255, 32, 36, 45));
+        StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(8),
+                 Color(255, 80, 88, 106), 1.0f);
+        const int count = PrintOptionCount(printDrop_);
+        const int cur = PrintOptionCurrent(printDrop_);
+        const int ih = S(34), pad = S(4);
+        for (int i = 0; i < count; ++i) {
+            RectF ir(r.X + SF(4), r.Y + pad + i * ih, r.Width - SF(8), (REAL)ih);
+            const int id = 100 + printDrop_ * 8 + i;
+            const bool hot = (printHover_ == id);
+            const bool selected = (i == cur);
+            if (hot) FillRR(g, ir, SF(6), Color(255, 52, 59, 74));
+            Color fg = selected ? Color(255, 96, 156, 255) : cValue;
+            Text(g, PrintOptionLabel(printDrop_, i), fSmall_,
+                 RectF(ir.X + SF(12), ir.Y, ir.Width - SF(36), ir.Height), fg, 0);
+            if (selected)
+                Text(g, L"✓", fSmall_, RectF(ir.X + ir.Width - SF(28), ir.Y, SF(20), ir.Height),
+                     Color(255, 96, 156, 255), 1, false);
+        }
+    }
 }

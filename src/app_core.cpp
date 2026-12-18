@@ -1,4 +1,5 @@
 #include "viewer_app.h"
+#include "i18n.h"
 
 #include "image_ops.h"
 #include "embedded_preview.h"
@@ -535,7 +536,7 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
         if (cmdLine[15] == L' ') SplitArgs(cmdLine + 15, a);
         auto pkg = Upd::FetchAiPhotoPkg();
         if (!pkg.ok) {
-            Upd::Log(L"aiphoto-fetch: 取地址失败 %ls", pkg.error.c_str());
+            Upd::Log(Tr(L"aiphoto-fetch: 取地址失败 %ls"), pkg.error.c_str());
             return 3;
         }
         std::wstring dir = a.empty() ? Upd::PackagesDir() : a[0];
@@ -549,13 +550,13 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
         if (ok && !pkg.sha256.empty()) {
             std::wstring hex;
             if (Upd::Sha256File(path, &hex) && _wcsicmp(hex.c_str(), pkg.sha256.c_str()) != 0) {
-                Upd::Log(L"aiphoto-fetch: sha256 不符 %ls != %ls", hex.c_str(),
+                Upd::Log(Tr(L"aiphoto-fetch: sha256 不符 %ls != %ls"), hex.c_str(),
                          pkg.sha256.c_str());
                 ok = false;
-                err = L"sha256 不符";
+                err = Tr(L"sha256 不符");
             }
         }
-        Upd::Log(L"aiphoto-fetch: %ls %ls (pct=%ld)", ok ? L"成功" : L"失败", err.c_str(),
+        Upd::Log(L"aiphoto-fetch: %ls %ls (pct=%ld)", ok ? Tr(L"成功") : Tr(L"失败"), err.c_str(),
                  (long)pct);
         return ok ? 0 : 4;
     }
@@ -669,7 +670,7 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
     if (aw > 0 && ww > aw - 60) ww = aw - 60;
     if (ah > 0 && hh > ah - 60) hh = ah - 60;
 
-    hwnd_ = CreateWindowExW(0, L"DoubaoImageViewer", L"3A 全能看图王",
+    hwnd_ = CreateWindowExW(0, L"DoubaoImageViewer", Tr(L"3A 全能看图王"),
                             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, CW_USEDEFAULT,
                             CW_USEDEFAULT, ww, hh, nullptr, nullptr, hInst, this);
     if (!hwnd_) return 1;
@@ -761,7 +762,7 @@ const wchar_t* const kAiPhotoUrl = L"https://github.com/autoaiai/AiPhoto/release
 const wchar_t* const kXpicSiteUrl = L"https://autoaiai.com/apexpix/";
 const wchar_t* const kXpicSiteText = L"https://autoaiai.com/apexpix/";
 const wchar_t* const kXpicGroupUrl = L"https://github.com/AutoAiAi/ApexPix/issues";
-const wchar_t* const kXpicGroupText = L"问题反馈与功能建议：https://github.com/AutoAiAi/ApexPix/issues";
+const wchar_t* const kXpicGroupText = Tr(L"问题反馈与功能建议：https://github.com/AutoAiAi/ApexPix/issues");
 
 bool AiPhotoFileExists(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
@@ -896,18 +897,18 @@ void ViewerApp::EditInAiPhoto() {
     if (!doc_.Valid() || doc_.path.empty()) return;
     std::wstring exe = FindAiPhoto();
     // 调试：XPIC_AIPHOTO_FORCE_INSTALL=1 时假装没装，用来走一遍下载安装流程
-    if (getenv("XPIC_AIPHOTO_FORCE_INSTALL")) exe.clear();
+    if (getenv("XPIC_AIPHOTO_FORCE_INSTALTr(L")) exe.clear();
     if (exe.empty()) {
         // 不在本进程里下载：另起一个进程开下载窗口，关掉看图王也不影响下载
         if (!SpawnAiPhotoDownloader(true))
-            MessageBoxW(hwnd_, L"没能启动 AiPhoto 下载窗口，请稍后重试。", L"用 AiPhoto 编辑",
+            MessageBoxW(hwnd_, L")没能启动 AiPhoto 下载窗口，请稍后重试。", Tr(L"用 AiPhoto 编辑"),
                         MB_OK | MB_ICONERROR);
         return;
     }
     std::wstring args = L"\"" + doc_.path + L"\"";
     HINSTANCE r = ShellExecuteW(hwnd_, L"open", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
     if ((INT_PTR)r <= 32)
-        MessageBoxW(hwnd_, L"启动 AiPhoto 失败，请确认安装是否完整。", L"用 AiPhoto 编辑",
+        MessageBoxW(hwnd_, Tr(L"启动 AiPhoto 失败，请确认安装是否完整。"), Tr(L"用 AiPhoto 编辑"),
                     MB_OK | MB_ICONERROR);
 }
 
@@ -959,10 +960,10 @@ void AiDlRefresh(HWND h, AiInstallTask* t) {
         long long total = (long long)InterlockedCompareExchange64(&t->total, 0, 0);
         wchar_t buf[160];
         if (total > 0)
-            wsprintfW(buf, L"%ld%%    已下载 %ls / %ls", p, HumanMB(total * p / 100).c_str(),
+            wsprintfW(buf, Tr(L"%ld%%    已下载 %ls / %ls"), p, HumanMB(total * p / 100).c_str(),
                       HumanMB(total).c_str());
         else
-            wsprintfW(buf, L"%ld%%    正在连接下载服务器…", p);
+            wsprintfW(buf, Tr(L"%ld%%    正在连接下载服务器…"), p);
         SetWindowTextW(pct, buf);
     }
 }
@@ -976,19 +977,19 @@ LRESULT CALLBACK AiDlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)t);
             t->dlg = h;
             HINSTANCE inst = GetModuleHandleW(nullptr);
-            CreateWindowExW(0, L"STATIC", L"正在下载 AiPhoto 安装包…",
+            CreateWindowExW(0, L"STATIC", Tr(L"正在下载 AiPhoto 安装包…"),
                             WS_CHILD | WS_VISIBLE, 18, 16, 404, 22, h,
                             (HMENU)(INT_PTR)AI_ID_TITLE, inst, nullptr);
             CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 18, 46, 404, 20, h,
                             (HMENU)(INT_PTR)AI_ID_BAR, inst, nullptr);
-            CreateWindowExW(0, L"STATIC", L"0%    正在连接下载服务器…",
+            CreateWindowExW(0, L"STATIC", Tr(L"0%    正在连接下载服务器…"),
                             WS_CHILD | WS_VISIBLE, 18, 74, 404, 20, h,
                             (HMENU)(INT_PTR)AI_ID_PCT, inst, nullptr);
-            CreateWindowExW(0, L"STATIC", L"安装包约 125 MB，8 线程分块加速下载",
+            CreateWindowExW(0, L"STATIC", Tr(L"安装包约 125 MB，8 线程分块加速下载"),
                             WS_CHILD | WS_VISIBLE, 18, 100, 300, 20, h,
                             (HMENU)(INT_PTR)AI_ID_HINT, inst, nullptr);
-            CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            CreateWindowExW(0, L"BUTTON", Tr(L"取消"), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                             322, 98, 100, 30, h, (HMENU)(INT_PTR)AI_ID_CANCEL, inst, nullptr);
             SetTimer(h, AI_DLG_TIMER, 120, nullptr);
             return 0;
@@ -1004,7 +1005,7 @@ LRESULT CALLBACK AiDlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 InterlockedExchange(&t->cancel, 1);
                 t->cancelled = true;
                 EnableWindow(GetDlgItem(h, AI_ID_CANCEL), FALSE);
-                SetWindowTextW(GetDlgItem(h, AI_ID_TITLE), L"正在取消…");
+                SetWindowTextW(GetDlgItem(h, AI_ID_TITLE), Tr(L"正在取消…"));
                 return 0;
             }
             break;
@@ -1060,7 +1061,7 @@ std::wstring SafeFileName(std::wstring name, const std::wstring& fallback) {
 
 void ViewerApp::InstallAiPhoto() {
     if (InterlockedCompareExchange(&g_aiBusy, 1, 0) != 0) {
-        MessageBoxW(hwnd_, L"AiPhoto 安装包正在下载，请稍候。", L"用 AiPhoto 编辑",
+        MessageBoxW(hwnd_, Tr(L"AiPhoto 安装包正在下载，请稍候。"), Tr(L"用 AiPhoto 编辑"),
                     MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -1073,7 +1074,7 @@ void ViewerApp::InstallAiPhoto() {
     int x = rc.left + ((rc.right - rc.left) - w) / 2;
     int y = rc.top + ((rc.bottom - rc.top) - hgt) / 2;
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, kAiDlClass,
-                               L"安装 AiPhoto", WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               Tr(L"安装 AiPhoto"), WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                x, y, w, hgt, hwnd_, nullptr, GetModuleHandleW(nullptr), t);
     if (!dlg) {
         delete t;
@@ -1085,21 +1086,21 @@ void ViewerApp::InstallAiPhoto() {
         auto pkg = Upd::FetchAiPhotoPkg();
         bool ok = false;
         if (!pkg.ok) {
-            t->err = pkg.error.empty() ? L"获取安装包地址失败" : pkg.error;
+            t->err = pkg.error.empty() ? Tr(L"获取安装包地址失败") : pkg.error;
         } else {
             std::wstring name = SafeFileName(pkg.fileName, L"AiPhoto-setup.exe");
             if (name.size() < 4 || _wcsicmp(name.c_str() + name.size() - 4, L".exe") != 0)
                 name += L".exe";
             t->path = Upd::PackagesDir() + L"\\" + name;
             InterlockedExchange64(&t->total, pkg.size);
-            Upd::Log(L"aiphoto: 下载 %ls -> %ls", pkg.url.c_str(), t->path.c_str());
+            Upd::Log(Tr(L"aiphoto: 下载 %ls -> %ls"), pkg.url.c_str(), t->path.c_str());
             ok = Upd::DownloadMulti(pkg.url, t->path, &t->pct, &t->err, &t->cancel, 16);
             if (ok && !pkg.sha256.empty()) {
                 std::wstring hex;
                 if (Upd::Sha256File(t->path, &hex)) {
                     if (_wcsicmp(hex.c_str(), pkg.sha256.c_str()) != 0) {
                         ok = false;
-                        t->err = L"安装包校验失败（SHA-256 不一致），可能没下全，请重试。";
+                        t->err = Tr(L"安装包校验失败（SHA-256 不一致），可能没下全，请重试。");
                         DeleteFileW(t->path.c_str());
                     }
                 }
@@ -1125,8 +1126,8 @@ void ViewerApp::InstallAiPhoto() {
     if (ok && !run.empty()) {
         HINSTANCE r = ShellExecuteW(hwnd_, L"open", run.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if ((INT_PTR)r <= 32) {
-            MessageBoxW(hwnd_, L"安装包下载好了，但启动安装器失败，可在下载目录里手动运行。",
-                        L"安装 AiPhoto", MB_OK | MB_ICONWARNING);
+            MessageBoxW(hwnd_, Tr(L"安装包下载好了，但启动安装器失败，可在下载目录里手动运行。"),
+                        Tr(L"安装 AiPhoto"), MB_OK | MB_ICONWARNING);
             std::wstring dir = Upd::PackagesDir();
             ShellExecuteW(hwnd_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
@@ -1134,15 +1135,15 @@ void ViewerApp::InstallAiPhoto() {
     }
     if (cancelled) return;
     std::wstring local = Upd::AiPhotoLocalInstaller();
-    std::wstring text = L"下载 AiPhoto 安装包失败。";
+    std::wstring text = Tr(L"下载 AiPhoto 安装包失败。");
     if (!err.empty()) text += L"\n\n" + err;
     if (!local.empty()) {
-        text += L"\n\n本机已有安装器，是否直接运行它？\n" + local;
-        if (MessageBoxW(hwnd_, text.c_str(), L"安装 AiPhoto", MB_YESNO | MB_ICONQUESTION) == IDYES)
+        text += Tr(L"\n\n本机已有安装器，是否直接运行它？\n") + local;
+        if (MessageBoxW(hwnd_, text.c_str(), Tr(L"安装 AiPhoto"), MB_YESNO | MB_ICONQUESTION) == IDYES)
             ShellExecuteW(hwnd_, L"open", local.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
-    MessageBoxW(hwnd_, text.c_str(), L"安装 AiPhoto", MB_OK | MB_ICONWARNING);
+    MessageBoxW(hwnd_, text.c_str(), Tr(L"安装 AiPhoto"), MB_OK | MB_ICONWARNING);
 }
 
 void ViewerApp::UpdateDpi(UINT dpi) {
@@ -1240,7 +1241,7 @@ void ViewerApp::Layout() {
     addTitleBtn(B_SKIN, IC_SKIN);   // 置顶右边：皮肤
     addTitleBtn(B_TOPMOST, IC_PIN);
     // 编辑：只在当前文件是 AiPhoto 支持的类型时出现（置顶/皮肤左侧）
-    if (CanEditInAiPhoto()) addTitleBtnT(B_EDIT, IC_EDIT, L"编辑", S(76));
+    if (CanEditInAiPhoto()) addTitleBtnT(B_EDIT, IC_EDIT, Tr(L"编辑"), S(76));
 
     // ---------- 底部工具条：居中排布 ----------
     struct Item {
@@ -1441,7 +1442,7 @@ void ViewerApp::LayoutFsBar() {
 }
 
 void ViewerApp::ApplyTitle() {
-    std::wstring t = L"3A 全能看图王";
+    std::wstring t = Tr(L"3A 全能看图王");
     if (!doc_.path.empty()) t += L" — " + BaseName(doc_.path);
     else if (!folder_.empty()) t += L" — " + BaseName(folder_);
     SetWindowTextW(hwnd_, t.c_str());
@@ -1619,13 +1620,13 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             InterlockedExchange(&updBusy_, 0);
             UpdIniSet(L"LastCheck", (long long)time(nullptr));
             if (!r) return 0;
-            Upd::Log(L"ui: 检查结果 ok=%d 新版本=%d ver=%ls manual=%d", r->ok ? 1 : 0,
+            Upd::Log(Tr(L"ui: 检查结果 ok=%d 新版本=%d ver=%ls manual=%d"), r->ok ? 1 : 0,
                      r->hasUpdate ? 1 : 0, r->version.c_str(), updManual_ ? 1 : 0);
             const bool manual = updManual_;
             if (!r->ok) {
                 if (manual) {
                     updState_ = 6;
-                    updError_ = r->error.empty() ? L"检查更新失败" : r->error;
+                    updError_ = r->error.empty() ? Tr(L"检查更新失败") : r->error;
                 } else {
                     updState_ = 0;  // 自动检查出错也不打扰
                 }
@@ -1648,7 +1649,7 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 } else {
                     // 自动发现新版本：显示更新提示和下载进度，下载完成后仍自动静默安装
                     updState_ = 3;
-                    Upd::Log(L"ui: 发现新版本 %ls，后台下载并显示进度", r->version.c_str());
+                    Upd::Log(Tr(L"ui: 发现新版本 %ls，后台下载并显示进度"), r->version.c_str());
                     StartUpdateDownload(true);
                 }
             }
@@ -1670,24 +1671,24 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     UpdSavePending();
                     if (d->silent) {
                         // 后台更新：下完立即静默安装并重启到新版本
-                        Upd::Log(L"ui: 后台下载完成 %ls，立即静默安装", d->path);
+                        Upd::Log(Tr(L"ui: 后台下载完成 %ls，立即静默安装"), d->path);
                         delete d;
                         d = nullptr;
                         ApplyUpdateNow(true);
                         return 0;
                     } else {
                         updState_ = 4;
-                        Upd::Log(L"ui: 下载完成 %ls", d->path);
+                        Upd::Log(Tr(L"ui: 下载完成 %ls"), d->path);
                     }
                 } else {
                     if (d->silent) {
-                        updError_ = d->err[0] ? d->err : L"下载失败";
+                        updError_ = d->err[0] ? d->err : Tr(L"下载失败");
                         updState_ = 6;
-                        Upd::Log(L"ui: 后台下载失败 %ls", updError_.c_str());
+                        Upd::Log(Tr(L"ui: 后台下载失败 %ls"), updError_.c_str());
                     } else {
                         updState_ = 6;
-                        updError_ = d->err[0] ? d->err : L"下载失败";
-                        Upd::Log(L"ui: 下载失败 %ls", updError_.c_str());
+                        updError_ = d->err[0] ? d->err : Tr(L"下载失败");
+                        Upd::Log(Tr(L"ui: 下载失败 %ls"), updError_.c_str());
                     }
                 }
                 delete d;
@@ -1697,7 +1698,7 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_APP + 42:  // 启动时静默安装已下载的新版本
-            Upd::Log(L"ui: 静默安装");
+            Upd::Log(Tr(L"ui: 静默安装"));
             ApplyUpdateNow(true);
             return 0;
         case WM_NCCALCSIZE: {
@@ -1982,8 +1983,9 @@ void ViewerApp::OnMouseLeave() {
         return;
     }
     if (printOpen_) {
-        if (printHover_ != 0) {
+        if (printHover_ != 0 || printPress_ != 0) {
             printHover_ = 0;
+            printPress_ = 0;
             Invalidate();
         }
         return;
@@ -2007,6 +2009,13 @@ void ViewerApp::OnLButtonDown(int x, int y) {
     POINT p{x, y};
     if (printOpen_) {
         int hv = PrintHitTest(x, y);
+        if (printDrop_ >= 0 && hv == 0) {  // 点下拉外面：收起菜单
+            printDrop_ = -1;
+            printHover_ = 0;
+            printPress_ = 0;
+            Invalidate();
+            return;
+        }
         if (hv) {
             printPress_ = hv;
             Invalidate();
@@ -2147,7 +2156,15 @@ void ViewerApp::OnLButtonUp(int x, int y) {
             else if (fire == 2) PrintPreviewClose();
             else if (fire == 3) PrintPreviewGo(-1);
             else if (fire == 4) PrintPreviewGo(1);
-            else if (fire >= 10 && fire <= 16) PrintCycleSetting(fire - 10);
+            else if (fire >= 10 && fire <= 16) {  // 点选项标题：展开/收起下拉
+                int opt = fire - 10;
+                printDrop_ = (printDrop_ == opt) ? -1 : opt;
+                printHover_ = fire;
+            } else if (fire >= 100 && fire < 200) {  // 点下拉项：选中并收起
+                int code = fire - 100;
+                int opt = code / 8, item = code % 8;
+                PrintSetSetting(opt, item);
+            }
         }
         Invalidate();
         return;
@@ -2293,8 +2310,15 @@ void ViewerApp::OnWheel(int x, int y, int delta) {
 
 void ViewerApp::OnKeyDown(WPARAM vk, bool ctrl) {
     if (printOpen_) {
-        if (vk == VK_ESCAPE) PrintPreviewClose();
-        else if (vk == 'P' && ctrl) PrintNow();
+        if (vk == VK_ESCAPE) {
+            if (printDrop_ >= 0) {  // 先收起下拉，再按一次才关预览
+                printDrop_ = -1;
+                printHover_ = 0;
+                Invalidate();
+            } else {
+                PrintPreviewClose();
+            }
+        } else if (vk == 'P' && ctrl) PrintNow();
         else if (vk == VK_LEFT || vk == VK_PRIOR) PrintPreviewGo(-1);
         else if (vk == VK_RIGHT || vk == VK_NEXT) PrintPreviewGo(1);
         return;
@@ -2893,19 +2917,86 @@ void ViewerApp::PrintPreviewReset() {
     if (printPage_ > printPages_ - 1) printPage_ = printPages_ - 1;
 }
 
-void ViewerApp::PrintCycleSetting(int opt) {
+int ViewerApp::PrintOptionCount(int opt) const {
+    static const int kCount[7] = {4, 2, 4, 2, 4, 2, 2};
+    return (opt >= 0 && opt < 7) ? kCount[opt] : 0;
+}
+
+int ViewerApp::PrintOptionCurrent(int opt) const {
+    switch (opt) {
+        case 0: return (printPaper_ >= 0 && printPaper_ < 4) ? printPaper_ : 0;
+        case 1: return printOrient_ ? 1 : 0;
+        case 2: return (printMargin_ >= 0 && printMargin_ < 4) ? printMargin_ : 0;
+        case 3: return (printScaleMode_ >= 0 && printScaleMode_ < 2) ? printScaleMode_ : 0;
+        case 4: return (printNupIdx_ >= 0 && printNupIdx_ < 4) ? printNupIdx_ : 0;
+        case 5: return printGray_ ? 1 : 0;
+        case 6: return printRange_ ? 1 : 0;
+        default: return 0;
+    }
+}
+
+const wchar_t* ViewerApp::PrintOptionLabel(int opt, int idx) const {
+    static const wchar_t* kPaper[4] = {L"A4", L"A3", L"A5", L"Letter"};
+    static const wchar_t* kOrient[2] = {L"纵向", L"横向"};
+    static const wchar_t* kMargin[4] = {L"无", L"窄 5mm", L"标准 12mm", L"宽 20mm"};
+    static const wchar_t* kScale[2] = {L"适应页面", L"填满页面（裁切）"};
+    static const wchar_t* kNup[4] = {L"1 页", L"2 页", L"4 页", L"6 页"};
+    static const wchar_t* kColor[2] = {L"彩色", L"黑白"};
+    static const wchar_t* kRange[2] = {L"全部页面", L"仅当前页"};
+    if (idx < 0 || idx >= PrintOptionCount(opt)) return L"";
+    switch (opt) {
+        case 0: return kPaper[idx];
+        case 1: return Tr(kOrient[idx]);
+        case 2: return Tr(kMargin[idx]);
+        case 3: return Tr(kScale[idx]);
+        case 4: return Tr(kNup[idx]);
+        case 5: return Tr(kColor[idx]);
+        case 6: return Tr(kRange[idx]);
+        default: return L"";
+    }
+}
+
+RECT ViewerApp::PrintDropRect(int opt) const {
+    if (opt < 0 || opt >= 7) return RECT{0, 0, 0, 0};
+    const int count = PrintOptionCount(opt);
+    const int ih = S(34), pad = S(4);
+    const int h = count * ih + pad * 2;
+    const RECT& base = rcPrintOpt_[opt];
+    RECT r{base.left, base.bottom + S(4), base.right, base.bottom + S(4) + h};
+    if (r.bottom > H_ - S(12)) {  // 底部放不下就向上展开
+        r.bottom = base.top - S(4);
+        r.top = r.bottom - h;
+    }
+    return r;
+}
+
+int ViewerApp::PrintDropItemAt(int x, int y, int opt) const {
+    if (opt < 0 || opt >= 7) return -1;
+    RECT r = PrintDropRect(opt);
+    POINT p{x, y};
+    if (!PtInRect(&r, p)) return -1;
+    const int ih = S(34), pad = S(4);
+    int idx = (y - (r.top + pad)) / ih;
+    if (idx < 0 || idx >= PrintOptionCount(opt)) return -1;
+    return idx;
+}
+
+void ViewerApp::PrintSetSetting(int opt, int val) {
     const int oldNup = PrintNup();
     const int firstSrc = (printRange_ == 1) ? (doc_.Valid() ? doc_.pageIndex : 0) : printPage_ * oldNup;
+    if (val < 0 || val >= PrintOptionCount(opt)) return;
     switch (opt) {
-        case 0: printPaper_ = (printPaper_ + 1) % 4; break;
-        case 1: printOrient_ ^= 1; break;
-        case 2: printMargin_ = (printMargin_ + 1) % 4; break;
-        case 3: printScaleMode_ = (printScaleMode_ + 1) % 2; break;
-        case 4: printNupIdx_ = (printNupIdx_ + 1) % 4; break;
-        case 5: printGray_ ^= 1; break;
-        case 6: printRange_ ^= 1; break;
+        case 0: printPaper_ = val; break;
+        case 1: printOrient_ = val; break;
+        case 2: printMargin_ = val; break;
+        case 3: printScaleMode_ = val; break;
+        case 4: printNupIdx_ = val; break;
+        case 5: printGray_ = val; break;
+        case 6: printRange_ = val; break;
         default: return;
     }
+    printDrop_ = -1;
+    printHover_ = 0;
     printSrcPages_ = (doc_.Valid() && doc_.pageCount > 1) ? doc_.pageCount : 1;
     printPages_ = PrintTotalSheets();
     if (printRange_ == 1) {
@@ -2925,6 +3016,7 @@ void ViewerApp::PrintCurrent() {
     printOpen_ = true;
     printHover_ = 0;
     printPress_ = 0;
+    printDrop_ = -1;
     printSrcPages_ = (doc_.pageCount > 1) ? doc_.pageCount : 1;
     printPages_ = PrintTotalSheets();
     if (printRange_ == 1) {
@@ -2942,6 +3034,7 @@ void ViewerApp::PrintPreviewClose() {
     printOpen_ = false;
     printHover_ = 0;
     printPress_ = 0;
+    printDrop_ = -1;
     if (printSheet_) {
         delete printSheet_;
         printSheet_ = nullptr;
@@ -3198,7 +3291,7 @@ void ViewerApp::PrintNow() {
     }
     if (destW <= 0 || destH <= 0) {
         ClosePrinterDC(pd);
-        MessageBoxW(hwnd_, L"打印失败：无法读取纸张尺寸，请检查打印机设置。", L"打印",
+        MessageBoxW(hwnd_, Tr(L"打印失败：无法读取纸张尺寸，请检查打印机设置。"), Tr(L"打印"),
                     MB_OK | MB_ICONERROR);
         return;
     }
@@ -3221,7 +3314,7 @@ void ViewerApp::PrintNow() {
 
     if (StartDocW(hdc, &di) <= 0) {
         ClosePrinterDC(pd);
-        MessageBoxW(hwnd_, L"打印失败：无法启动打印任务，请检查打印机。", L"打印",
+        MessageBoxW(hwnd_, Tr(L"打印失败：无法启动打印任务，请检查打印机。"), Tr(L"打印"),
                     MB_OK | MB_ICONERROR);
         return;
     }
@@ -3265,24 +3358,24 @@ void ViewerApp::ShowMainMenu(POINT screenPt, bool above) {
         M_ABOUT
     };
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, M_OPEN_FILE, L"打开图片…\tCtrl+O");
-    AppendMenuW(menu, MF_STRING, M_OPEN_DIR, L"打开文件夹…");
+    AppendMenuW(menu, MF_STRING, M_OPEN_FILE, Tr(L"打开图片…\tCtrl+O"));
+    AppendMenuW(menu, MF_STRING, M_OPEN_DIR, Tr(L"打开文件夹…"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, M_SAVEAS, L"另存为…\tCtrl+S");
-    AppendMenuW(menu, MF_STRING, M_CROP, L"裁剪…\tC");
+    AppendMenuW(menu, MF_STRING, M_SAVEAS, Tr(L"另存为…\tCtrl+S"));
+    AppendMenuW(menu, MF_STRING, M_CROP, Tr(L"裁剪…\tC"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, M_FIT, L"适应窗口\tW");
-    AppendMenuW(menu, MF_STRING | (infoOn_ ? MF_CHECKED : 0), M_INFO, L"图片信息\tI");
-    AppendMenuW(menu, MF_STRING | (sidebar_ ? MF_CHECKED : 0), M_SIDEBAR, L"文件列表\tTab");
-    AppendMenuW(menu, MF_STRING, M_REVEAL, L"在文件夹中显示");
+    AppendMenuW(menu, MF_STRING, M_FIT, Tr(L"适应窗口\tW"));
+    AppendMenuW(menu, MF_STRING | (infoOn_ ? MF_CHECKED : 0), M_INFO, Tr(L"图片信息\tI"));
+    AppendMenuW(menu, MF_STRING | (sidebar_ ? MF_CHECKED : 0), M_SIDEBAR, Tr(L"文件列表\tTab"));
+    AppendMenuW(menu, MF_STRING, M_REVEAL, Tr(L"在文件夹中显示"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (ThumbProviderInstalled() ? MF_CHECKED : 0), M_THUMBS,
-                L"资源管理器显示缩略图");
+                Tr(L"资源管理器显示缩略图"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, M_SETTINGS, L"设置…");
-    AppendMenuW(menu, MF_STRING, M_FULLSCREEN, L"全屏\tF11");
+    AppendMenuW(menu, MF_STRING, M_SETTINGS, Tr(L"设置…"));
+    AppendMenuW(menu, MF_STRING, M_FULLSCREEN, Tr(L"全屏\tF11"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, M_ABOUT, L"关于…");
+    AppendMenuW(menu, MF_STRING, M_ABOUT, Tr(L"关于…"));
 
     UINT flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | (above ? TPM_BOTTOMALIGN : TPM_TOPALIGN) |
                  TPM_LEFTALIGN;
@@ -3316,10 +3409,9 @@ void ViewerApp::ShowMainMenu(POINT screenPt, bool above) {
             RegisterThumbProvider(on);
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
             MessageBoxW(hwnd_,
-                        on ? L"已开启：资源管理器里 PSD / PDF / CDR / RAW / EXR 等格式会显示缩略图。\n"
-                             L"如果还是旧图标，重启一次资源管理器即可。"
-                           : L"已关闭资源管理器缩略图。",
-                        L"资源管理器缩略图", MB_OK | MB_ICONINFORMATION);
+                        on ? Tr(L"已开启：资源管理器里 PSD / PDF / CDR / RAW / EXR 等格式会显示缩略图。\n如果还是旧图标，重启一次资源管理器即可。")
+                           : Tr(L"已关闭资源管理器缩略图。"),
+                        Tr(L"资源管理器缩略图"), MB_OK | MB_ICONINFORMATION);
             break;
         }
         default: break;
@@ -3330,11 +3422,11 @@ void ViewerApp::ShowSkinMenu(POINT screenPt) {
     enum { S_LIGHT = 1, S_DARK, S_FOLLOW };
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING | (cfg_.skin == UI::SKIN_LIGHT ? MF_CHECKED : 0), S_LIGHT,
-                L"浅色皮肤");
+                Tr(L"浅色皮肤"));
     AppendMenuW(menu, MF_STRING | (cfg_.skin == UI::SKIN_DARK ? MF_CHECKED : 0), S_DARK,
-                L"深色皮肤");
+                Tr(L"深色皮肤"));
     AppendMenuW(menu, MF_STRING | (cfg_.skin == UI::SKIN_FOLLOW ? MF_CHECKED : 0), S_FOLLOW,
-                L"跟随系统");
+                Tr(L"跟随系统"));
 
     UINT flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_TOPALIGN | TPM_LEFTALIGN;
     UINT cmd = TrackPopupMenu(menu, flags, screenPt.x, screenPt.y, 0, hwnd_, nullptr);
@@ -3362,13 +3454,13 @@ void ViewerApp::OpenFileDialog() {
 
     // 动态拼接过滤串（双 \0 结尾）
     std::wstring pattern = BuildFilterPattern();
-    std::wstring filter = L"支持的图片 (";
+    std::wstring filter = Tr(L"支持的图片 (");
     filter += pattern;
     filter += L")";
     filter.push_back(L'\0');
     filter += pattern;
     filter.push_back(L'\0');
-    filter += L"所有文件";
+    filter += Tr(L"所有文件");
     filter.push_back(L'\0');
     filter += L"*.*";
     filter.push_back(L'\0');
@@ -3376,7 +3468,7 @@ void ViewerApp::OpenFileDialog() {
     ofn.lpstrFilter = filter.c_str();
     ofn.lpstrFile = buf;
     ofn.nMaxFile = 32768;
-    ofn.lpstrTitle = L"打开图片";
+    ofn.lpstrTitle = Tr(L"打开图片");
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
     BOOL got = GetOpenFileNameW(&ofn);
     if (g_mouseLog) {
@@ -3395,7 +3487,7 @@ void ViewerApp::OpenFolderDialog() {
         DWORD opt = 0;
         if (SUCCEEDED(dlg->GetOptions(&opt)))
             dlg->SetOptions(opt | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        dlg->SetTitle(L"选择图片所在的文件夹");
+        dlg->SetTitle(Tr(L"选择图片所在的文件夹"));
         // 默认停在当前打开的文件夹
         if (!folder_.empty()) {
             IShellItem* it = nullptr;
@@ -3423,7 +3515,7 @@ void ViewerApp::OpenFolderDialog() {
     // 退路：老式 Shell 文件夹浏览
     BROWSEINFOW bi{};
     bi.hwndOwner = hwnd_;
-    bi.lpszTitle = L"选择图片所在的文件夹";
+    bi.lpszTitle = Tr(L"选择图片所在的文件夹");
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
     if (!pidl) return;
@@ -3584,8 +3676,8 @@ void ViewerApp::LoadIndex(int index) {
     }
     if (!doc_.Load(files_[index].path)) {
         std::wstring fmt = doc_.format;
-        if (fmt.empty()) fmt = L"这个";
-        errMsg_ = L"暂不支持打开 " + fmt + L" 文件";
+        if (fmt.empty()) fmt = Tr(L"这个");
+        errMsg_ = Tr(L"暂不支持打开 ") + fmt + Tr(L" 文件");
     } else {
         // PSD 兼容模式：优先用文件内嵌的合成预览图（对特殊混合/效果更保险）
         {
@@ -4265,12 +4357,12 @@ void ViewerApp::ApplySort() {
 
 void ViewerApp::ShowSortMenu(POINT screenPt) {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | (sortMode_ == 0 ? MF_CHECKED : 0), 1, L"按名称");
-    AppendMenuW(menu, MF_STRING | (sortMode_ == 1 ? MF_CHECKED : 0), 2, L"按大小");
-    AppendMenuW(menu, MF_STRING | (sortMode_ == 2 ? MF_CHECKED : 0), 3, L"按修改时间");
+    AppendMenuW(menu, MF_STRING | (sortMode_ == 0 ? MF_CHECKED : 0), 1, Tr(L"按名称"));
+    AppendMenuW(menu, MF_STRING | (sortMode_ == 1 ? MF_CHECKED : 0), 2, Tr(L"按大小"));
+    AppendMenuW(menu, MF_STRING | (sortMode_ == 2 ? MF_CHECKED : 0), 3, Tr(L"按修改时间"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (sortAsc_ ? MF_CHECKED : 0), 4, L"升序");
-    AppendMenuW(menu, MF_STRING | (!sortAsc_ ? MF_CHECKED : 0), 5, L"降序");
+    AppendMenuW(menu, MF_STRING | (sortAsc_ ? MF_CHECKED : 0), 4, Tr(L"升序"));
+    AppendMenuW(menu, MF_STRING | (!sortAsc_ ? MF_CHECKED : 0), 5, Tr(L"降序"));
     int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN, screenPt.x,
                                   screenPt.y, 0, hwnd_, nullptr);
     DestroyMenu(menu);
@@ -4284,14 +4376,14 @@ void ViewerApp::ShowSortMenu(POINT screenPt) {
 void ViewerApp::ShowRowMenu(int index, POINT screenPt) {
     if (index < 0 || index >= (int)files_.size()) return;
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, 1, L"打开");
-    AppendMenuW(menu, MF_STRING, 2, L"在资源管理器中显示");
-    AppendMenuW(menu, MF_STRING, 3, L"复制完整路径");
+    AppendMenuW(menu, MF_STRING, 1, Tr(L"打开"));
+    AppendMenuW(menu, MF_STRING, 2, Tr(L"在资源管理器中显示"));
+    AppendMenuW(menu, MF_STRING, 3, Tr(L"复制完整路径"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 4, L"重命名\tF2");
-    AppendMenuW(menu, MF_STRING, 5, L"删除到回收站\tDel");
+    AppendMenuW(menu, MF_STRING, 4, Tr(L"重命名\tF2"));
+    AppendMenuW(menu, MF_STRING, 5, Tr(L"删除到回收站\tDel"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 6, L"设为桌面壁纸");
+    AppendMenuW(menu, MF_STRING, 6, Tr(L"设为桌面壁纸"));
     int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN, screenPt.x,
                                   screenPt.y, 0, hwnd_, nullptr);
     DestroyMenu(menu);
@@ -4304,7 +4396,7 @@ void ViewerApp::ShowRowMenu(int index, POINT screenPt) {
         case 4: BeginRename(index); break;
         case 5: DeleteFileAt(index); break;
         case 6:
-            if (SetWallpaper(path)) MessageBoxW(hwnd_, L"已设为桌面壁纸。", L"3A 全能看图王",
+            if (SetWallpaper(path)) MessageBoxW(hwnd_, Tr(L"已设为桌面壁纸。"), Tr(L"3A 全能看图王"),
                                                 MB_OK | MB_ICONINFORMATION);
             break;
         default: break;
@@ -4314,10 +4406,10 @@ void ViewerApp::ShowRowMenu(int index, POINT screenPt) {
 void ViewerApp::DeleteFileAt(int index) {
     if (index < 0 || index >= (int)files_.size()) return;
     std::wstring path = files_[index].path;
-    std::wstring msg = L"确定要把\n" + files_[index].name + L"\n移到回收站吗？";
-    if (MessageBoxW(hwnd_, msg.c_str(), L"删除文件", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+    std::wstring msg = Tr(L"确定要把\n") + files_[index].name + Tr(L"\n移到回收站吗？");
+    if (MessageBoxW(hwnd_, msg.c_str(), Tr(L"删除文件"), MB_YESNO | MB_ICONWARNING) != IDYES) return;
     if (!DeleteToRecycleBin(hwnd_, path)) {
-        MessageBoxW(hwnd_, L"删除失败，文件可能被占用。", L"3A 全能看图王", MB_OK | MB_ICONERROR);
+        MessageBoxW(hwnd_, Tr(L"删除失败，文件可能被占用。"), Tr(L"3A 全能看图王"), MB_OK | MB_ICONERROR);
         return;
     }
     StopAnimTimer();
@@ -4391,7 +4483,7 @@ void ViewerApp::CommitRename(bool accept) {
         return;
     }
     if (!MoveFileW(oldPath.c_str(), newPath.c_str())) {
-        MessageBoxW(hwnd_, L"重命名失败：目标文件已存在或名称非法。", L"3A 全能看图王",
+        MessageBoxW(hwnd_, Tr(L"重命名失败：目标文件已存在或名称非法。"), Tr(L"3A 全能看图王"),
                     MB_OK | MB_ICONERROR);
         InvalidateSide();
         return;
@@ -4424,19 +4516,19 @@ RECT ViewerApp::CropSelClient() const {
 bool ViewerApp::PromptSavePath(std::wstring& outPath, const wchar_t* defName) {
     wchar_t buf[32768] = {};
     if (defName) lstrcpynW(buf, defName, 32768);
-    std::wstring filter = L"PNG 图片";
+    std::wstring filter = Tr(L"PNG 图片");
     filter.push_back(L'\0');
     filter += L"*.png";
     filter.push_back(L'\0');
-    filter += L"JPEG 图片";
+    filter += Tr(L"JPEG 图片");
     filter.push_back(L'\0');
     filter += L"*.jpg;*.jpeg";
     filter.push_back(L'\0');
-    filter += L"BMP 图片";
+    filter += Tr(L"BMP 图片");
     filter.push_back(L'\0');
     filter += L"*.bmp";
     filter.push_back(L'\0');
-    filter += L"所有文件";
+    filter += Tr(L"所有文件");
     filter.push_back(L'\0');
     filter += L"*.*";
     filter.push_back(L'\0');
@@ -4448,7 +4540,7 @@ bool ViewerApp::PromptSavePath(std::wstring& outPath, const wchar_t* defName) {
     ofn.lpstrFilter = filter.c_str();
     ofn.lpstrFile = buf;
     ofn.nMaxFile = 32768;
-    ofn.lpstrTitle = L"另存为";
+    ofn.lpstrTitle = Tr(L"另存为");
     ofn.lpstrDefExt = L"png";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
     if (!GetSaveFileNameW(&ofn)) return false;
@@ -4467,7 +4559,7 @@ void ViewerApp::SaveCropped() {
     float r = std::min((float)sel.right, ir.X + ir.Width);
     float b = std::min((float)sel.bottom, ir.Y + ir.Height);
     if (r - l < 4.0f || b - t < 4.0f) {
-        MessageBoxW(hwnd_, L"请先在图片上拖出一个裁剪框。", L"裁剪", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(hwnd_, Tr(L"请先在图片上拖出一个裁剪框。"), Tr(L"裁剪"), MB_OK | MB_ICONINFORMATION);
         return;
     }
 
@@ -4509,11 +4601,11 @@ void ViewerApp::SaveCropped() {
             cropOn_ = false;
             cropHasSel_ = false;
             LoadSingleFile(out);  // 只看刚存下的这张，不把它的文件夹铺进侧栏
-            MessageBoxW(hwnd_, (L"裁剪结果已保存到：\n" + out).c_str(), L"保存成功",
+            MessageBoxW(hwnd_, (Tr(L"裁剪结果已保存到：\n") + out).c_str(), Tr(L"保存成功"),
                         MB_OK | MB_ICONINFORMATION);
             return;
         }
-        MessageBoxW(hwnd_, L"保存失败，请检查路径或格式。", L"3A 全能看图王", MB_OK | MB_ICONERROR);
+        MessageBoxW(hwnd_, Tr(L"保存失败，请检查路径或格式。"), Tr(L"3A 全能看图王"), MB_OK | MB_ICONERROR);
     } else {
         delete cropped;
     }
@@ -4542,10 +4634,10 @@ void ViewerApp::SaveCurrentAs() {
     bool ok = SaveImageAs(display, out);
     delete display;
     if (ok) {
-        MessageBoxW(hwnd_, (L"已保存到：\n" + out).c_str(), L"保存成功",
+        MessageBoxW(hwnd_, (Tr(L"已保存到：\n") + out).c_str(), Tr(L"保存成功"),
                     MB_OK | MB_ICONINFORMATION);
     } else {
-        MessageBoxW(hwnd_, L"保存失败，请检查路径或格式。", L"3A 全能看图王", MB_OK | MB_ICONERROR);
+        MessageBoxW(hwnd_, Tr(L"保存失败，请检查路径或格式。"), Tr(L"3A 全能看图王"), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -4626,6 +4718,22 @@ void ViewerApp::LoadSettings() {
     cfg_.wheelMode = IniInt(L"Habit", L"WheelMode", d.wheelMode);
     cfg_.shotKey = IniInt(L"Habit", L"ShotKey", d.shotKey) != 0;
     cfg_.shotKeyChar = IniInt(L"Habit", L"ShotKeyChar", d.shotKeyChar) % 4;
+    int langVal = IniInt(L"Habit", L"Language", -1);
+    if (langVal < 0) {
+        // 首次运行且配置里还没记录语言：读取安装程序按安装语言写入的注册表项
+        HKEY hkLang = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\ApexPix", 0, KEY_READ, &hkLang) ==
+            ERROR_SUCCESS) {
+            DWORD v = 0, sz = sizeof(v), type = 0;
+            if (RegQueryValueExW(hkLang, L"Language", nullptr, &type, (BYTE*)&v, &sz) ==
+                    ERROR_SUCCESS &&
+                type == REG_DWORD)
+                langVal = (int)v;
+            RegCloseKey(hkLang);
+        }
+    }
+    cfg_.lang = langVal >= 0 ? langVal : d.lang;
+    if (cfg_.lang < 0 || cfg_.lang > 1) cfg_.lang = 0;
 
     cfg_.assocHint = IniInt(L"Assoc", L"Hint", d.assocHint) != 0;
     cfg_.assocProtect = IniInt(L"Assoc", L"Protect", d.assocProtect) != 0;
@@ -4662,6 +4770,7 @@ void ViewerApp::LoadSettings() {
         cfg_.dblAction = IniInt(L"viewer", L"dblFullscreen", 1) ? 0 : 1;
         cfg_.wheelMode = IniInt(L"viewer", L"wheelMode", cfg_.wheelMode);
     }
+    g_lang = cfg_.lang;
 }
 
 void ViewerApp::SaveSettings() {
@@ -4689,6 +4798,7 @@ void ViewerApp::SaveSettings() {
     IniSet(L"Habit", L"WheelMode", cfg_.wheelMode);
     IniSet(L"Habit", L"ShotKey", cfg_.shotKey);
     IniSet(L"Habit", L"ShotKeyChar", cfg_.shotKeyChar);
+    IniSet(L"Habit", L"Language", cfg_.lang);
     IniSet(L"Assoc", L"Hint", cfg_.assocHint);
     IniSet(L"Assoc", L"Protect", cfg_.assocProtect);
     IniSet(L"Assoc", L"Remember", cfg_.assocRemember);
@@ -4712,7 +4822,9 @@ void ViewerApp::SaveSettings() {
 }
 
 void ViewerApp::ApplySettings() {
+    g_lang = cfg_.lang;
     ApplySkin();
+    ApplyTitle();
     SetWindowPos(hwnd_, cfg_.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (cfg_.shotKey)
@@ -4835,7 +4947,7 @@ void ViewerApp::LayoutSettings() {
     rcSetTitle_ = {cx, cy, cx + cw, cy + th};
     rcSetClose_ = {cx + cw - S(34), cy + S(4), cx + cw - S(6), cy + S(32)};
 
-    int navW = S(116);
+    int navW = S(g_lang == 1 ? 148 : 116);
     for (int i = 0; i < 5; i++) {
         int y = cy + S(54) + i * S(42);
         rcSetNav_[i] = {cx + S(8), y, cx + navW, y + S(34)};
@@ -4876,62 +4988,65 @@ void ViewerApp::LayoutSettings() {
     auto drop = [&](int id, const wchar_t* t, const wchar_t* v) { add(9, id, t, S(26), v); };
 
     if (setTab_ == 0) {
-        sect(L"辅助看图工具");
-        check(OPT_SIDEBAR_AUTO, L"打开多页文档（PDF 等）时显示缩略图栏");
-        check(OPT_MULTIFRAME, L"启用多帧图片查看工具（GIF / WEBP 动图播放）");
-        check(OPT_POINTER_PAGE, L"启用鼠标指针翻页（指针移到画面左右两侧点击翻页）");
-        check(OPT_RAW_FULL, L"RAW 文件原图查看（按原始尺寸解码，会拖慢打开速度）");
+        sect(Tr(L"界面语言"));
+        drop(OPT_LANG, Tr(L"显示语言"), cfg_.lang == 0 ? L"简体中文" : L"English");
         gap();
-        sect(L"智能旋转数码照片");
-        check(OPT_SMART_ROTATE, L"按拍摄时的横竖方向播放数码照片");
-        note(L"竖着拍的数码照片会自动旋转显示，但不会保存旋转后的照片。");
+        sect(Tr(L"辅助看图工具"));
+        check(OPT_SIDEBAR_AUTO, Tr(L"打开多页文档（PDF 等）时显示缩略图栏"));
+        check(OPT_MULTIFRAME, Tr(L"启用多帧图片查看工具（GIF / WEBP 动图播放）"));
+        check(OPT_POINTER_PAGE, Tr(L"启用鼠标指针翻页（指针移到画面左右两侧点击翻页）"));
+        check(OPT_RAW_FULL, Tr(L"RAW 文件原图查看（按原始尺寸解码，会拖慢打开速度）"));
         gap();
-        sect(L"全屏背景设置");
-        radio(OPT_FS_TRANS, L"透明（显示桌面壁纸）");
-        radio(OPT_FS_OPAQUE, L"不透明（纯黑底）");
+        sect(Tr(L"智能旋转数码照片"));
+        check(OPT_SMART_ROTATE, Tr(L"按拍摄时的横竖方向播放数码照片"));
+        note(Tr(L"竖着拍的数码照片会自动旋转显示，但不会保存旋转后的照片。"));
         gap();
-        sect(L"图片量化尺寸优化");
-        radio(OPT_SCALE_FIT, L"缩小到最佳尺寸（推荐）");
-        radio(OPT_SCALE_FULL, L"对原图进行编辑（图片处理速度会过慢）");
+        sect(Tr(L"全屏背景设置"));
+        radio(OPT_FS_TRANS, Tr(L"透明（显示桌面壁纸）"));
+        radio(OPT_FS_OPAQUE, Tr(L"不透明（纯黑底）"));
         gap();
-        sect(L"文件夹穿透");
-        check(OPT_FOLDER_REMEMBER, L"记住我的选择，当浏览完当前文件夹时");
-        radio(OPT_FOLDER_NEXT, L"总是自动前往下一个文件夹");
-        radio(OPT_FOLDER_LOOP, L"总在本文件夹内循环浏览");
+        sect(Tr(L"图片量化尺寸优化"));
+        radio(OPT_SCALE_FIT, Tr(L"缩小到最佳尺寸（推荐）"));
+        radio(OPT_SCALE_FULL, Tr(L"对原图进行编辑（图片处理速度会过慢）"));
+        gap();
+        sect(Tr(L"文件夹穿透"));
+        check(OPT_FOLDER_REMEMBER, Tr(L"记住我的选择，当浏览完当前文件夹时"));
+        radio(OPT_FOLDER_NEXT, Tr(L"总是自动前往下一个文件夹"));
+        radio(OPT_FOLDER_LOOP, Tr(L"总在本文件夹内循环浏览"));
     } else if (setTab_ == 1) {
-        sect(L"看图窗口使用习惯");
-        check(OPT_TOPMOST, L"窗口总处于所有窗口最前面");
-        check(OPT_MULTI_WINDOW, L"允许打开多个看图窗口");
+        sect(Tr(L"看图窗口使用习惯"));
+        check(OPT_TOPMOST, Tr(L"窗口总处于所有窗口最前面"));
+        check(OPT_MULTI_WINDOW, Tr(L"允许打开多个看图窗口"));
         gap();
-        sect(L"旋转图片");
-        radio(OPT_ROT_ORIGINAL, L"旋转原图片（会改变原图体积）");
-        radio(OPT_ROT_VIEW, L"仅旋转视图（不改变原图）");
-        note(L"部分格式图片不支持原图旋转时，将自动旋转视图。");
+        sect(Tr(L"旋转图片"));
+        radio(OPT_ROT_ORIGINAL, Tr(L"旋转原图片（会改变原图体积）"));
+        radio(OPT_ROT_VIEW, Tr(L"仅旋转视图（不改变原图）"));
+        note(Tr(L"部分格式图片不支持原图旋转时，将自动旋转视图。"));
         gap();
-        sect(L"PSD 图片打开模式");
-        radio(OPT_PSD_DEFAULT, L"默认为高速模式，可手动切换至兼容模式");
-        radio(OPT_PSD_FAST, L"强制使用高速模式");
-        radio(OPT_PSD_COMPAT, L"强制使用兼容模式");
+        sect(Tr(L"PSD 图片打开模式"));
+        radio(OPT_PSD_DEFAULT, Tr(L"默认为高速模式，可手动切换至兼容模式"));
+        radio(OPT_PSD_FAST, Tr(L"强制使用高速模式"));
+        radio(OPT_PSD_COMPAT, Tr(L"强制使用兼容模式"));
         gap();
-        sect(L"编辑图片");
-        check(OPT_AUTO_RENAME, L"另存图片时自动重命名");
+        sect(Tr(L"编辑图片"));
+        check(OPT_AUTO_RENAME, Tr(L"另存图片时自动重命名"));
         gap();
-        sect(L"在查看界面中双击图片");
-        radio(OPT_DBL_FULL, L"在全屏和窗口模式间切换");
-        radio(OPT_DBL_MANAGE, L"返回图片管理窗口");
+        sect(Tr(L"在查看界面中双击图片"));
+        radio(OPT_DBL_FULL, Tr(L"在全屏和窗口模式间切换"));
+        radio(OPT_DBL_MANAGE, Tr(L"返回图片管理窗口"));
         gap();
-        sect(L"鼠标滚轮设置");
-        check(OPT_WHEEL_ON, L"启用鼠标滚轮");
-        radio(OPT_WHEEL_PAGE, L"鼠标滚轮为翻页");
-        radio(OPT_WHEEL_ZOOM, L"鼠标滚轮为缩放");
-        radio(OPT_WHEEL_MOVE, L"鼠标滚轮为上下移动图片");
+        sect(Tr(L"鼠标滚轮设置"));
+        check(OPT_WHEEL_ON, Tr(L"启用鼠标滚轮"));
+        radio(OPT_WHEEL_PAGE, Tr(L"鼠标滚轮为翻页"));
+        radio(OPT_WHEEL_ZOOM, Tr(L"鼠标滚轮为缩放"));
+        radio(OPT_WHEEL_MOVE, Tr(L"鼠标滚轮为上下移动图片"));
         gap();
-        sect(L"快捷键设置");
+        sect(Tr(L"快捷键设置"));
         {
             SetItem ck;
             ck.kind = 2;
             ck.id = SETID_OPT_BASE + OPT_SHOT_KEY;
-            ck.text = L"截图    Ctrl + Alt +";
+            ck.text = Tr(L"截图    Ctrl + Alt +");
             ck.rc = {x, y, x + w - S(70), y + rowH};
             setItems_.push_back(ck);
             SetItem dd;
@@ -4943,25 +5058,25 @@ void ViewerApp::LayoutSettings() {
             y += rowH;
         }
     } else if (setTab_ == 2) {
-        sect(L"格式关联保护");
-        add(12, OPT_ASSOC_ALL, L"全选", rowH);
-        for (int i = 0; i < kAssocCount; i++) add(10, OPT_ASSOC_ROW0 + i, kAssocNames[i], rowH, kAssocExts[i]);
-        note(L"关联中的图片格式显示为当前系统默认打开方式。");
-        check(OPT_ASSOC_HINT, L"提示关联中的图片格式");
-        check(OPT_ASSOC_PROTECT, L"开启格式关联保护功能");
-        check(OPT_ASSOC_REMEMBER, L"不再弹提示，直接设置已勾选的关联格式");
+        sect(Tr(L"格式关联保护"));
+        add(12, OPT_ASSOC_ALL, Tr(L"全选"), rowH);
+        for (int i = 0; i < kAssocCount; i++) add(10, OPT_ASSOC_ROW0 + i, Tr(kAssocNames[i]), rowH, kAssocExts[i]);
+        note(Tr(L"关联中的图片格式显示为当前系统默认打开方式。"));
+        check(OPT_ASSOC_HINT, Tr(L"提示关联中的图片格式"));
+        check(OPT_ASSOC_PROTECT, Tr(L"开启格式关联保护功能"));
+        check(OPT_ASSOC_REMEMBER, Tr(L"不再弹提示，直接设置已勾选的关联格式"));
         gap(2);
         {
             SetItem ab;
             ab.kind = 4;
             ab.id = SETID_OPT_BASE + OPT_ASSOC_APPLY;
-            ab.text = L"应用到已勾选的格式";
+            ab.text = Tr(L"应用到已勾选的格式");
             ab.rc = {x + w / 2 - S(110), y, x + w / 2 + S(110), y + S(28)};
             setItems_.push_back(ab);
             y += S(28);
         }
         gap(6);
-        sect(L"缩略图预览");
+        sect(Tr(L"缩略图预览"));
         {
             float cw4 = (float)w / 4.0f;
             for (int i = 0; i < 8; i++) {
@@ -4976,26 +5091,26 @@ void ViewerApp::LayoutSettings() {
             }
             y += S(52);
         }
-        check(OPT_BADGE, L"显示缩略图格式角标");
+        check(OPT_BADGE, Tr(L"显示缩略图格式角标"));
         gap();
         {
             SetItem db;
             db.kind = 4;
             db.id = SETID_OPT_BASE + OPT_OPEN_DEFAULTAPPS;
-            db.text = L"打开 Windows 默认应用设置";
+            db.text = Tr(L"打开 Windows 默认应用设置");
             db.rc = {x + w / 2 - S(120), y, x + w / 2 + S(120), y + S(28)};
             setItems_.push_back(db);
         }
     } else if (setTab_ == 3) {
-        sect(L"默认播放顺序");
-        radio(OPT_SLIDE_SEQ, L"顺序播放");
-        radio(OPT_SLIDE_RAND, L"随机播放");
-        check(OPT_SLIDE_LOOP, L"循环播放");
-        check(OPT_SLIDE_REVERSE, L"倒序播放");
-        note(L"（和目前看图顺序保持一致）");
+        sect(Tr(L"默认播放顺序"));
+        radio(OPT_SLIDE_SEQ, Tr(L"顺序播放"));
+        radio(OPT_SLIDE_RAND, Tr(L"随机播放"));
+        check(OPT_SLIDE_LOOP, Tr(L"循环播放"));
+        check(OPT_SLIDE_REVERSE, Tr(L"倒序播放"));
+        note(Tr(L"（和目前看图顺序保持一致）"));
         gap(2);
-        sect(L"默认播放速度");
-        add(14, SETID_NONE, L"间隔", S(30), L"3");
+        sect(Tr(L"默认播放速度"));
+        add(14, SETID_NONE, Tr(L"间隔"), S(30), L"3");
         {
             RECT rr = setItems_.back().rc;
             SetItem mi;
@@ -5010,18 +5125,18 @@ void ViewerApp::LayoutSettings() {
             setItems_.push_back(pl);
         }
         gap(2);
-        sect(L"默认过渡效果");
-        drop(OPT_SLIDE_EFFECT, L"过渡效果", cfg_.slideEffect == 1 ? L"淡入淡出" : L"无效果");
+        sect(Tr(L"默认过渡效果"));
+        drop(OPT_SLIDE_EFFECT, Tr(L"过渡效果"), cfg_.slideEffect == 1 ? Tr(L"淡入淡出") : Tr(L"无效果"));
         gap(2);
-        sect(L"默认播放背景");
-        drop(OPT_SLIDE_BG, L"播放背景",
-             cfg_.slideBg == 1 ? L"深灰" : (cfg_.slideBg == 2 ? L"白色" : L"纯黑"));
+        sect(Tr(L"默认播放背景"));
+        drop(OPT_SLIDE_BG, Tr(L"播放背景"),
+             cfg_.slideBg == 1 ? Tr(L"深灰") : (cfg_.slideBg == 2 ? Tr(L"白色") : Tr(L"纯黑")));
         gap();
         {
             SetItem lb;
             lb.kind = 11;
             lb.id = SETID_NONE;
-            lb.text = L"预览：";
+            lb.text = Tr(L"预览：");
             lb.rc = {x + w / 2 - S(120), y, x + w / 2 + S(120), y + S(20)};
             setItems_.push_back(lb);
             y += S(20);
@@ -5035,29 +5150,29 @@ void ViewerApp::LayoutSettings() {
         rcSetPreview_ = pv.rc;
         y += S(120);
         gap(6);
-        add(4, OPT_SLIDE_START, L"开始播放幻灯片（F5）", S(28));
+        add(4, OPT_SLIDE_START, Tr(L"开始播放幻灯片（F5）"), S(28));
     } else if (setTab_ == 4) {
         // 关于：推荐 AiPhoto / 版本 / 检查更新 / 官网 / 交流群
-        sect(L"推荐：AiPhoto 免费修图");
-        note(L"免费的 AI 人像修图：液化磨皮、证件照裁切、批量出图。");
-        note(L"看图时点标题栏「编辑」，当前这张图直接送过去接着修。");
-        add(4, OPT_ABOUT_AIPHOTO, L"下载并安装 AiPhoto", S(28));
-        note(L"约 125 MB，8 线程加速；下载在独立窗口，关掉看图王也不中断。");
+        sect(Tr(L"推荐：AiPhoto 免费修图"));
+        note(Tr(L"免费的 AI 人像修图：液化磨皮、证件照裁切、批量出图。"));
+        note(Tr(L"看图时点标题栏「编辑」，当前这张图直接送过去接着修。"));
+        add(4, OPT_ABOUT_AIPHOTO, Tr(L"下载并安装 AiPhoto"), S(28));
+        note(Tr(L"约 125 MB，8 线程加速；下载在独立窗口，关掉看图王也不中断。"));
         gap();
-        sect(L"软件更新");
+        sect(Tr(L"软件更新"));
         {
-            std::wstring ver = L"当前版本  " + Upd::CurrentVersion();
+            std::wstring ver = Tr(L"当前版本  ") + Upd::CurrentVersion();
             note(ver.c_str());
         }
-        add(4, OPT_ABOUT_UPDATE, L"检查更新", S(28));
-        note(L"有新版本会在右下角提示，后台下载，安装后自动替换。");
+        add(4, OPT_ABOUT_UPDATE, Tr(L"检查更新"), S(28));
+        note(Tr(L"有新版本会在右下角提示，后台下载，安装后自动替换。"));
         gap();
-        sect(L"官网");
-        add(4, OPT_ABOUT_SITE, L"访问官网", S(28));
+        sect(Tr(L"官网"));
+        add(4, OPT_ABOUT_SITE, Tr(L"访问官网"), S(28));
         note(kXpicSiteText);
         gap();
-        sect(L"交流群");
-        add(4, OPT_ABOUT_GROUP, L"加入交流群", S(28));
+        sect(Tr(L"交流群"));
+        add(4, OPT_ABOUT_GROUP, Tr(L"加入交流群"), S(28));
         note(kXpicGroupText);
     }
 
@@ -5067,13 +5182,13 @@ void ViewerApp::LayoutSettings() {
     int by = cy + ch - S(40);
     int bw = S(78);
     if (setTab_ == 4) {
-        SetItem e; e.kind = 4; e.text = L"关闭"; e.rc = {cx + cw - S(16) - bw, by, cx + cw - S(16), by + S(28)}; e.id = SETID_CLOSE; setItems_.push_back(e);
+        SetItem e; e.kind = 4; e.text = Tr(L"关闭"); e.rc = {cx + cw - S(16) - bw, by, cx + cw - S(16), by + S(28)}; e.id = SETID_CLOSE; setItems_.push_back(e);
     } else {
-    SetItem a; a.kind = 4; a.text = L"恢复本页默认"; a.rc = {cx + S(16), by, cx + S(16) + S(96), by + S(28)}; a.id = SETID_RESET_PAGE; setItems_.push_back(a);
-    SetItem b; b.kind = 4; b.text = L"恢复全部默认"; b.rc = {cx + S(120), by, cx + S(120) + S(96), by + S(28)}; b.id = SETID_RESET_ALL; setItems_.push_back(b);
-    SetItem c; c.kind = 4; c.text = L"应用"; c.rc = {cx + cw - S(16) - bw * 3 - S(16), by, cx + cw - S(16) - bw * 2 - S(16), by + S(28)}; c.id = SETID_APPLY; setItems_.push_back(c);
-    SetItem d; d.kind = 4; d.text = L"取消"; d.rc = {cx + cw - S(16) - bw * 2 - S(8), by, cx + cw - S(16) - bw - S(8), by + S(28)}; d.id = SETID_CANCEL; setItems_.push_back(d);
-    SetItem e; e.kind = 4; e.text = L"确定"; e.rc = {cx + cw - S(16) - bw, by, cx + cw - S(16), by + S(28)}; e.id = SETID_OK; setItems_.push_back(e);
+    SetItem a; a.kind = 4; a.text = Tr(L"恢复本页默认"); a.rc = {cx + S(16), by, cx + S(16) + S(96), by + S(28)}; a.id = SETID_RESET_PAGE; setItems_.push_back(a);
+    SetItem b; b.kind = 4; b.text = Tr(L"恢复全部默认"); b.rc = {cx + S(120), by, cx + S(120) + S(96), by + S(28)}; b.id = SETID_RESET_ALL; setItems_.push_back(b);
+    SetItem c; c.kind = 4; c.text = Tr(L"应用"); c.rc = {cx + cw - S(16) - bw * 3 - S(16), by, cx + cw - S(16) - bw * 2 - S(16), by + S(28)}; c.id = SETID_APPLY; setItems_.push_back(c);
+    SetItem d; d.kind = 4; d.text = Tr(L"取消"); d.rc = {cx + cw - S(16) - bw * 2 - S(8), by, cx + cw - S(16) - bw - S(8), by + S(28)}; d.id = SETID_CANCEL; setItems_.push_back(d);
+    SetItem e; e.kind = 4; e.text = Tr(L"确定"); e.rc = {cx + cw - S(16) - bw, by, cx + cw - S(16), by + S(28)}; e.id = SETID_OK; setItems_.push_back(e);
     }
 }
 
@@ -5194,6 +5309,19 @@ void ViewerApp::ClickSetting(int id) {
             LayoutSettings();
             Invalidate();
             return;
+        case OPT_LANG: {
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING | (cfg_.lang == 0 ? MF_CHECKED : 0), 1, L"简体中文");
+            AppendMenuW(menu, MF_STRING | (cfg_.lang == 1 ? MF_CHECKED : 0), 2, L"English");
+            POINT pt{};
+            GetCursorPos(&pt);
+            UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+            DestroyMenu(menu);
+            if (cmd == 1) cfg_.lang = 0;
+            else if (cmd == 2) cfg_.lang = 1;
+            else return;
+            break;
+        }
         case OPT_SIDEBAR_AUTO: cfg_.sidebarAuto = !cfg_.sidebarAuto; break;
         case OPT_MULTIFRAME: cfg_.multiframe = !cfg_.multiframe; break;
         case OPT_POINTER_PAGE: cfg_.pointerPaging = !cfg_.pointerPaging; break;
@@ -5234,25 +5362,25 @@ void ViewerApp::ClickSetting(int id) {
         }
         case OPT_ASSOC_APPLY: {
             if (!cfg_.assocProtect) {
-                MessageBoxW(hwnd_, L"请先勾选「开启格式关联保护功能」，再应用关联。", L"格式关联",
+                MessageBoxW(hwnd_, Tr(L"请先勾选「开启格式关联保护功能」，再应用关联。"), Tr(L"格式关联"),
                             MB_OK | MB_ICONINFORMATION);
                 return;
             }
             int n = 0;
             for (int i = 0; i < kAssocCount; i++) n += cfg_.assocPick[i] ? 1 : 0;
             if (n == 0) {
-                MessageBoxW(hwnd_, L"请至少勾选一个要关联的格式。", L"格式关联", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(hwnd_, Tr(L"请至少勾选一个要关联的格式。"), Tr(L"格式关联"), MB_OK | MB_ICONINFORMATION);
                 return;
             }
             if (!cfg_.assocRemember) {
-                std::wstring msg = L"将把 " + std::to_wstring(n) + L" 个格式关联到本程序（仅当前用户）。\n继续吗？";
-                if (MessageBoxW(hwnd_, msg.c_str(), L"格式关联", MB_YESNO | MB_ICONQUESTION) != IDYES)
+                std::wstring msg = Tr(L"将把 ") + std::to_wstring(n) + Tr(L" 个格式关联到本程序（仅当前用户）。\n继续吗？");
+                if (MessageBoxW(hwnd_, msg.c_str(), Tr(L"格式关联"), MB_YESNO | MB_ICONQUESTION) != IDYES)
                     return;
             }
             ApplyAssociation(true);
             if (cfg_.assocHint) {
-                std::wstring msg = L"已设置 " + std::to_wstring(n) + L" 个格式的默认打开方式。\n如系统仍弹「打开方式」，请在默认应用设置里选择本程序。";
-                MessageBoxW(hwnd_, msg.c_str(), L"格式关联", MB_OK | MB_ICONINFORMATION);
+                std::wstring msg = Tr(L"已设置 ") + std::to_wstring(n) + Tr(L" 个格式的默认打开方式。\n如系统仍弹「打开方式」，请在默认应用设置里选择本程序。");
+                MessageBoxW(hwnd_, msg.c_str(), Tr(L"格式关联"), MB_OK | MB_ICONINFORMATION);
             }
             return;
         }
@@ -5305,7 +5433,7 @@ std::wstring ViewerApp::DefaultAppForExt(const wchar_t* ext) const {
     DWORD n = (DWORD)sizeof(buf) / sizeof(wchar_t);
     if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, ext, nullptr, buf, &n)) && buf[0])
         return buf;
-    return L"未关联";
+    return Tr(L"未关联");
 }
 
 // 只写真 HKCU\Software\Classes，不动 HKLM；清理由同一按钮反向完成
@@ -5315,7 +5443,7 @@ void ViewerApp::ApplyAssociation(bool on) {
     auto writeProgId = [&](const std::wstring& pid) {
         HKEY hk = nullptr;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, pid.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-            const wchar_t* desc = L"3A 全能看图王";
+            const wchar_t* desc = Tr(L"3A 全能看图王");
             RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)desc, (DWORD)((wcslen(desc) + 1) * sizeof(wchar_t)));
             RegCloseKey(hk);
         }
@@ -5572,7 +5700,7 @@ static bool WriteThumbKeys(HKEY root, const std::wstring& dll) {
     if (RegCreateKeyExW(root, clsidKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) !=
         ERROR_SUCCESS)
         return false;
-    const wchar_t* name = L"3A 全能看图王 缩略图";
+    const wchar_t* name = Tr(L"3A 全能看图王 缩略图");
     RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE*)name,
                    (DWORD)((wcslen(name) + 1) * sizeof(wchar_t)));
     RegCloseKey(k);
@@ -5701,7 +5829,7 @@ void ViewerApp::UpdAction(int which) {
 void ViewerApp::StartUpdateCheck(bool manual) {
     if (InterlockedCompareExchange(&updBusy_, 1, 0) != 0) {
         if (manual)
-            MessageBoxW(hwnd_, L"正在检查或下载更新，请稍候再看。", L"检查更新",
+            MessageBoxW(hwnd_, Tr(L"正在检查或下载更新，请稍候再看。"), Tr(L"检查更新"),
                         MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -5748,7 +5876,7 @@ void ViewerApp::StartUpdateDownload(bool silent) {
             err.clear();
             ok = Upd::DownloadMulti(url, path, pct, &err, nullptr, 12, true);
             if (!ok && attempt < 3) {
-                Upd::Log(L"ui: 下载失败（第 %d 次）%ls，续传重试", attempt, err.c_str());
+                Upd::Log(Tr(L"ui: 下载失败（第 %d 次）%ls，续传重试"), attempt, err.c_str());
                 Sleep(1500 * attempt);
             }
         }
@@ -5773,25 +5901,25 @@ void ViewerApp::ApplyUpdateNow(bool silent) {
         GetFileAttributesW(updPackage_.c_str()) == INVALID_FILE_ATTRIBUTES) {
         UpdClearPending();
         if (silent) {
-            Upd::Log(L"ui: 静默安装失败：安装包不见了");
+            Upd::Log(Tr(L"ui: 静默安装失败：安装包不见了"));
             return;
         }
         updState_ = 6;
-        updError_ = L"安装包不见了，请重新下载";
+        updError_ = Tr(L"安装包不见了，请重新下载");
         UpdLayout();
         Invalidate();
         return;
     }
     wchar_t target[MAX_PATH]{};
     GetModuleFileNameW(nullptr, target, MAX_PATH);
-    Upd::Log(L"ui: 安装 pkg=%ls installer=%d", updPackage_.c_str(), updInstaller_ ? 1 : 0);
+    Upd::Log(Tr(L"ui: 安装 pkg=%ls installer=%d"), updPackage_.c_str(), updInstaller_ ? 1 : 0);
     bool launched = updInstaller_ ? Upd::LaunchInstallerUpdate(updPackage_, target)
                                   : Upd::LaunchApply(updPackage_, target);
     if (!launched) {
-        Upd::Log(L"ui: 启动更新进程失败");
+        Upd::Log(Tr(L"ui: 启动更新进程失败"));
         if (silent) return;
         updState_ = 6;
-        updError_ = L"无法启动新版本，可到发布页手动下载";
+        updError_ = Tr(L"无法启动新版本，可到发布页手动下载");
         UpdLayout();
         Invalidate();
         return;

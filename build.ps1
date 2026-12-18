@@ -113,6 +113,7 @@ try {
     )
 
     $sources = @('main.cpp', 'app_core.cpp', 'app_paint.cpp', 'image_doc.cpp', 'qoi_decoder.cpp',
+                 'i18n.cpp',
                  'anim_decoder.cpp', 'exif_reader.cpp', 'image_ops.cpp', 'svg_renderer.cpp',
                  'psd_decoder.cpp', 'embedded_preview.cpp', 'exr_decoder.cpp', 'dxf_renderer.cpp',
                  'pdf_renderer.cpp', 'ps_renderer.cpp', 'cmyk_profile.cpp', 'updater.cpp', 'aiphoto_dl.cpp',

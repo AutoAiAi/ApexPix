@@ -178,7 +178,9 @@ enum {
     OPT_ABOUT_UPDATE = 460,
     OPT_ABOUT_SITE,
     OPT_ABOUT_GROUP,
-    OPT_ABOUT_AIPHOTO
+    OPT_ABOUT_AIPHOTO,
+    // 常规页顶部：界面语言
+    OPT_LANG = 470
 };
 
 // 设置里「格式关联」表支持的行数，和 app_core.cpp 里的 kAssocExts 保持一致
@@ -227,6 +229,7 @@ struct AppSettings {
     int slideInterval = 3;     // 1~120 秒
     int slideEffect = 0;       // 0 无 1 淡入淡出
     int slideBg = 0;           // 0 纯黑 1 深灰 2 白色
+    int lang = 0;              // 0 简体中文 1 English
 };
 
 struct Button {
@@ -357,7 +360,12 @@ private:
     void PrintPreviewLayout();           // 算纸面位置 / 重建预览图
     void PrintPreviewRebuild();
     void PrintPreviewReset();            // 重算总张数并夹紧当前页
-    void PrintCycleSetting(int opt);     // 0纸张 1方向 2边距 3缩放 4每张纸 5颜色 6范围
+    int PrintOptionCount(int opt) const;         // 下拉项数量（0纸张 1方向 2边距 3缩放 4每张纸 5颜色 6范围）
+    int PrintOptionCurrent(int opt) const;       // 当前选中项
+    const wchar_t* PrintOptionLabel(int opt, int idx) const;
+    RECT PrintDropRect(int opt) const;           // 下拉列表矩形
+    int PrintDropItemAt(int x, int y, int opt) const;
+    void PrintSetSetting(int opt, int val);      // 从下拉菜单选中 -1 关闭下拉
     void PrintPaperMm(float* wmm, float* hmm) const;
     int PrintNup() const;
     int PrintTotalSheets() const;
@@ -668,6 +676,7 @@ private:
     RECT rcPrintPaper_{}, rcPrintB1_{}, rcPrintB2_{}, rcPrintPrev_{}, rcPrintNext_{};
     RECT rcPrintPanel_{}, rcPrintOpt_[7]{};
     int printHover_ = 0, printPress_ = 0;
+    int printDrop_ = -1;                      // 当前展开的打印选项下拉列表
 
     // ---- 自动更新（GitHub Release，做法参考 AiPhoto）----
     void StartUpdateCheck(bool manual);   // 后台查最新版

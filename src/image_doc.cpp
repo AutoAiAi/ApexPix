@@ -1,4 +1,5 @@
 #include "image_doc.h"
+#include "i18n.h"
 
 #include "qoi_decoder.h"
 #include "svg_renderer.h"
@@ -508,7 +509,7 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
                 if (LoadRawRaster(key, vimg)) {
                     out = std::move(vimg);
                     if (pageCount) *pageCount = vec.pages;
-                    g_sceneNote = L"CorelDRAW 矢量出图";
+                    g_sceneNote = Tr(L"CorelDRAW 矢量出图");
                     return true;
                 }
                 int vpc = 0;
@@ -518,7 +519,7 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
                     SaveRawRaster(key, vimg);
                     out = std::move(vimg);
                     if (pageCount) *pageCount = (vpc > 0 ? vpc : vec.pages);
-                    g_sceneNote = L"CorelDRAW 矢量出图";
+                    g_sceneNote = Tr(L"CorelDRAW 矢量出图");
                     return true;
                 }
                 PdfClearPageBoxOverride();
@@ -541,7 +542,7 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
                 // 有 Bitmaps.dat 却一张都没解出来：照片在容器/PowerClip 里，
                 // SVG 那条路一样解不出，但文字排版至少是对的，仍然用这份。
                 if (hasBitmaps && CdrRasterCount() < 1)
-                    g_sceneNote = L"矢量版面（照片未能从文件里解出）";
+                    g_sceneNote = Tr(L"矢量版面（照片未能从文件里解出）");
                 return true;
             }
 
@@ -563,7 +564,7 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
                     } else {
                         out = std::move(svgImg);
                         if (pageCount) *pageCount = spc;
-                        g_sceneNote = L"CorelDRAW 矢量出图";
+                        g_sceneNote = Tr(L"CorelDRAW 矢量出图");
                         return true;
                     }
                 }
@@ -577,7 +578,7 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
                 out = std::move(hi);
                 std::wstring ext = used.substr(used.find_last_of(L'.') + 1);
                 for (auto& ch : ext) ch = (wchar_t)towupper(ch);
-                g_sceneNote = L"由同名 ." + ext + L" 提供高清画面";
+                g_sceneNote = Tr(L"由同名 .") + ext + Tr(L" 提供高清画面");
                 if (pageCount) *pageCount = 0;
                 return true;
             }
@@ -591,7 +592,7 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
             if (svgMissingImages && svgPending.w > 0) {
                 out = std::move(svgPending);
                 if (pageCount) *pageCount = svgPendingPages;
-                g_sceneNote = L"矢量版面（照片未能从文件里解出）";
+                g_sceneNote = Tr(L"矢量版面（照片未能从文件里解出）");
                 return true;
             }
 
@@ -600,13 +601,13 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
                 DIB32 preview;
                 if (DecodeCdrFastPreview(path, preview, maxDim) && preview.w > 0 && preview.h > 0) {
                     out = std::move(preview);
-                    g_sceneNote = L"预览级（新版 CorelDRAW 矢量未解析）";
+                    g_sceneNote = Tr(L"预览级（新版 CorelDRAW 矢量未解析）");
                 }
                 if (pageCount) *pageCount = pc;
                 return true;
             }
             if (DecodeCdrFastPreview(path, out, maxDim)) {
-                g_sceneNote = L"仅文件自带预览图";
+                g_sceneNote = Tr(L"仅文件自带预览图");
                 return true;
             }
             return false;

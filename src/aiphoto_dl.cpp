@@ -1,4 +1,5 @@
 #include "aiphoto_dl.h"
+#include "i18n.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -77,28 +78,28 @@ void StrokeRound(HDC dc, RECT r, int rad, COLORREF c) {
 void SetupButtons(AiUi* ui) {
     switch (ui->st) {
         case AI_PROMPT:
-            ui->b1 = L"现在下载";
-            ui->b2 = L"以后再说";
+            ui->b1 = Tr(L"现在下载");
+            ui->b2 = Tr(L"以后再说");
             ui->b1Primary = true;
             break;
         case AI_DOWN:
-            ui->b1 = L"取消";
-            ui->b2 = L"最小化";
+            ui->b1 = Tr(L"取消");
+            ui->b2 = Tr(L"最小化");
             ui->b1Primary = false;
             break;
         case AI_CANCEL:
-            ui->b1 = L"重新下载";
-            ui->b2 = L"关闭";
+            ui->b1 = Tr(L"重新下载");
+            ui->b2 = Tr(L"关闭");
             ui->b1Primary = true;
             break;
         case AI_OK:
-            ui->b1 = L"关闭";
-            ui->b2 = L"打开下载目录";
+            ui->b1 = Tr(L"关闭");
+            ui->b2 = Tr(L"打开下载目录");
             ui->b1Primary = true;
             break;
         default:
-            ui->b1 = L"重试";
-            ui->b2 = L"关闭";
+            ui->b1 = Tr(L"重试");
+            ui->b2 = Tr(L"关闭");
             ui->b1Primary = true;
             break;
     }
@@ -136,11 +137,11 @@ void Paint(AiUi* ui, HDC dc) {
     RECT rTitle{L, P(22), R, P(22) + P(34)};
     std::wstring title;
     switch (ui->st) {
-        case AI_PROMPT: title = L"用 AiPhoto 编辑"; break;
-        case AI_DOWN: title = L"正在下载 AiPhoto 安装包"; break;
-        case AI_OK: title = L"下载完成"; break;
-        case AI_CANCEL: title = L"已取消下载"; break;
-        default: title = L"下载失败"; break;
+        case AI_PROMPT: title = Tr(L"用 AiPhoto 编辑"); break;
+        case AI_DOWN: title = Tr(L"正在下载 AiPhoto 安装包"); break;
+        case AI_OK: title = Tr(L"下载完成"); break;
+        case AI_CANCEL: title = Tr(L"已取消下载"); break;
+        default: title = Tr(L"下载失败"); break;
     }
     TextIn(dc, title, rTitle, fTitle, RGB(31, 35, 41), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
@@ -148,11 +149,7 @@ void Paint(AiUi* ui, HDC dc) {
     switch (ui->st) {
         case AI_PROMPT: {
             std::wstring s =
-                L"没有检测到 AiPhoto —— 免费的 AI 人像修图软件，人像精修、证件照裁切、批量出图都能直接做。\n"
-                L"\n"
-                L"安装包约 125 MB，16 线程分块加速下载。装好后回到看图王点「编辑」，就能把当前这张图直接送过去。\n"
-                L"\n"
-                L"下载在独立窗口里运行：关闭看图王不会中断，也可以随时最小化到任务栏。";
+                Tr(L"没有检测到 AiPhoto —— 免费的 AI 人像修图软件，人像精修、证件照裁切、批量出图都能直接做。\n\n安装包约 125 MB，16 线程分块加速下载。装好后回到看图王点「编辑」，就能把当前这张图直接送过去。\n\n下载在独立窗口里运行：关闭看图王不会中断，也可以随时最小化到任务栏。");
             TextIn(dc, s, body, fBody, RGB(100, 106, 115), DT_LEFT | DT_TOP | DT_WORDBREAK);
             break;
         }
@@ -164,8 +161,8 @@ void Paint(AiUi* ui, HDC dc) {
 
             RECT l1{L, P(76), R, P(76) + P(26)};
             std::wstring line1 = total > 0
-                                     ? L"已下载 " + HumanMB(total * p / 100) + L" / " + HumanMB(total)
-                                     : L"正在连接下载服务器…";
+                                     ? Tr(L"已下载 ") + HumanMB(total * p / 100) + L" / " + HumanMB(total)
+                                     : Tr(L"正在连接下载服务器…");
             if (total > 0 && ui->speed > 1.0) {
                 wchar_t sp[64];
                 if (ui->speed >= 1048576.0)
@@ -177,9 +174,9 @@ void Paint(AiUi* ui, HDC dc) {
                 long long eta = (long long)(left / ui->speed);
                 if (eta > 0 && eta < 36000) {
                     if (eta >= 60)
-                        swprintf_s(sp, 64, L"  ·  剩 %lld 分 %lld 秒", eta / 60, eta % 60);
+                        swprintf_s(sp, 64, Tr(L"  ·  剩 %lld 分 %lld 秒"), eta / 60, eta % 60);
                     else
-                        swprintf_s(sp, 64, L"  ·  剩 %lld 秒", eta);
+                        swprintf_s(sp, 64, Tr(L"  ·  剩 %lld 秒"), eta);
                     line1 += sp;
                 }
             }
@@ -200,17 +197,17 @@ void Paint(AiUi* ui, HDC dc) {
             }
 
             RECT l2{L, P(134), R, P(134) + P(24)};
-            TextIn(dc, L"16 线程分块加速 · 关掉看图王不影响下载 · 可最小化到任务栏", l2, fSmall,
+            TextIn(dc, Tr(L"16 线程分块加速 · 关掉看图王不影响下载 · 可最小化到任务栏"), l2, fSmall,
                    RGB(140, 145, 152), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
             break;
         }
         case AI_OK: {
-            std::wstring s = L"安装器已经启动，按提示完成安装后，回到看图王点「编辑」即可。\n\n" + ui->path;
+            std::wstring s = Tr(L"安装器已经启动，按提示完成安装后，回到看图王点「编辑」即可。\n\n") + ui->path;
             TextIn(dc, s, body, fBody, RGB(100, 106, 115), DT_LEFT | DT_TOP | DT_WORDBREAK);
             break;
         }
         default: {
-            std::wstring s = ui->err.empty() ? L"下载没有完成，可以重试一次。" : ui->err;
+            std::wstring s = ui->err.empty() ? Tr(L"下载没有完成，可以重试一次。") : ui->err;
             TextIn(dc, s, body, fBody, RGB(100, 106, 115), DT_LEFT | DT_TOP | DT_WORDBREAK);
             break;
         }
@@ -249,7 +246,7 @@ void OnButton(AiUi* ui, int idx) {
         case AI_DOWN:
             if (idx == 1) {
                 InterlockedExchange(&ui->cancel, 1);
-                ui->b1 = L"正在取消…";
+                ui->b1 = Tr(L"正在取消…");
                 InvalidateRect(ui->hwnd, nullptr, FALSE);
             } else {
                 ShowWindow(ui->hwnd, SW_MINIMIZE);
@@ -288,7 +285,7 @@ void StartDownload(AiUi* ui) {
         auto pkg = Upd::FetchAiPhotoPkg();
         bool ok = false;
         if (!pkg.ok) {
-            ui->err = pkg.error.empty() ? L"没能取到安装包地址，请检查网络后重试。" : pkg.error;
+            ui->err = pkg.error.empty() ? Tr(L"没能取到安装包地址，请检查网络后重试。") : pkg.error;
         } else {
             std::wstring name = pkg.fileName.empty() ? L"AiPhoto-setup.exe" : pkg.fileName;
             if (name.size() < 4 || _wcsicmp(name.c_str() + name.size() - 4, L".exe") != 0)
@@ -302,19 +299,19 @@ void StartDownload(AiUi* ui) {
             if (ok && !pkg.sha256.empty()) {
                 std::wstring hex;
                 if (Upd::Sha256File(ui->path, &hex)) {
-                    Upd::Log(L"aiphoto: 实际 sha=%ls / 清单 sha=%ls", hex.c_str(),
+                    Upd::Log(Tr(L"aiphoto: 实际 sha=%ls / 清单 sha=%ls"), hex.c_str(),
                              pkg.sha256.c_str());
                     if (_wcsicmp(hex.c_str(), pkg.sha256.c_str()) != 0) {
                         // 清单里的摘要是旧包留下的（连 size 都对不上），
                         // 完整性靠「所有分块写满 + 总字节数一致」保证，这里只记日志
-                        Upd::Log(L"aiphoto: 清单摘要已过期，按分块完整性放行");
+                        Upd::Log(Tr(L"aiphoto: 清单摘要已过期，按分块完整性放行"));
                     }
                 }
             }
             if (ok) ui->runExe = ui->path;
         }
         bool cancelled = (!ok && InterlockedCompareExchange(&ui->cancel, 0, 0) != 0);
-        if (cancelled) ui->err = L"下载已停止，下次重新开始。";
+        if (cancelled) ui->err = Tr(L"下载已停止，下次重新开始。");
         ui->st = ok ? AI_OK : (cancelled ? AI_CANCEL : AI_FAIL);
         InterlockedExchange(&ui->running, 0);
         PostMessageW(h, WM_AI_DONE, ok ? 1 : 0, 0);
@@ -409,7 +406,7 @@ LRESULT CALLBACK AiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                                             SW_SHOWNORMAL);
                 if ((INT_PTR)r <= 32) {
                     ui->st = AI_FAIL;
-                    ui->err = L"安装包下好了，但启动安装器失败，可以用「打开下载目录」手动运行。";
+                    ui->err = Tr(L"安装包下好了，但启动安装器失败，可以用「打开下载目录」手动运行。");
                     SetupButtons(ui);
                     InvalidateRect(h, nullptr, FALSE);
                 }
@@ -465,7 +462,7 @@ int RunAiPhotoDownloader(bool promptFirst) {
     int ww = frame.right - frame.left, wh = frame.bottom - frame.top;
     int x = (sw - ww) / 2, y = (sh - wh) / 2;
 
-    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW, kCls, L"安装 AiPhoto",
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW, kCls, Tr(L"安装 AiPhoto"),
                              WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                              x, y, ww, wh, nullptr, nullptr, wc.hInstance, ui);
     if (!h) {

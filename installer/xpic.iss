@@ -38,11 +38,34 @@ AllowNoIcons=yes
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+chinesesimplified.TaskAssocGroup=文件关联：
+english.TaskAssocGroup=File association:
+chinesesimplified.TaskAssocDesc=将「3A 全能看图王」关联为图片/设计稿文档的默认打开程序（安装完成后会再次确认）
+english.TaskAssocDesc=Associate "3A 全能看图王" as the default app for images and design documents (you can confirm after setup)
+chinesesimplified.TaskThumbsGroup=资源管理器缩略图：
+english.TaskThumbsGroup=Explorer thumbnails:
+chinesesimplified.TaskThumbsDesc=启用资源管理器缩略图（PSD / PDF / CDR / AI 等格式）
+english.TaskThumbsDesc=Enable Explorer thumbnails (PSD / PDF / CDR / AI, etc.)
+chinesesimplified.TaskDesktopGroup=附加图标：
+english.TaskDesktopGroup=Additional icons:
+chinesesimplified.TaskDesktopDesc=创建桌面快捷方式
+english.TaskDesktopDesc=Create a desktop shortcut
+chinesesimplified.RegThumbStatus=正在注册资源管理器缩略图...
+english.RegThumbStatus=Registering Explorer thumbnails...
+chinesesimplified.LaunchApp=运行 3A 全能看图王
+english.LaunchApp=Launch 3A 全能看图王
+chinesesimplified.UninstallShortcut=卸载 3A 全能看图王
+english.UninstallShortcut=Uninstall 3A 全能看图王
+chinesesimplified.AssocPrompt=安装已完成。%n%n是否现在将「3A 全能看图王」设为图片与设计稿文档（JPG / PNG / PSD / PDF / AI / CDR 等 36 种格式）的默认打开程序？%n%n选择“否”不影响软件使用；之后可在软件设置中随时开启文件关联。
+english.AssocPrompt=Setup is complete.%n%nDo you want to set "3A 全能看图王" as the default app for 36 image and design document formats (JPG / PNG / PSD / PDF / AI / CDR, etc.)?%n%nChoosing No does not affect the app. You can enable file associations later in Settings.
 
 [Tasks]
-Name: "assoc"; Description: "将「3A 全能看图王」关联为图片/设计稿文档的默认打开程序（安装完成后会再次确认）"; GroupDescription: "文件关联："; Flags: checkedonce
-Name: "thumbs"; Description: "启用资源管理器缩略图（PSD / PDF / CDR / AI 等格式）"; GroupDescription: "资源管理器缩略图："; Flags: checkedonce
-Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加图标："; Flags: unchecked
+Name: "assoc"; Description: "{cm:TaskAssocDesc}"; GroupDescription: "{cm:TaskAssocGroup}"; Flags: checkedonce
+Name: "thumbs"; Description: "{cm:TaskThumbsDesc}"; GroupDescription: "{cm:TaskThumbsGroup}"; Flags: checkedonce
+Name: "desktopicon"; Description: "{cm:TaskDesktopDesc}"; GroupDescription: "{cm:TaskDesktopGroup}"; Flags: unchecked
 
 [Files]
 Source: "..\bin\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -50,13 +73,17 @@ Source: "..\bin\thumbprov.dll"; DestDir: "{app}"; Flags: ignoreversion restartre
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{group}\{cm:UninstallShortcut}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-thumbs"; Flags: runhidden; Tasks: thumbs; StatusMsg: "正在注册资源管理器缩略图..."
-Filename: "{app}\{#MyAppExeName}"; Description: "运行 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-thumbs"; Flags: runhidden; Tasks: thumbs; StatusMsg: "{cm:RegThumbStatus}"
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: IsSilentMode
+
+[Registry]
+Root: HKCU; Subkey: "Software\ApexPix"; ValueType: dword; ValueName: "Language"; ValueData: "0"; Check: IsChineseLang
+Root: HKCU; Subkey: "Software\ApexPix"; ValueType: dword; ValueName: "Language"; ValueData: "1"; Check: IsEnglishLang
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--unregister-thumbs"; Flags: runhidden; RunOnceId: "UnregisterThumbs"
@@ -75,6 +102,16 @@ var
 function IsSilentMode(): Boolean;
 begin
   Result := WizardSilent;
+end;
+
+function IsChineseLang(): Boolean;
+begin
+  Result := ActiveLanguage = 'chinesesimplified';
+end;
+
+function IsEnglishLang(): Boolean;
+begin
+  Result := ActiveLanguage = 'english';
 end;
 
 procedure InitAssocExts();
@@ -146,10 +183,7 @@ begin
   begin
     if WizardIsTaskSelected('assoc') then
     begin
-      Msg := '安装已完成。' + Chr(13) + Chr(10) + Chr(13) + Chr(10) +
-        '是否现在将「3A 全能看图王」设为图片与设计稿文档（JPG / PNG / PSD / PDF / AI / CDR 等 36 种格式）的默认打开程序？' +
-        Chr(13) + Chr(10) + Chr(13) + Chr(10) +
-        '选择“否”不影响软件使用；之后可在软件托盘中随时开启文件关联。';
+      Msg := CustomMessage('AssocPrompt');
       if WizardSilent or (MsgBox(Msg, mbConfirmation, MB_YESNO) = IDYES) then
         RegisterAssociations();
     end;

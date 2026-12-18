@@ -7,6 +7,7 @@
 //   ④ 用户点「立即更新」→ 启动新 exe 的 --apply-update 模式：等旧进程退出，
 //      覆盖旧 exe，再重新启动，然后本进程退出
 #include "updater.h"
+#include "i18n.h"
 
 #include <winhttp.h>
 #include <wincrypt.h>
@@ -336,14 +337,14 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& body, std::wstring* e
                      DWORD* statusOut) {
     Url u;
     if (!CrackUrl(url, u)) {
-        if (err) *err = L"地址格式不对";
+        if (err) *err = Tr(L"地址格式不对");
         return false;
     }
     HINTERNET ses = WinHttpOpen(L"ApexPix-Updater/1.0 (+https://github.com/AutoAiAi/ApexPix)",
                                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                 WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) {
-        if (err) *err = L"WinHTTP 初始化失败";
+        if (err) *err = Tr(L"WinHTTP 初始化失败");
         return false;
     }
     WinHttpSetTimeouts(ses, 8000, 8000, 12000, 20000);
@@ -376,20 +377,20 @@ bool HttpGetToBuffer(const std::wstring& url, std::string& body, std::wstring* e
                     while (WinHttpReadData(req, buf, sizeof(buf), &got) && got > 0)
                         body.append(buf, got);
                     ok = !body.empty();
-                    if (!ok && err) *err = L"服务器返回空内容";
+                    if (!ok && err) *err = Tr(L"服务器返回空内容");
                 } else if (err) {
                     wchar_t b[64];
                     wsprintfW(b, L"HTTP %lu", code);
                     *err = b;
                 }
             } else if (err) {
-                *err = L"网络请求失败";
+                *err = Tr(L"网络请求失败");
             }
             WinHttpCloseHandle(req);
         }
         WinHttpCloseHandle(con);
     } else if (err) {
-        *err = L"连不上服务器";
+        *err = Tr(L"连不上服务器");
     }
     WinHttpCloseHandle(ses);
     return ok;
@@ -429,23 +430,23 @@ Latest FetchLatest() {
         if (code == 404) {
             r.ok = true;
             r.noRelease = true;  // 仓库还没有发布过
-            Log(L"check: 404，仓库还没有 Release");
+            Log(Tr(L"check: 404，仓库还没有 Release"));
             return r;
         }
-        r.error = err.empty() ? L"检查更新失败" : err;
+        r.error = err.empty() ? Tr(L"检查更新失败") : err;
         if (code) {
             wchar_t b[32];
             wsprintfW(b, L" (HTTP %lu)", code);
             r.error += b;
         }
-        Log(L"check: 失败 %ls", r.error.c_str());
+        Log(Tr(L"check: 失败 %ls"), r.error.c_str());
         return r;
     }
 
     JVal root;
     JParser p(body);
     if (!p.parseValue(root) || root.t != JVal::OBJ) {
-        r.error = L"版本信息解析失败";
+        r.error = Tr(L"版本信息解析失败");
         return r;
     }
     r.ok = true;
@@ -456,7 +457,7 @@ Latest FetchLatest() {
     r.notes = root.str(L"body");
     CleanNotes(r.notes);
     if (r.version.empty()) {
-        r.error = L"发布里没有版本号";
+        r.error = Tr(L"发布里没有版本号");
         return r;
     }
 
@@ -510,14 +511,14 @@ Latest FetchLatest() {
         r.url = zipUrl;
         r.fileName = zipName;
     } else {
-        r.error = L"这次发布里没有 exe / zip 安装包";
+        r.error = Tr(L"这次发布里没有 exe / zip 安装包");
         return r;
     }
     // 版本号相同就是最新版，不再因为 Release 重传过安装包（资源更新时间变新）
     // 反复提示/下载更新；只有远端版本号更高才算有更新。
     const int vcmp = CompareVersion(r.version, CurrentVersion());
     r.hasUpdate = vcmp > 0;
-    Log(L"check: 最新=%ls 本机=%ls 有更新=%d(版本=%d) pkg=%ls", r.version.c_str(),
+    Log(Tr(L"check: 最新=%ls 本机=%ls 有更新=%d(版本=%d) pkg=%ls"), r.version.c_str(),
         CurrentVersion().c_str(), r.hasUpdate ? 1 : 0, vcmp, r.url.c_str());
     return r;
 }
@@ -590,14 +591,14 @@ bool Download(const std::wstring& url, const std::wstring& path, volatile LONG* 
               std::wstring* err) {
     Url u;
     if (!CrackUrl(url, u)) {
-        if (err) *err = L"下载地址格式不对";
+        if (err) *err = Tr(L"下载地址格式不对");
         return false;
     }
     Log(L"download: %ls -> %ls", url.c_str(), path.c_str());
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        if (err) *err = L"无法写入下载文件";
+        if (err) *err = Tr(L"无法写入下载文件");
         return false;
     }
 
@@ -639,7 +640,7 @@ bool Download(const std::wstring& url, const std::wstring& path, volatile LONG* 
                             DWORD wrote = 0;
                             if (!WriteFile(file, buf, got, &wrote, nullptr) || wrote != got) {
                                 ok = false;
-                                if (err) *err = L"写磁盘失败";
+                                if (err) *err = Tr(L"写磁盘失败");
                                 break;
                             }
                             done += got;
@@ -648,7 +649,7 @@ bool Download(const std::wstring& url, const std::wstring& path, volatile LONG* 
                         }
                         if (ok && total && done != total) {
                             ok = false;
-                            if (err) *err = L"下载不完整";
+                            if (err) *err = Tr(L"下载不完整");
                         }
                     } else if (err) {
                         wchar_t b[64];
@@ -656,19 +657,19 @@ bool Download(const std::wstring& url, const std::wstring& path, volatile LONG* 
                         *err = b;
                     }
                 } else if (err) {
-                    *err = L"下载请求失败";
+                    *err = Tr(L"下载请求失败");
                 }
                 WinHttpCloseHandle(req);
             }
             WinHttpCloseHandle(con);
         } else if (err) {
-            *err = L"连不上下载服务器";
+            *err = Tr(L"连不上下载服务器");
         }
         WinHttpCloseHandle(ses);
     }
     CloseHandle(file);
     if (!ok) {
-        Log(L"download: 失败 %ls", err ? err->c_str() : L"?");
+        Log(Tr(L"download: 失败 %ls"), err ? err->c_str() : L"?");
         DeleteFileW(path.c_str());
         return false;
     }
@@ -691,13 +692,13 @@ bool Download(const std::wstring& url, const std::wstring& path, volatile LONG* 
             }
             if (rd != 2 || pk[0] != 'P' || pk[1] != 'K') {
                 DeleteFileW(path.c_str());
-                if (err) *err = L"下载到的不是可执行文件";
+                if (err) *err = Tr(L"下载到的不是可执行文件");
                 return false;
             }
         }
     }
     if (pct) InterlockedExchange(pct, 100);
-    Log(L"download: 完成");
+    Log(Tr(L"download: 完成"));
     return true;
 }
 
@@ -713,7 +714,7 @@ bool ProbeRanges(const std::wstring& url, long long* total, bool* acceptRanges,
     *acceptRanges = false;
     Url u;
     if (!CrackUrl(url, u)) {
-        if (err) *err = L"下载地址格式不对";
+        if (err) *err = Tr(L"下载地址格式不对");
         return false;
     }
     HINTERNET ses = WinHttpOpen(L"ApexPix-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -746,7 +747,7 @@ bool ProbeRanges(const std::wstring& url, long long* total, bool* acceptRanges,
                                                 WINHTTP_HEADER_NAME_BY_INDEX, ct, &ctb,
                                                 WINHTTP_NO_HEADER_INDEX) &&
                             wcsstr(ct, L"text/html")) {
-                            if (err) *err = L"镜像返回网页";
+                            if (err) *err = Tr(L"镜像返回网页");
                             WinHttpCloseHandle(req);
                             WinHttpCloseHandle(con);
                             WinHttpCloseHandle(ses);
@@ -998,7 +999,7 @@ bool DownloadSingleResume(const std::wstring& url, const std::wstring& path,
                           volatile LONG* pct, std::wstring* err, volatile LONG* cancel) {
     Url u;
     if (!CrackUrl(url, u)) {
-        if (err) *err = L"下载地址格式不对";
+        if (err) *err = Tr(L"下载地址格式不对");
         return false;
     }
     const std::wstring part = path + L".part";
@@ -1020,7 +1021,7 @@ bool DownloadSingleResume(const std::wstring& url, const std::wstring& path,
         HINTERNET ses = WinHttpOpen(L"ApexPix-Dl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!ses) {
-            if (err) *err = L"无法初始化下载";
+            if (err) *err = Tr(L"无法初始化下载");
             return false;
         }
         WinHttpSetTimeouts(ses, 15000, 15000, 20000, 30000);
@@ -1081,7 +1082,7 @@ bool DownloadSingleResume(const std::wstring& url, const std::wstring& path,
                                                FILE_ATTRIBUTE_NORMAL, nullptr);
                         if (f == INVALID_HANDLE_VALUE) {
                             failed = true;
-                            if (err) *err = L"无法写入下载文件";
+                            if (err) *err = Tr(L"无法写入下载文件");
                         } else {
                             if (more) {
                                 LARGE_INTEGER off;
@@ -1103,7 +1104,7 @@ bool DownloadSingleResume(const std::wstring& url, const std::wstring& path,
                                 DWORD wrote = 0;
                                 if (!WriteFile(f, buf.data(), got, &wrote, nullptr) || wrote != got) {
                                     ioOk = false;
-                                    if (err) *err = L"写磁盘失败";
+                                    if (err) *err = Tr(L"写磁盘失败");
                                     break;
                                 }
                                 done += got;
@@ -1115,13 +1116,13 @@ bool DownloadSingleResume(const std::wstring& url, const std::wstring& path,
                             }
                             CloseHandle(f);
                             if (cancel && *cancel) {
-                                if (err) *err = L"已取消";
+                                if (err) *err = Tr(L"已取消");
                                 failed = true;
                             } else if (!ioOk) {
-                                if (!err || err->empty()) *err = L"下载中断，重试会从断点继续";
+                                if (!err || err->empty()) *err = Tr(L"下载中断，重试会从断点继续");
                                 failed = true;
                             } else if (total && done != total) {
-                                if (err) *err = L"下载不完整，重试会从断点继续";
+                                if (err) *err = Tr(L"下载不完整，重试会从断点继续");
                                 failed = true;
                             } else {
                                 finished = true;
@@ -1138,11 +1139,11 @@ bool DownloadSingleResume(const std::wstring& url, const std::wstring& path,
                 }
             } else {
                 failed = true;
-                if (err) *err = L"下载请求失败，重试会从断点继续";
+                if (err) *err = Tr(L"下载请求失败，重试会从断点继续");
             }
         } else {
             failed = true;
-            if (err) *err = L"连不上下载服务器";
+            if (err) *err = Tr(L"连不上下载服务器");
         }
         if (req) WinHttpCloseHandle(req);
         if (con) WinHttpCloseHandle(con);
@@ -1164,19 +1165,19 @@ bool DownloadSingleResume(const std::wstring& url, const std::wstring& path,
         if (!valid) {
             DeleteFileW(part.c_str());
             if (pct) InterlockedExchange(pct, 0);
-            if (err) *err = L"下载到的不是可执行文件";
+            if (err) *err = Tr(L"下载到的不是可执行文件");
             return false;
         }
         if (!MoveFileExW(part.c_str(), path.c_str(),
                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            if (err) *err = L"无法保存下载文件";
+            if (err) *err = Tr(L"无法保存下载文件");
             return false;
         }
         if (pct) InterlockedExchange(pct, 100);
-        Log(L"dl-single: 完成 -> %ls", path.c_str());
+        Log(Tr(L"dl-single: 完成 -> %ls"), path.c_str());
         return true;
     }
-    if (err) *err = L"续传位置无效";
+    if (err) *err = Tr(L"续传位置无效");
     return false;
 }
 
@@ -1251,8 +1252,8 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
         if (chosenTotal <= 0) chosenTotal = outs[i]->total;
     }
     if (chosenTotal <= 0) {
-        Log(L"dl-multi: 20 秒内所有源都无响应（探测 %zu 个），稍后重试", cands.size());
-        if (err && err->empty()) *err = L"连接更新服务器超时";
+        Log(Tr(L"dl-multi: 20 秒内所有源都无响应（探测 %zu 个），稍后重试"), cands.size());
+        if (err && err->empty()) *err = Tr(L"连接更新服务器超时");
         return false;
     }
     total = chosenTotal;
@@ -1272,9 +1273,9 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
     ranges = haveRanges;
     if (live.size() > 1) {
         // 直链和镜像一起用：哪条快、哪条没被限流就自动多给任务
-        Log(L"dl-multi: 多源并行（%zu 个可用源，直链大小一致）", live.size());
+        Log(Tr(L"dl-multi: 多源并行（%zu 个可用源，直链大小一致）"), live.size());
     }
-    Log(L"dl-multi: url=%ls total=%lld ranges=%d threads=%d 候选=%zu 可用=%zu",
+    Log(Tr(L"dl-multi: url=%ls total=%lld ranges=%d threads=%d 候选=%zu 可用=%zu"),
         useUrl.c_str(), total, ranges ? 1 : 0, threads, cands.size(), live.size());
     // 太小或者不分段：顺序流，同样落 .part，断了从已有字节续传
     if (!ranges || total < (1LL << 20) || threads < 2)
@@ -1323,7 +1324,7 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
             if (nf == INVALID_HANDLE_VALUE) {
-                if (err) *err = L"无法写入下载文件";
+                if (err) *err = Tr(L"无法写入下载文件");
                 return false;
             }
             LARGE_INTEGER sz;
@@ -1343,7 +1344,7 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
         resumedBytes += g;
     }
     if (resumedBytes > 0) {
-        Log(L"dl-multi: 断点续传，已有 %lld/%lld 字节（%lld%%）", resumedBytes, total,
+        Log(Tr(L"dl-multi: 断点续传，已有 %lld/%lld 字节（%lld%%）"), resumedBytes, total,
             total ? resumedBytes * 100 / total : 0);
         if (pct) InterlockedExchange(pct, total ? (LONG)(resumedBytes * 100 / total) : 0);
     } else if (pct) {
@@ -1353,7 +1354,7 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
     std::vector<Url> srcUrls(live.size());
     for (size_t sidx = 0; sidx < live.size(); ++sidx) {
         if (!CrackUrl(live[sidx], srcUrls[sidx])) {
-            if (err) *err = L"下载地址解析失败";
+            if (err) *err = Tr(L"下载地址解析失败");
             return false;
         }
     }
@@ -1477,7 +1478,7 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
                             if (c <= 12) qd.push_back(idx);
                         }
                         if (c > 12) {
-                            Log(L"dl-multi: 块 %zu 本轮放弃（重试 %d 次），已下部分保留", idx, c);
+                            Log(Tr(L"dl-multi: 块 %zu 本轮放弃（重试 %d 次），已下部分保留"), idx, c);
                             remaining.fetch_sub(1);
                         }
                     }
@@ -1520,11 +1521,11 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
                     lastClear = now;
                     for (size_t si = 0; si < live.size(); ++si)
                         InterlockedExchange64((volatile LONG64*)&banUntil[si], 0);
-                    Log(L"dl-multi: 卡了 %lu 秒，清空源冷却重试", idle / 1000);
+                    Log(Tr(L"dl-multi: 卡了 %lu 秒，清空源冷却重试"), idle / 1000);
                 }
                 // 45 秒没有新字节：保留 .part 和进度退出本轮，外层重试会接着下
                 if (idle > 20000) {
-                    Log(L"dl-multi: 20 秒没有新数据，保留进度退出本轮");
+                    Log(Tr(L"dl-multi: 20 秒没有新数据，保留进度退出本轮"));
                     InterlockedExchange(&abortNow, 1);
                     break;
                 }
@@ -1539,8 +1540,8 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
     SaveDlState(statePath, sh, gotChunk);
 
     if (cancel && *cancel) {
-        if (err) *err = L"已取消";
-        Log(L"dl-multi: 已取消，保留 .part 进度");
+        if (err) *err = Tr(L"已取消");
+        Log(Tr(L"dl-multi: 已取消，保留 .part 进度"));
         return false;
     }
     bool allFull = true;
@@ -1553,15 +1554,15 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
         }
     }
     if (!allFull) {
-        Log(L"dl-multi: 本轮未完成 got=%lld/%lld，保留 .part 与进度", (long long)done, total);
-        if (err) *err = L"下载中断，已保留进度，重试会继续";
+        Log(Tr(L"dl-multi: 本轮未完成 got=%lld/%lld，保留 .part 与进度"), (long long)done, total);
+        if (err) *err = Tr(L"下载中断，已保留进度，重试会继续");
         return false;
     }
     if (pct) InterlockedExchange(pct, 100);
 
     for (size_t sidx = 0; sidx < live.size(); ++sidx)
-        Log(L"dl-multi: %ls 贡献 %lld 字节",
-            live[sidx].find(L"ghfast.top") != std::wstring::npos ? L"ghfast" : L"直链",
+        Log(Tr(L"dl-multi: %ls 贡献 %lld 字节"),
+            live[sidx].find(L"ghfast.top") != std::wstring::npos ? L"ghfast" : Tr(L"直链"),
             (long long)srcBytes[sidx]);
     {
         HANDLE vf = CreateFileW(partPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -1579,23 +1580,23 @@ bool DownloadMulti(const std::wstring& url, const std::wstring& path, volatile L
                       fsz.QuadPart == total;
         if (sf != INVALID_HANDLE_VALUE) CloseHandle(sf);
         if (!valid || !sizeOk) {
-            Log(L"dl-multi: 校验失败 valid=%d size=%lld/%lld", valid ? 1 : 0,
+            Log(Tr(L"dl-multi: 校验失败 valid=%d size=%lld/%lld"), valid ? 1 : 0,
                 (long long)fsz.QuadPart, total);
             DeleteFileW(partPath.c_str());
             DeleteFileW(statePath.c_str());
-            if (err) *err = L"下载文件校验失败";
+            if (err) *err = Tr(L"下载文件校验失败");
             if (pct) InterlockedExchange(pct, 0);
             return false;
         }
     }
     if (!MoveFileExW(partPath.c_str(), path.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        if (err) *err = L"无法保存下载文件";
-        Log(L"dl-multi: 保存失败 %ls -> %ls", partPath.c_str(), path.c_str());
+        if (err) *err = Tr(L"无法保存下载文件");
+        Log(Tr(L"dl-multi: 保存失败 %ls -> %ls"), partPath.c_str(), path.c_str());
         return false;
     }
     DeleteFileW(statePath.c_str());
-    Log(L"dl-multi: 完成 %lld 字节", total);
+    Log(Tr(L"dl-multi: 完成 %lld 字节"), total);
     return true;
 }
 
@@ -1655,13 +1656,13 @@ AiPhotoPkg PkgFromReleaseJson(const std::string& body, long long manifestSize) {
     JVal root;
     JParser jp(body);
     if (!jp.parseValue(root) || root.t != JVal::OBJ) {
-        p.error = L"版本信息解析失败";
+        p.error = Tr(L"版本信息解析失败");
         return p;
     }
     p.version = NormalizeVersion(root.str(L"tag_name"));
     const JVal* assets = root.get(L"assets");
     if (!assets || assets->t != JVal::ARR) {
-        p.error = L"发布里没有安装包";
+        p.error = Tr(L"发布里没有安装包");
         return p;
     }
     for (const auto& a : assets->arr) {
@@ -1679,7 +1680,7 @@ AiPhotoPkg PkgFromReleaseJson(const std::string& body, long long manifestSize) {
         p.ok = true;
         return p;
     }
-    p.error = L"发布里没有 .exe 安装包";
+    p.error = Tr(L"发布里没有 .exe 安装包");
     return p;
 }
 
@@ -1704,7 +1705,7 @@ AiPhotoPkg FetchAiPhotoPkg() {
             if (sz && sz->t == JVal::NUM) p.size = (long long)sz->num;
             if (!p.url.empty()) {
                 p.ok = true;
-                Log(L"aiphoto: 清单 %ls -> %ls", manifest.c_str(), p.url.c_str());
+                Log(Tr(L"aiphoto: 清单 %ls -> %ls"), manifest.c_str(), p.url.c_str());
                 return p;
             }
         }
@@ -1716,7 +1717,7 @@ AiPhotoPkg FetchAiPhotoPkg() {
     std::wstring err;
     DWORD code = 0;
     if (!HttpGetToBuffer(api, body, &err, &code)) {
-        p.error = err.empty() ? L"查不到 AiPhoto 安装包" : err;
+        p.error = err.empty() ? Tr(L"查不到 AiPhoto 安装包") : err;
         return p;
     }
     return PkgFromReleaseJson(body, 0);
@@ -1771,7 +1772,7 @@ bool ExtractZip(const std::wstring& zip, const std::wstring& dir, std::wstring* 
     buf.push_back(0);
     if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
                         nullptr, &si, &pi)) {
-        if (err) *err = L"解压失败（起不了 PowerShell）";
+        if (err) *err = Tr(L"解压失败（起不了 PowerShell）");
         return false;
     }
     WaitForSingleObject(pi.hProcess, 60000);
@@ -1781,7 +1782,7 @@ bool ExtractZip(const std::wstring& zip, const std::wstring& dir, std::wstring* 
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW((dir + L"\\*.exe").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) {
-        if (err) *err = L"压缩包里没有 exe";
+        if (err) *err = Tr(L"压缩包里没有 exe");
         return false;
     }
     *exeOut = dir + L"\\" + fd.cFileName;
@@ -1798,7 +1799,7 @@ bool LaunchApply(const std::wstring& newExe, const std::wstring& targetExe) {
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
         return false;
-    Log(L"apply: 已启动更新进程 cmd=%ls", cmd);
+    Log(Tr(L"apply: 已启动更新进程 cmd=%ls"), cmd);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
@@ -1823,7 +1824,7 @@ bool LaunchInstallerUpdate(const std::wstring& setupExe, const std::wstring& tar
     if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
                         &pi))
         return false;
-    Log(L"apply-installer: 已启动安装包 cmd=%ls", cmd.c_str());
+    Log(Tr(L"apply-installer: 已启动安装包 cmd=%ls"), cmd.c_str());
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
@@ -1861,7 +1862,7 @@ int RunApplyUpdate(const std::wstring& args) {
 
     std::wstring target = a[0];
     DWORD pid = (DWORD)_wtoi(a[1].c_str());
-    Log(L"apply-run: 目标=%ls 等旧进程=%lu", target.c_str(), (unsigned long)pid);
+    Log(Tr(L"apply-run: 目标=%ls 等旧进程=%lu"), target.c_str(), (unsigned long)pid);
     HANDLE old = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (old) {
         WaitForSingleObject(old, 60000);
@@ -1877,7 +1878,7 @@ int RunApplyUpdate(const std::wstring& args) {
         ok = CopyOver(self, target);
         if (!ok) Sleep(700);
     }
-    Log(L"apply-run: 覆盖=%d", ok ? 1 : 0);
+    Log(Tr(L"apply-run: 覆盖=%d"), ok ? 1 : 0);
     if (ok) {
         // 装好了就清掉待装标记，避免新版本启动后又弹一次「已就绪」
         DeleteFileW(PendingFile().c_str());
@@ -1889,12 +1890,12 @@ int RunApplyUpdate(const std::wstring& args) {
         buf.push_back(0);
         if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
                            &pi)) {
-            Log(L"apply-run: 已重启 %ls", target.c_str());
+            Log(Tr(L"apply-run: 已重启 %ls"), target.c_str());
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
     } else {
-        Log(L"apply-run: 覆盖失败");
+        Log(Tr(L"apply-run: 覆盖失败"));
     }
     return ok ? 0 : 1;
 }

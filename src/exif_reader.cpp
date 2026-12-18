@@ -1,4 +1,5 @@
 #include "exif_reader.h"
+#include "i18n.h"
 
 #include <windows.h>
 #include <wincodec.h>
@@ -186,21 +187,21 @@ std::vector<ExifEntry> ReadExif(const std::wstring& path) {
         else
             camera += L" " + model;
     }
-    add(L"相机", camera);
+    add(Tr(L"相机"), camera);
 
-    add(L"镜头", GetStr(r, L"/app1/ifd/exif/{ushort=42036}"));
+    add(Tr(L"镜头"), GetStr(r, L"/app1/ifd/exif/{ushort=42036}"));
 
     double d = 0;
     if (GetNum(r, L"/app1/ifd/exif/{ushort=33437}", d) && d > 0)
-        add(L"光圈", L"f/" + Num(d, 1));
+        add(Tr(L"光圈"), L"f/" + Num(d, 1));
 
     if (GetNum(r, L"/app1/ifd/exif/{ushort=33434}", d) && d > 0) {
         std::wstring s;
         if (d >= 1.0)
-            s = Num(d, 1) + L" 秒";
+            s = Num(d, 1) + Tr(L" 秒");
         else if (d > 0)
-            s = L"1/" + Num(1.0 / d, 0) + L" 秒";
-        add(L"快门", s);
+            s = L"1/" + Num(1.0 / d, 0) + Tr(L" 秒");
+        add(Tr(L"快门"), s);
     }
 
     if (GetNum(r, L"/app1/ifd/exif/{ushort=34855}", d) && d > 0)
@@ -210,19 +211,19 @@ std::vector<ExifEntry> ReadExif(const std::wstring& path) {
         std::wstring s = Num(d, 1) + L" mm";
         double mm35 = 0;
         if (GetNum(r, L"/app1/ifd/exif/{ushort=41989}", mm35) && mm35 > 0)
-            s += L"（等效 " + Num(mm35, 0) + L" mm）";
-        add(L"焦距", s);
+            s += Tr(L"（等效 ") + Num(mm35, 0) + L" mm）";
+        add(Tr(L"焦距"), s);
     }
 
     if (GetNum(r, L"/app1/ifd/exif/{ushort=37380}", d))
-        add(L"曝光补偿", (d > 0 ? L"+" : L"") + Num(d, 1) + L" EV");
+        add(Tr(L"曝光补偿"), (d > 0 ? L"+" : L"") + Num(d, 1) + L" EV");
 
-    add(L"拍摄时间", GetStr(r, L"/app1/ifd/exif/{ushort=36867}"));
-    add(L"数字化时间", GetStr(r, L"/app1/ifd/exif/{ushort=36868}"));
-    add(L"修改时间", GetStr(r, L"/app1/ifd/{ushort=306}"));
-    add(L"作者", GetStr(r, L"/app1/ifd/{ushort=315}"));
-    add(L"版权", GetStr(r, L"/app1/ifd/{ushort=33432}"));
-    add(L"软件", GetStr(r, L"/app1/ifd/{ushort=305}"));
+    add(Tr(L"拍摄时间"), GetStr(r, L"/app1/ifd/exif/{ushort=36867}"));
+    add(Tr(L"数字化时间"), GetStr(r, L"/app1/ifd/exif/{ushort=36868}"));
+    add(Tr(L"修改时间"), GetStr(r, L"/app1/ifd/{ushort=306}"));
+    add(Tr(L"作者"), GetStr(r, L"/app1/ifd/{ushort=315}"));
+    add(Tr(L"版权"), GetStr(r, L"/app1/ifd/{ushort=33432}"));
+    add(Tr(L"软件"), GetStr(r, L"/app1/ifd/{ushort=305}"));
 
     // GPS 经纬度
     {
@@ -253,8 +254,8 @@ std::vector<ExifEntry> ReadExif(const std::wstring& path) {
             PropVariantClear(&v);
             return out;
         };
-        add(L"GPS 纬度", gpsCoord(L"/app1/ifd/gps/{ushort=1}", L"/app1/ifd/gps/{ushort=2}"));
-        add(L"GPS 经度", gpsCoord(L"/app1/ifd/gps/{ushort=3}", L"/app1/ifd/gps/{ushort=4}"));
+        add(Tr(L"GPS 纬度"), gpsCoord(L"/app1/ifd/gps/{ushort=1}", L"/app1/ifd/gps/{ushort=2}"));
+        add(Tr(L"GPS 经度"), gpsCoord(L"/app1/ifd/gps/{ushort=3}", L"/app1/ifd/gps/{ushort=4}"));
     }
 
     r->Release();
