@@ -5,8 +5,8 @@
 #include <string>
 #include <vector>
 
-#define XPIC_VERSION L"1.0.3"
-#define XPIC_VERSION_ANSI "1.0.3.0"
+#define XPIC_VERSION L"1.0.4"
+#define XPIC_VERSION_ANSI "1.0.4.0"
 
 namespace Upd {
 

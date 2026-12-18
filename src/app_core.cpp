@@ -1623,6 +1623,43 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             Upd::Log(Tr(L"ui: 检查结果 ok=%d 新版本=%d ver=%ls manual=%d"), r->ok ? 1 : 0,
                      r->hasUpdate ? 1 : 0, r->version.c_str(), updManual_ ? 1 : 0);
             const bool manual = updManual_;
+            // 启动时恢复了上次下载的安装包：先和远端最新版本对比，绝不装旧包
+            if (updPending_) {
+                if (!r->ok) {
+                    if (!updPackage_.empty() &&
+                        GetFileAttributesW(updPackage_.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        updPending_ = false;
+                        updTries_ = 1;
+                        UpdSavePending();
+                        delete r;
+                        PostMessageW(hwnd_, WM_APP + 42, 0, 0);  // 离线时安装包仍可用
+                        return 0;
+                    }
+                    UpdClearPending();
+                    updPending_ = false;
+                } else if (!r->noRelease && r->hasUpdate &&
+                           Upd::CompareVersion(updVersion_, r->version) == 0) {
+                    // 已下载的正好是最新版本：直接静默安装
+                    updPending_ = false;
+                    updTries_ = 1;
+                    UpdSavePending();
+                    delete r;
+                    PostMessageW(hwnd_, WM_APP + 42, 0, 0);
+                    return 0;
+                } else {
+                    // 远端已有更新版本（或当前已是最新）：丢弃旧包，直接下载最新版
+                    std::wstring oldPkg = updPackage_;
+                    if (!oldPkg.empty() && oldPkg.find(L"://") == std::wstring::npos)
+                        DeleteFileW(oldPkg.c_str());
+                    UpdClearPending();
+                    updPending_ = false;
+                    updVersion_.clear();
+                    updPackage_.clear();
+                    updFileName_.clear();
+                    updInstaller_ = false;
+                    updTries_ = 0;
+                }
+            }
             if (!r->ok) {
                 if (manual) {
                     updState_ = 6;
@@ -5962,19 +5999,14 @@ void ViewerApp::UpdLoadPending() {
     if (!pkg.empty() && pkg.find(L':') == std::wstring::npos)  // 存的是文件名
         pkg = Upd::UpdatesDir() + L"\\" + pkg;
     if (!ver[0] || pkg.empty() || GetFileAttributesW(pkg.c_str()) == INVALID_FILE_ATTRIBUTES ||
-        Upd::CompareVersion(ver, XPIC_VERSION) < 0) {
+        Upd::CompareVersion(ver, XPIC_VERSION) <= 0 || tries > 0) {
         UpdClearPending();
+        DeleteFileW(pkg.c_str());
         return;
     }
     updVersion_ = ver;
     updPackage_ = pkg;
     updInstaller_ = GetPrivateProfileIntW(L"Pending", L"Install", 0, ini.c_str()) != 0;
-    updTries_ = tries;
-    if (tries == 0) {
-        updTries_ = 1;
-        UpdSavePending();
-        PostMessageW(hwnd_, WM_APP + 42, 0, 0);  // 静默装一次；失败就静静等下个版本
-    } else {
-        updState_ = 0;  // 后台更新：装过一次没成就不再打扰，菜单里仍可手动检查
-    }
+    updTries_ = 0;
+    updPending_ = true;  // 先等更新检查拿到最新版本；若已有更新版则丢弃旧包直接下最新版
 }
