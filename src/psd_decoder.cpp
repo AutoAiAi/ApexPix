@@ -234,12 +234,9 @@ bool DecodePsdFile(const std::wstring& path, DIB32& out, int maxDim) {
                 uint32_t cnt = counts[(size_t)c * h + y];
                 if (pos + cnt > r.n) return false;
                 uint8_t* dst = raw.data() + (size_t)c * planeBytes + (size_t)y * rowBytes;
-                if (cnt == rowBytes && depth >= 8) {
-                    // 部分写出器直接存原始行
-                    memcpy(dst, r.p + pos, rowBytes);
-                } else {
-                    UnpackBits(r.p + pos, cnt, dst, rowBytes);
-                }
+                // PackBits 压缩行的长度可能恰好等于行宽（例如首字节是控制码），
+                // 不能按原始行直接 memcpy，必须始终解压。
+                UnpackBits(r.p + pos, cnt, dst, rowBytes);
                 pos += cnt;
             }
         }
