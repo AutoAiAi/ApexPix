@@ -5650,7 +5650,9 @@ void ViewerApp::UpdLayout() {
     if (updState_ == 0 || W_ <= 0 || H_ <= 0) return;
 
     int cw = S(470);
-    int ch = (updState_ == 2 && !updNotes_.empty()) ? S(158) : (updState_ == 6 ? S(132) : S(116));
+    int ch = (updState_ == 2 && !updNotes_.empty())
+                 ? S(158)
+                 : (updState_ == 3 || updState_ == 6 ? S(132) : S(116));
     int x = (W_ - cw) / 2;
     int y = H_ - S(56) - S(18) - ch;
     if (y < S(64)) y = S(64);
