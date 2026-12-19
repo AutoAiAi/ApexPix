@@ -1309,7 +1309,7 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
       fprintf(stderr, "[orphan] close level=%u spnd=%u stack=%lu queue=%lu direct=%d\n", level,
               m_spnd, (unsigned long)m_fillOutputElementsStack.size(),
               (unsigned long)m_fillOutputElementsQueue.size(), (int)m_ps.m_clptDirect);
-    if (m_ps.m_clptDirect && !m_ps.m_clptDryRun && m_fillBigImage == 1 && !getenv("CDR_ORPHAN_DIRECT_OFF") &&
+    if (m_ps.m_clptDirect && !m_ps.m_clptDryRun && (m_fillBigImage == 1 || !getenv("CDR_ORPHAN_NOFLUSH")) && !getenv("CDR_ORPHAN_DIRECT_OFF") &&
         (!m_fillOutputElementsStack.empty() || !m_fillOutputElementsQueue.empty()))
     {
       // 直接绘制模式下，不属于任何 PowerClip 段的流内容（例如刘萍展架左栏顶部

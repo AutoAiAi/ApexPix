@@ -273,7 +273,12 @@ void libcdr::CDRStylesCollector::collectText(unsigned textId, unsigned styleId, 
       if (!tmpTextData.empty())
       {
         if (tmpCharDescription & 0x01)
-          appendCharacters(text, tmpTextData);
+        {
+          if (m_fileVersion >= 700)
+            appendCharactersUTF16(text, tmpTextData);
+          else
+            appendCharacters(text, tmpTextData);
+        }
         else
           appendCharacters(text, tmpTextData, tmpCharStyle.m_charSet);
       }
@@ -290,7 +295,12 @@ void libcdr::CDRStylesCollector::collectText(unsigned textId, unsigned styleId, 
   if (!tmpTextData.empty())
   {
     if (tmpCharDescription & 0x01)
-      appendCharacters(text, tmpTextData);
+    {
+      if (m_fileVersion >= 700)
+        appendCharactersUTF16(text, tmpTextData);
+      else
+        appendCharacters(text, tmpTextData);
+    }
     else
       appendCharacters(text, tmpTextData, tmpCharStyle.m_charSet);
   }

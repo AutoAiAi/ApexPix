@@ -96,6 +96,9 @@ public:
   virtual void collectVect(unsigned level) = 0;
   // 解析器在进入 clpt 列表前置位，收集器据此知道这段内容属于 PowerClip
   bool m_pendingClpt = false;
+  // 当前文件的 CDR 版本号（如 500/600/2300），由解析器读取文件头时写入；
+  // 文本解码据此判断能否套用老版 CDR 5/6 的 GBK 双字节启发式
+  unsigned m_fileVersion = 0;
   virtual void collectOtherList() = 0;
   virtual void collectPath(const CDRPath &path) = 0;
   virtual void collectLevel(unsigned level) = 0;

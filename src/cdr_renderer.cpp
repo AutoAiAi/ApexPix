@@ -612,6 +612,7 @@ Bitmap* KeyFlatSurround(Bitmap* src)
 
     const BYTE* c = at(0, 0);
     if (PxSat(c) > 24) return nullptr;            // 角落必须是中性色（灰/黑/白）
+    if (c[0] >= 245 && c[1] >= 245 && c[2] >= 245) return nullptr; // 纯白底（二维码等）不抠
     const int tol = 10;
     auto same = [&](const BYTE* p) {
         return abs((int)p[0] - (int)c[0]) <= tol &&
@@ -780,8 +781,13 @@ Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
         }
     }
     if (Bitmap* dib = DecodeDib32Alpha(b)) return dib;
-    Bitmap* img = DecodeImageBytes(b);
-    if (!img && CdrBmpAlphaAllZero(b) && _wgetenv(L"CDR_BMP32_OPAQUE"))
+    // 32 位 BI_RGB 的第四字节本来就是“未使用”。Corel 存文件时把它填 0，
+    // GDI+ 按 alpha=0 解出来会整张透明；按 BI_RGB 语义直接当不透明图解码。
+    const bool alphaAllZero = CdrBmpAlphaAllZero(b);
+    Bitmap* img = nullptr;
+    if (alphaAllZero) img = DecodeBmp32Opaque(b);
+    if (!img) img = DecodeImageBytes(b);
+    if (!img && alphaAllZero && _wgetenv(L"CDR_BMP32_OPAQUE"))
         img = DecodeBmp32Opaque(b);
     if (!img) {
         // libcdr 把 PowerClip / 无容器框的矢量内容转成内联 SVG 再当图片交过来。
@@ -814,10 +820,13 @@ Bitmap* DecodeCdrImage(const std::vector<BYTE>& b)
         }
         double zeroFrac = n ? (double)zeros / (double)n : 0.0;
         double opaqueFrac = n ? (double)opaque / (double)n : 0.0;
+        // 成片全透明（抠图）必须同时有可观的不透明前景；否则只是一张整体偏暗的
+        // 普通位图（二维码.cdr 的 8bpp 数据就是这种），套上去整张图会变幽灵。
+        const bool realMask = (zeroFrac > 0.02 && opaqueFrac >= 0.01) || opaqueFrac > 0.90;
         if (_wgetenv(L"CDR_DEBUG_MASK"))
-            fprintf(stderr, "cdr-mask %ux%u zero=%.1f%% opaque=%.1f%%\n", w, h,
-                    zeroFrac * 100, opaqueFrac * 100);
-        if (zeroFrac > 0.02 || opaqueFrac > 0.90) {
+            fprintf(stderr, "cdr-mask %ux%u zero=%.1f%% opaque=%.1f%% use=%d\n", w, h,
+                    zeroFrac * 100, opaqueFrac * 100, realMask ? 1 : 0);
+        if (realMask) {
             Bitmap* comp = ApplyAlphaPlane(img, *plane);
             if (comp) {
                 delete img;
@@ -5364,6 +5373,12 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
             RectF probeSlot{};
             if (findWhiteSlot(ib, f.get(), probeSlot)) continue;
             const Fig* sameBoxShape = findClipShape(ib);
+            // 与图同框的实心形状是图自己的背景卡片（比如二维码的白色底板），
+            // 候选框若整个落在它里面，就只是卡片上的装饰/占位，不是嵌入裁剪框。
+            RectF cardBg{};
+            const bool hasCardBg = sameBoxShape && sameBoxShape->st.fill != 0 &&
+                                   sameBoxShape->path.GetBounds(&cardBg) == Ok &&
+                                   cardBg.Width > 0 && cardBg.Height > 0;
             const float icx = ib.X + ib.Width * 0.5f;
             const float icy = ib.Y + ib.Height * 0.5f;
             const Fig* bestFrame = nullptr;
@@ -5378,6 +5393,10 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                 RectF bb;
                 if (s->path.GetBounds(&bb) != Ok || bb.Width <= 0 || bb.Height <= 0) continue;
                 if (sameRect(bb, ib)) continue;               // 与图同框的 libcdr 拆件，不是真框
+                if (hasCardBg && bb.X >= cardBg.X - etol && bb.Y >= cardBg.Y - etol &&
+                    bb.X + bb.Width <= cardBg.X + cardBg.Width + etol &&
+                    bb.Y + bb.Height <= cardBg.Y + cardBg.Height + etol)
+                    continue;                                 // 落在图自带背景卡片里，不是裁剪框
                 const double fa = (double)bb.Width * bb.Height;
                 if (fa < ia * 0.15 || fa > ia * 2.5) continue; // 太大是底板/卡片，太小是零件
                 if (icx < bb.X - etol || icx > bb.X + bb.Width + etol ||

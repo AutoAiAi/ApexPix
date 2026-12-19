@@ -92,6 +92,8 @@ void writeU16(librevenge::RVNGBinaryData &buffer, const int value);
 void writeU32(librevenge::RVNGBinaryData &buffer, const int value);
 void appendCharacters(librevenge::RVNGString &text, std::vector<unsigned char> characters, unsigned short charset);
 void appendCharacters(librevenge::RVNGString &text, std::vector<unsigned char> characters);
+// 明确按 UTF-16LE 解码（现代 CDR 带 0x01 标记的文本），不走 GBK 启发式
+void appendCharactersUTF16(librevenge::RVNGString &text, std::vector<unsigned char> characters);
 void appendUTF8Characters(librevenge::RVNGString &text, std::vector<unsigned char> characters);
 
 #ifdef DEBUG

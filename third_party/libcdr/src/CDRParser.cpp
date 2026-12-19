@@ -772,6 +772,7 @@ bool libcdr::CDRParser::parseRecord(librevenge::RVNGInputStream *input, const st
       else if ((listType & 0xffffff) == CDR_FOURCC_CDR || (listType & 0xffffff) == CDR_FOURCC_cdr)
       {
         m_version = getCDRVersion((unsigned char)((listType & 0xff000000) >> 24));
+        m_collector->m_fileVersion = m_version;
         if (m_version < 600)
           m_precision = libcdr::PRECISION_16BIT;
         else
@@ -2602,6 +2603,7 @@ void libcdr::CDRParser::readVersion(librevenge::RVNGInputStream *input, unsigned
   if (!_redirectX6Chunk(&input, length))
     throw GenericException();
   m_version = readU16(input);
+  m_collector->m_fileVersion = m_version;
   if (m_version < 600)
     m_precision = libcdr::PRECISION_16BIT;
   else

@@ -531,6 +531,16 @@ void libcdr::appendCharacters(librevenge::RVNGString &text, std::vector<unsigned
     _appendUCS4(text, *iter);
 }
 
+void libcdr::appendCharactersUTF16(librevenge::RVNGString &text, std::vector<unsigned char> characters)
+{
+  if (characters.empty())
+    return;
+  std::vector<uint32_t> ucs4;
+  decodeUtf16Le(ucs4, &characters[0], characters.size());
+  for (std::vector<uint32_t>::const_iterator iter = ucs4.begin(); iter != ucs4.end(); ++iter)
+    _appendUCS4(text, *iter);
+}
+
 void libcdr::appendUTF8Characters(librevenge::RVNGString &text, std::vector<unsigned char> characters)
 {
   if (characters.empty())
