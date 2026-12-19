@@ -104,6 +104,61 @@ static void decodeCodePage(std::vector<uint32_t> &out, const unsigned char *byte
                            size_t length, unsigned codePage)
 {
 #if defined(_WIN32)
+  // Corel stores a text block in the object's DBCS code page, but Latin symbols
+  // inside it (e.g. the degree sign 0xB0 right before a 0x0D line break) stay
+  // single-byte CP1252.  Feeding "B0 0D" to CP936 makes Windows consume the
+  // line break as a bogus trail byte and emit '?'.  Walk DBCS blocks pair by
+  // pair, falling back to CP1252 for isolated high bytes.
+  if (length && (codePage == 932 || codePage == 936 || codePage == 949 || codePage == 950))
+  {
+    size_t i = 0;
+    while (i < length)
+    {
+      const unsigned char b = bytes[i];
+      if (b < 0x80)
+      {
+        out.push_back((uint32_t)b);
+        ++i;
+        continue;
+      }
+      if (i + 1 < length)
+      {
+        const unsigned char t = bytes[i + 1];
+        const bool trailOk = t >= 0x40 && t <= 0xFE && t != 0x7F;
+        if (trailOk)
+        {
+          const int n2 = ::MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS,
+                                               (const char *)(bytes + i), 2, nullptr, 0);
+          if (n2 > 0)
+          {
+            wchar_t w2[4] = {0};
+            const int wr2 = ::MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS,
+                                                 (const char *)(bytes + i), 2, w2, n2);
+            if (wr2 > 0)
+            {
+              for (int k = 0; k < wr2; ++k) out.push_back((uint32_t)w2[k]);
+              i += 2;
+              continue;
+            }
+          }
+        }
+      }
+      const int n1 = ::MultiByteToWideChar(1252, 0, (const char *)(bytes + i), 1, nullptr, 0);
+      if (n1 > 0)
+      {
+        wchar_t w1[4] = {0};
+        const int wr1 = ::MultiByteToWideChar(1252, 0, (const char *)(bytes + i), 1, w1, n1);
+        if (wr1 > 0)
+          for (int k = 0; k < wr1; ++k) out.push_back((uint32_t)w1[k]);
+        else
+          out.push_back((uint32_t)b);
+      }
+      else
+        out.push_back((uint32_t)b);
+      ++i;
+    }
+    return;
+  }
   if (length)
   {
     const int needed = ::MultiByteToWideChar(codePage, 0, (const char *)bytes,
