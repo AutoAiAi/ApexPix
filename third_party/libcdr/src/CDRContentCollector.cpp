@@ -498,7 +498,6 @@ void libcdr::CDRContentCollector::collectPage(unsigned level)
   m_ignorePage = false;
   m_currentPageLevel = level;
   m_page = m_ps.m_pages[m_pageIndex++];
-
 }
 
 void libcdr::CDRContentCollector::collectObject(unsigned level)
@@ -1316,22 +1315,119 @@ void libcdr::CDRContentCollector::collectLevel(unsigned level)
       // 直接绘制模式下，不属于任何 PowerClip 段的流内容（例如刘萍展架左栏顶部
       // 那张场景大图：记录里的框是 (0.01,0.00) 单位框，真实落位靠变换给）以前
       // 原地丢弃。这里按原绘制顺序挂回页面内容，让它们补到页面上。
-      std::vector<CDROutputElementList> lists;
-      while (!m_fillOutputElementsStack.empty())
+      // 没有 spnd 的孤立段不能直接塞进「当前页」内容队列：PowerClip 定义段
+      // 出现在所有页面之前，塞给当前页会把第 2 页的图错画到第 1 页（安徽省
+      // 家具协会.cdr 第 2 页左上的五金图就盖住了第 1 页介绍文字）。
+      // 先用 dry run 记下的页面对象框给这段内容的包围盒找容器，找到就把
+      // 它作为延迟单元挂到正确的页面并按容器裁剪。
+      bool deferredOrphan = false;
+      // m_vectUnion 在嵌套 vect 里会被前一段内容污染；孤立段最后一个对象的
+      // m_currentBBox 才是它自身的落位框（如五金图 (-2.754,0.847 2.603x1.464)）。
+      CDRBox canvas = m_currentBBox;
+      if (canvas.getWidth() <= 0.0 || canvas.getHeight() <= 0.0 ||
+          canvas.getWidth() * canvas.getHeight() < 0.01)
+        canvas = m_vectUnion;
+      if (canvas.getWidth() > 0.0 && canvas.getHeight() > 0.0 &&
+          !m_ps.m_pageObjectBoxes.empty())
       {
-        lists.push_back(m_fillOutputElementsStack.top());
-        m_fillOutputElementsStack.pop();
+        const double canvasArea = canvas.getWidth() * canvas.getHeight();
+        double bestScore = 0.0;
+        double bestAreaDiff = 1e30;
+        unsigned bestPage = 0;
+        CDRBox bestFrame;
+        bool found = false;
+        for (const auto &pageIter : m_ps.m_pageObjectBoxes)
+        {
+          const unsigned pageIdx = pageIter.first;
+          if (pageIdx >= m_ps.m_pages.size())
+            continue;
+          const CDRPage &pg = m_ps.m_pages[pageIdx];
+          const double pageArea = pg.width * pg.height;
+          for (const auto &box : pageIter.second)
+          {
+            const double bw = box.getWidth(), bh = box.getHeight();
+            const double boxArea = bw * bh;
+            if (bw <= 0.0 || bh <= 0.0)
+              continue;
+            if (pageArea > 0.0 && boxArea > 0.6 * pageArea)
+              continue; // 页面底板不是容器
+            if (boxArea < 0.2 * canvasArea)
+              continue; // 内容里的小图元不是容器
+            const double ox = std::min(canvas.getMinX() + canvas.getWidth(),
+                                       box.getMinX() + bw) - std::max(canvas.getMinX(), box.getMinX());
+            const double oy = std::min(canvas.getMinY() + canvas.getHeight(),
+                                       box.getMinY() + bh) - std::max(canvas.getMinY(), box.getMinY());
+            if (ox <= 0.0 || oy <= 0.0)
+              continue;
+            const double score = (ox * oy) / std::min(canvasArea, boxArea);
+            const double areaDiff = fabs(log(boxArea / canvasArea));
+            if (score > bestScore + 1e-9 ||
+                (fabs(score - bestScore) <= 1e-9 && score > 0.0 && areaDiff < bestAreaDiff))
+            {
+              bestScore = score;
+              bestAreaDiff = areaDiff;
+              bestPage = pageIdx;
+              bestFrame = box;
+              found = true;
+            }
+          }
+        }
+        if (found && bestScore >= 0.95)
+        {
+          ClptDeferredUnit unit;
+          unit.spnd = ++m_orphanDeferredId;
+          unit.hasClip = false;
+          unit.clipX = unit.clipY = unit.clipW = unit.clipH = 0.0;
+          unit.hasXform = false;
+          unit.scale = 1.0;
+          unit.dx = unit.dy = 0.0;
+          while (!m_fillOutputElementsStack.empty())
+          {
+            unit.lists.push_back(m_fillOutputElementsStack.top());
+            m_fillOutputElementsStack.pop();
+          }
+          while (!m_fillOutputElementsQueue.empty())
+          {
+            unit.lists.push_back(m_fillOutputElementsQueue.front());
+            m_fillOutputElementsQueue.pop();
+          }
+          const CDRPage &pg = m_ps.m_pages[bestPage];
+          const double x1 = bestFrame.getMinX() - pg.offsetX;
+          const double x2 = bestFrame.getMinX() + bestFrame.getWidth() - pg.offsetX;
+          const double y1 = pg.height - (bestFrame.getMinY() + bestFrame.getHeight() - pg.offsetY);
+          const double y2 = pg.height - (bestFrame.getMinY() - pg.offsetY);
+          if (x2 > x1 && y2 > y1)
+          {
+            unit.hasClip = true;
+            unit.clipX = x1;
+            unit.clipY = y1;
+            unit.clipW = x2 - x1;
+            unit.clipH = y2 - y1;
+          }
+          m_clptDeferred[bestPage].push_back(std::move(unit));
+          m_fillBigImage = 0;
+          deferredOrphan = true;
+        }
       }
-      while (!m_fillOutputElementsQueue.empty())
+      if (!deferredOrphan)
       {
-        lists.push_back(m_fillOutputElementsQueue.front());
-        m_fillOutputElementsQueue.pop();
+        std::vector<CDROutputElementList> lists;
+        while (!m_fillOutputElementsStack.empty())
+        {
+          lists.push_back(m_fillOutputElementsStack.top());
+          m_fillOutputElementsStack.pop();
+        }
+        while (!m_fillOutputElementsQueue.empty())
+        {
+          lists.push_back(m_fillOutputElementsQueue.front());
+          m_fillOutputElementsQueue.pop();
+        }
+        if (getenv("CDR_DEBUG_VECT"))
+          fprintf(stderr, "[orphan] direct flush lists=%lu\n", (unsigned long)lists.size());
+        for (auto &lst : lists)
+          m_contentOutputElementsQueue.push(lst);
+        m_fillBigImage = 0;
       }
-      if (getenv("CDR_DEBUG_VECT"))
-        fprintf(stderr, "[orphan] direct flush lists=%lu\n", (unsigned long)lists.size());
-      for (auto &lst : lists)
-        m_contentOutputElementsQueue.push(lst);
-      m_fillBigImage = 0;
     }
     else if (!getenv("CDR_ORPHAN_OFF") && !m_ps.m_clptDirect && !m_ps.m_clptDryRun &&
         (!m_fillOutputElementsStack.empty() || !m_fillOutputElementsQueue.empty()))

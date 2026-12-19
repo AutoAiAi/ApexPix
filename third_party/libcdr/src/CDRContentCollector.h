@@ -189,6 +189,7 @@ private:
   unsigned m_currentObjSpnd;
   CDRBox m_vectUnion;
   bool m_vectUnionSet;
+  unsigned m_orphanDeferredId = 0x70000000u;
   CDRBox m_vectFirstBox;
   bool m_clptHasClip;
   double m_clptClipX, m_clptClipY, m_clptClipW, m_clptClipH;

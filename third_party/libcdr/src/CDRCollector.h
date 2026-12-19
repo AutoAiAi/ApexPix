@@ -66,6 +66,8 @@ public:
                                               // type-10 fill (don't draw twice)
   std::set<unsigned> m_clptGuessFrames;       // 框是“猜”出来的：只用来占位/统计，
                                               // 不能拿去裁剪或缩放内容
+  // 页面对象框（来自 dry run），用于给没有 spnd 的孤立 vect 内容找落框/页面
+  std::map<unsigned, std::vector<CDRBox> > m_pageObjectBoxes;
 
   unsigned _getRGBColor(const CDRColor &color);
   unsigned getBMPColor(const CDRColor &color);

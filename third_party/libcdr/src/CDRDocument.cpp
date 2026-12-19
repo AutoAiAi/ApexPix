@@ -532,6 +532,7 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
                     (unsigned long)dryCollector.m_dryClptFrames.size(),
                     (unsigned long)dryCollector.m_dryClptOwnerSpnd.size(),
                     (unsigned long)dryCollector.m_dryPageObjBySpnd.size());
+          ps.m_pageObjectBoxes = dryCollector.m_dryPageObjectBoxes;
           computeClptPageAssignment(ps, dryCollector.m_dryClptCanvases,
                                     dryCollector.m_dryClptFrames,
                                     dryCollector.m_dryPageObjectBoxes,
