@@ -1926,7 +1926,7 @@ void ViewerApp::OnMouseMove(int x, int y) {
     if (dragging_ && doc_.Valid()) {
         if (cont_) {
             contScroll_ = dragScroll_ - (float)(y - dragOrigin_.y);
-            contPanX_ = dragPanX_ - (float)(x - dragOrigin_.x);
+            contPanX_ = dragPanX_ + (float)(x - dragOrigin_.x);
             ContClampScroll();
             ContSyncPage();
             InvalidateCanvas();
