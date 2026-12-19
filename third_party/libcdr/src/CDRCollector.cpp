@@ -20,12 +20,13 @@ libcdr::CDRParserState::CDRParserState()
   : m_bmps(), m_patterns(), m_vects(), m_pages(), m_documentPalette(), m_texts(),
     m_styles(), m_fillStyles(), m_lineStyles(),
     m_clptDirect(false), m_clptDryRun(false), m_clptPage(), m_clptFrame(), m_clptCanvasBox(), m_usedVectIds(),
-    m_colorTransformCMYK2RGB(nullptr), m_colorTransformLab2RGB(nullptr), m_colorTransformRGB2RGB(nullptr)
+    m_colorTransformCMYK2RGB(nullptr), m_colorTransformCMYK8(nullptr), m_colorTransformLab2RGB(nullptr), m_colorTransformRGB2RGB(nullptr)
 {
   cmsHPROFILE tmpRGBProfile = cmsCreate_sRGBProfile();
   m_colorTransformRGB2RGB = cmsCreateTransform(tmpRGBProfile, TYPE_RGB_8, tmpRGBProfile, TYPE_RGB_8, INTENT_PERCEPTUAL, 0);
   cmsHPROFILE tmpCMYKProfile = cmsOpenProfileFromMem(CMYK_icc, sizeof(CMYK_icc)/sizeof(CMYK_icc[0]));
   m_colorTransformCMYK2RGB = cmsCreateTransform(tmpCMYKProfile, TYPE_CMYK_DBL, tmpRGBProfile, TYPE_RGB_8, INTENT_PERCEPTUAL, 0);
+  m_colorTransformCMYK8 = cmsCreateTransform(tmpCMYKProfile, TYPE_CMYK_8, tmpRGBProfile, TYPE_RGB_8, INTENT_PERCEPTUAL, 0);
   cmsHPROFILE tmpLabProfile = cmsCreateLab4Profile(nullptr);
   m_colorTransformLab2RGB = cmsCreateTransform(tmpLabProfile, TYPE_Lab_DBL, tmpRGBProfile, TYPE_RGB_8, INTENT_PERCEPTUAL, 0);
   cmsCloseProfile(tmpLabProfile);
@@ -37,6 +38,8 @@ libcdr::CDRParserState::~CDRParserState()
 {
   if (m_colorTransformCMYK2RGB)
     cmsDeleteTransform(m_colorTransformCMYK2RGB);
+  if (m_colorTransformCMYK8)
+    cmsDeleteTransform(m_colorTransformCMYK8);
   if (m_colorTransformLab2RGB)
     cmsDeleteTransform(m_colorTransformLab2RGB);
   if (m_colorTransformRGB2RGB)
@@ -59,6 +62,9 @@ void libcdr::CDRParserState::setColorTransform(const std::vector<unsigned char> 
     if (m_colorTransformCMYK2RGB)
       cmsDeleteTransform(m_colorTransformCMYK2RGB);
     m_colorTransformCMYK2RGB = cmsCreateTransform(tmpProfile, TYPE_CMYK_DBL, tmpRGBProfile, TYPE_RGB_8, INTENT_PERCEPTUAL, 0);
+    if (m_colorTransformCMYK8)
+      cmsDeleteTransform(m_colorTransformCMYK8);
+    m_colorTransformCMYK8 = cmsCreateTransform(tmpProfile, TYPE_CMYK_8, tmpRGBProfile, TYPE_RGB_8, INTENT_PERCEPTUAL, 0);
   }
   break;
   case cmsSigRgbData:
@@ -86,6 +92,26 @@ void libcdr::CDRParserState::setColorTransform(librevenge::RVNGInputStream *inpu
   std::vector<unsigned char> profile(numBytesRead);
   memcpy(&profile[0], tmpProfile, numBytesRead);
   setColorTransform(profile);
+}
+
+void libcdr::CDRParserState::convertRGB8ToRGB8(const unsigned char *in, unsigned char *out, unsigned long n)
+{
+  if (!n) return;
+  if (m_colorTransformRGB2RGB)
+    cmsDoTransform(m_colorTransformRGB2RGB, in, out, (cmsUInt32Number)n);
+  else
+    memcpy(out, in, (size_t)n * 3);
+}
+
+void libcdr::CDRParserState::convertCMYK255ToRGB8(const unsigned char *in, unsigned char *out, unsigned long n)
+{
+  // 8-bit lcms pipeline: same profile / intent, but an order of magnitude
+  // faster than TYPE_CMYK_DBL (which dominated decode time on CMYK photos).
+  if (!n) return;
+  if (m_colorTransformCMYK8)
+    cmsDoTransform(m_colorTransformCMYK8, in, out, (cmsUInt32Number)n);
+  else
+    memset(out, 0, (size_t)n * 3);
 }
 
 unsigned libcdr::CDRParserState::getBMPColor(const CDRColor &color)

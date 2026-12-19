@@ -81,7 +81,14 @@ std::vector<BYTE> DecodeBinaryProp(const RVNGPropertyList& p, const char* key)
 {
     const RVNGProperty* pr = p[key];
     if (!pr) return {};
-    // 二进制属性对外只暴露 getStr()，这里是 base64；必须解回字节。
+    // 新接口直接拿原始二进制，避免大位图在 base64 编解码上耗费数秒
+    if (const RVNGBinaryData* bin = pr->getBinary()) {
+        const unsigned char* raw = bin->getDataBuffer();
+        unsigned long sz = bin->size();
+        if (!raw || !sz) return {};
+        return std::vector<BYTE>(raw, raw + sz);
+    }
+    // 兼容只有 getStr() 的实现（旧实现返回 base64，需要解回字节）
     RVNGBinaryData data(pr->getStr());
     if (data.empty()) return {};
     const unsigned char* raw = data.getDataBuffer();
@@ -3301,6 +3308,22 @@ bool LoadCdrPainter(const std::wstring& path, std::shared_ptr<CdrPainter>& out)
     out = std::make_shared<CdrPainter>();
     dbgText = GetEnvironmentVariableW(L"CDR_DEBUG_TEXT", nullptr, 0) > 0;
     if (!libcdr::CDRDocument::parse(&stream, out.get())) return false;
+
+    // 解析时 Bitmaps.dat 已经解压过一次，拿过来给蒙版扫描复用，避免再次解压 300MB
+    {
+        std::vector<unsigned char> bitmaps;
+        libcdr::CDRDocument::takeLastBitmapsData(bitmaps);
+        if (!bitmaps.empty()) {
+            WIN32_FILE_ATTRIBUTE_DATA fa{};
+            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) {
+                g_maskCache.path = path;
+                g_maskCache.fsize = fa.nFileSizeLow;
+                g_maskCache.mtime = ((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+            }
+            g_maskCache.bits.swap(bitmaps);
+            g_maskCache.masks.clear();
+        }
+    }
 
     unsigned long long imgBytes = 0;
     for (auto& f : out->figs()) {

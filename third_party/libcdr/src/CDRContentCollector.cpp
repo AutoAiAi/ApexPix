@@ -44,6 +44,7 @@ bool textContainsCJK(const librevenge::RVNGString &text)
     if (code < 0x80)
     {
       ++p;
+      continue;
     }
     else if ((code & 0xe0) == 0xc0)
     {

@@ -507,7 +507,8 @@ RVNGInputStream *RVNGZipStream::getSubstream(RVNGInputStream *input, const char 
 
 		if (strm.total_out == 0)
 			return nullptr;
-		return new RVNGStringStream(data.data(), (unsigned int) strm.total_out);
+		data.resize((size_t) strm.total_out);
+		return new RVNGStringStream(std::move(data));
 	}
 }
 

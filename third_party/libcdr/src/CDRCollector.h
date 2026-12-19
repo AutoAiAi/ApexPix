@@ -69,8 +69,13 @@ public:
 
   unsigned _getRGBColor(const CDRColor &color);
   unsigned getBMPColor(const CDRColor &color);
+  // Batch conversions used for bitmap decoding (same transforms as getBMPColor,
+  // but one lcms call per row instead of one per pixel).
+  void convertRGB8ToRGB8(const unsigned char *in, unsigned char *out, unsigned long n);
+  void convertCMYK255ToRGB8(const unsigned char *in, unsigned char *out, unsigned long n);
   librevenge::RVNGString getRGBColorString(const CDRColor &color);
   cmsHTRANSFORM m_colorTransformCMYK2RGB;
+  cmsHTRANSFORM m_colorTransformCMYK8;
   cmsHTRANSFORM m_colorTransformLab2RGB;
   cmsHTRANSFORM m_colorTransformRGB2RGB;
 

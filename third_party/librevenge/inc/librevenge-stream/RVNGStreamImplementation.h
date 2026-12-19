@@ -22,6 +22,8 @@
 
 #include "librevenge-stream-api.h"
 
+#include <vector>
+
 #include "RVNGStream.h"
 
 namespace librevenge
@@ -59,7 +61,9 @@ class REVENGE_STREAM_API RVNGStringStream: public RVNGInputStream
 {
 public:
 	RVNGStringStream(const unsigned char *data, const unsigned int dataSize);
+	explicit RVNGStringStream(std::vector<unsigned char> &&data);
 	~RVNGStringStream();
+	void takeBuffer(std::vector<unsigned char> &out);
 
 	const unsigned char *read(unsigned long numBytes, unsigned long &numBytesRead);
 	long tell();

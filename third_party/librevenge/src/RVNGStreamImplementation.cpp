@@ -64,6 +64,7 @@ class RVNGStringStreamPrivate
 {
 public:
 	RVNGStringStreamPrivate(const unsigned char *data, unsigned dataSize);
+	RVNGStringStreamPrivate(std::vector<unsigned char> &&data);
 	~RVNGStringStreamPrivate();
 	std::vector<unsigned char> buffer;
 	volatile long offset;
@@ -102,6 +103,14 @@ RVNGStringStreamPrivate::RVNGStringStreamPrivate(const unsigned char *data, unsi
 {
 	if (dataSize != 0)
 		memcpy(buffer.data(), data, dataSize);
+}
+
+RVNGStringStreamPrivate::RVNGStringStreamPrivate(std::vector<unsigned char> &&data) :
+	buffer(std::move(data)),
+	offset(0),
+	streamType(UNKNOWN),
+	streamNameList()
+{
 }
 
 RVNGStringStreamPrivate::~RVNGStringStreamPrivate()
@@ -385,6 +394,18 @@ RVNGStringStream::RVNGStringStream(const unsigned char *data, const unsigned int
 	RVNGInputStream(),
 	d(new RVNGStringStreamPrivate(data, dataSize))
 {
+}
+
+RVNGStringStream::RVNGStringStream(std::vector<unsigned char> &&data) :
+	RVNGInputStream(),
+	d(new RVNGStringStreamPrivate(std::move(data)))
+{
+}
+
+void RVNGStringStream::takeBuffer(std::vector<unsigned char> &out)
+{
+	out.swap(d->buffer);
+	d->offset = 0;
 }
 
 RVNGStringStream::~RVNGStringStream()

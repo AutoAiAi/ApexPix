@@ -10,6 +10,7 @@
 #ifndef __CDRDOCUMENT_H__
 #define __CDRDOCUMENT_H__
 
+#include <vector>
 #include <librevenge/librevenge.h>
 #include "libcdr_api.h"
 
@@ -22,6 +23,11 @@ public:
   static CDRAPI bool isSupported(librevenge::RVNGInputStream *input);
 
   static CDRAPI bool parse(librevenge::RVNGInputStream *input, librevenge::RVNGDrawingInterface *painter);
+
+  // Hands over the inflated content/data/Bitmaps.dat of the last parse (moved
+  // out of the stream, no copy). Lets the renderer scan embedded alpha masks
+  // without inflating the zip entry a second time.
+  static CDRAPI void takeLastBitmapsData(std::vector<unsigned char> &out);
 };
 
 } // namespace libcdr

@@ -21,6 +21,12 @@
 
 using namespace libcdr;
 
+static std::vector<unsigned char> g_lastBitmapsData;
+void libcdr::CDRDocument::takeLastBitmapsData(std::vector<unsigned char> &out)
+{
+  out.swap(g_lastBitmapsData);
+}
+
 namespace
 {
 
@@ -450,6 +456,8 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
     }
     std::vector<std::unique_ptr<librevenge::RVNGInputStream>> dataStreams;
     dataStreams.reserve(dataFiles.size());
+    g_lastBitmapsData.clear();
+    int bitmapsStreamIdx = -1;
     for (const auto &dataFile : dataFiles)
     {
       std::string streamName("content/data/");
@@ -457,6 +465,8 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
       CDR_DEBUG_MSG(("Extracting stream: %s\n", streamName.c_str()));
       tmpInput->seek(0, librevenge::RVNG_SEEK_SET);
       std::unique_ptr<librevenge::RVNGInputStream> strm(tmpInput->getSubStreamByName(streamName.c_str()));
+      if (dataFile == "Bitmaps.dat" && strm)
+        bitmapsStreamIdx = (int)dataStreams.size();
       dataStreams.push_back(std::move(strm));
     }
     if (!input)
@@ -559,6 +569,12 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
       CDRContentCollector contentCollector(ps, painter);
       CDRParser contentParser(dataStreams, &contentCollector);
       retVal = contentParser.parseRecords(input.get());
+    }
+    if (bitmapsStreamIdx >= 0 && bitmapsStreamIdx < (int)dataStreams.size())
+    {
+      librevenge::RVNGStringStream *ss = dynamic_cast<librevenge::RVNGStringStream *>(dataStreams[(size_t)bitmapsStreamIdx].get());
+      if (ss)
+        ss->takeBuffer(g_lastBitmapsData);
     }
   }
   catch (libcdr::EndOfStreamException const &)

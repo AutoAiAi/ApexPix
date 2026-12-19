@@ -39,8 +39,6 @@ void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, unsigned colorMode
   if (dbgBmp())
     fprintf(stderr, "[bmp] collectBmp id=%u model=%u %ux%u bpp=%u bytes=%lu\n", imageId, colorModel,
             width, height, bpp, (unsigned long)bitmap.size());
-  libcdr::CDRInternalStream stream(bitmap);
-  librevenge::RVNGBinaryData image;
 
   if (const char* bd = getenv("CDR_BMP_DUMP"))
   {
@@ -70,131 +68,204 @@ void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, unsigned colorMode
   if (tmpDIBImageSize > tmpDIBFileSize) // overflow !!!
     return;
 
-  // Create DIB file header
-  writeU16(image, 0x4D42);  // Type
-  writeU32(image, tmpDIBFileSize); // Size
-  writeU16(image, 0); // Reserved1
-  writeU16(image, 0); // Reserved2
-  writeU32(image, tmpDIBOffsetBits); // OffsetBits
+  // Pixel conversion writes directly into a preallocated 32bpp DIB buffer
+  // (the old code appended 4 bytes per pixel one by one, millions of calls).
+  std::vector<unsigned char> out((size_t)tmpDIBFileSize, 0);
+  auto put16 = [](unsigned char* p, unsigned v) { p[0] = (unsigned char)(v & 0xFF); p[1] = (unsigned char)((v >> 8) & 0xFF); };
+  auto put32 = [](unsigned char* p, unsigned v) { p[0] = (unsigned char)(v & 0xFF); p[1] = (unsigned char)((v >> 8) & 0xFF); p[2] = (unsigned char)((v >> 16) & 0xFF); p[3] = (unsigned char)((v >> 24) & 0xFF); };
+  unsigned char* h = out.data();
+  h[0] = 0x42; h[1] = 0x4D;                 // "BM"
+  put32(h + 2, tmpDIBFileSize);             // Size
+  put16(h + 6, 0); put16(h + 8, 0);         // Reserved
+  put32(h + 10, tmpDIBOffsetBits);          // OffsetBits
+  put32(h + 14, 40);                        // Info header size
+  put32(h + 18, width);
+  put32(h + 22, height);
+  put16(h + 26, 1);                         // Planes
+  put16(h + 28, 32);                        // BitCount
+  put32(h + 30, 0);                         // Compression
+  put32(h + 34, tmpDIBImageSize);           // SizeImage
+  // remaining header fields stay zero
 
-  // Create DIB Info header
-  writeU32(image, 40); // Size
-
-  writeU32(image, width);  // Width
-  writeU32(image, height); // Height
-
-  writeU16(image, 1); // Planes
-  writeU16(image, 32); // BitCount
-  writeU32(image, 0); // Compression
-  writeU32(image, tmpDIBImageSize); // SizeImage
-  writeU32(image, 0); // XPelsPerMeter
-  writeU32(image, 0); // YPelsPerMeter
-  writeU32(image, 0); // ColorsUsed
-  writeU32(image, 0); // ColorsImportant
-
-  // Cater for eventual padding
-  unsigned long lineWidth = bitmap.size() / height;
-
+  unsigned long lineWidth = height ? (unsigned long)(bitmap.size() / height) : 0;
+  const unsigned char* bp = bitmap.empty() ? nullptr : bitmap.data();
+  unsigned char* dp = out.data() + 54;
+  auto putPix = [](unsigned char*& d, unsigned rgb) {
+    d[0] = (unsigned char)(rgb & 0xFF);
+    d[1] = (unsigned char)((rgb >> 8) & 0xFF);
+    d[2] = (unsigned char)((rgb >> 16) & 0xFF);
+    d[3] = 0;
+    d += 4;
+  };
+  size_t writtenPixels = 0;
   bool storeBMP = true;
 
-  // 32bpp 源图的第 4 字节在本语料里是 CMYK 的 K 通道而不是 alpha（见 bpp==32
-  // 分支），这里只统计一下便于排查，不改写 DIB。
-  if (bpp == 32 && lineWidth >= 4 && dbgBmp())
+  if (colorModel == 6)
   {
-    unsigned long nonZero = 0, total = 0;
     for (unsigned j = 0; j < height; ++j)
-      for (unsigned i = 0; i + 3 < lineWidth && i < width * 4; i += 4)
-      {
-        if (bitmap[j * lineWidth + i + 3]) ++nonZero;
-        ++total;
-      }
-    fprintf(stderr, "[bmp]   ch3 id=%u total=%lu nonZero=%lu\n", imageId, total, nonZero);
-  }
-
-  for (unsigned j = 0; j < height; ++j)
-  {
-    unsigned i = 0;
-    unsigned k = 0;
-    if (colorModel == 6)
     {
-      while (i <lineWidth && k < width)
+      unsigned i = 0, k = 0;
+      const unsigned char* row = bp + (size_t)j * lineWidth;
+      while (i < lineWidth && k < width)
       {
         unsigned l = 0;
-        unsigned char c = bitmap[j*lineWidth+i];
+        unsigned char c = row[i];
         i++;
         while (k < width && l < 8)
         {
-          if (c & 0x80)
-            writeU32(image, 0xffffff);
-          else
-            writeU32(image, 0);
+          putPix(dp, (c & 0x80) ? 0xffffff : 0);
+          ++writtenPixels;
           c <<= 1;
-          l++;
-          k++;
+          ++l; ++k;
         }
       }
     }
-    else if (colorModel == 5)
+  }
+  else if (colorModel == 5)
+  {
+    unsigned lut[256];
+    for (unsigned c = 0; c < 256; ++c)
+      lut[c] = m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, c));
+    for (unsigned j = 0; j < height; ++j)
     {
-      while (i <lineWidth && i < width)
-      {
-        unsigned char c = bitmap[j*lineWidth+i];
-        i++;
-        writeU32(image, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, c)));
-      }
-    }
-    else if (!palette.empty())
-    {
+      unsigned i = 0;
+      const unsigned char* row = bp + (size_t)j * lineWidth;
       while (i < lineWidth && i < width)
       {
-        unsigned long c = bitmap[j*lineWidth+i];
+        putPix(dp, lut[row[i]]);
+        ++writtenPixels;
+        ++i;
+      }
+    }
+  }
+  else if (!palette.empty())
+  {
+    std::vector<unsigned> lut(palette.size());
+    for (size_t p = 0; p < palette.size(); ++p)
+      lut[p] = m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, palette[p]));
+    for (unsigned j = 0; j < height; ++j)
+    {
+      unsigned i = 0;
+      const unsigned char* row = bp + (size_t)j * lineWidth;
+      while (i < lineWidth && i < width)
+      {
+        unsigned long c = row[i];
         if (c >= palette.size())
           c = palette.size() - 1;
-        i++;
-        writeU32(image, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, palette[c])));
+        putPix(dp, lut[c]);
+        ++writtenPixels;
+        ++i;
       }
     }
-    else if (bpp == 24 && lineWidth >= 3)
+  }
+  else if (bpp == 24 && lineWidth >= 3)
+  {
+    if (colorModel == 1 && width > 0)
     {
-      while (i < lineWidth -2 && k < width)
+      // RGB color model: the old path called lcms once PER PIXEL. Convert one
+      // row at a time through the same transform instead.
+      std::vector<unsigned char> inRow((size_t)width * 3), outRow((size_t)width * 3);
+      for (unsigned j = 0; j < height; ++j)
       {
-        unsigned c = ((unsigned)bitmap[j*lineWidth+i+2] << 16) | ((unsigned)bitmap[j*lineWidth+i+1] << 8) | ((unsigned)bitmap[j*lineWidth+i]);
-        i += 3;
-        writeU32(image, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, c)));
-        k++;
-      }
-    }
-    else if (bpp == 32 && lineWidth >= 4)
-    {
-      while (i < lineWidth - 3 && k < width)
-      {
-        unsigned c = (bitmap[j*lineWidth+i+3] << 24) | (bitmap[j*lineWidth+i+2] << 16) | (bitmap[j*lineWidth+i+1] << 8) | (bitmap[j*lineWidth+i]);
-        i += 4;
-        writeU32(image, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, c)));
-        k++;
+        unsigned i = 0, k = 0;
+        const unsigned char* row = bp + (size_t)j * lineWidth;
+        while (i < lineWidth - 2 && k < width)
+        {
+          inRow[(size_t)k * 3 + 0] = row[i + 2];
+          inRow[(size_t)k * 3 + 1] = row[i + 1];
+          inRow[(size_t)k * 3 + 2] = row[i + 0];
+          i += 3; ++k;
+        }
+        if (k)
+        {
+          m_ps.convertRGB8ToRGB8(inRow.data(), outRow.data(), k);
+          for (unsigned t = 0; t < k; ++t)
+          {
+            dp[0] = outRow[(size_t)t * 3 + 2];
+            dp[1] = outRow[(size_t)t * 3 + 1];
+            dp[2] = outRow[(size_t)t * 3 + 0];
+            dp[3] = 0;
+            dp += 4;
+          }
+          writtenPixels += k;
+        }
       }
     }
     else
-      storeBMP = false;
+    {
+      for (unsigned j = 0; j < height; ++j)
+      {
+        unsigned i = 0, k = 0;
+        const unsigned char* row = bp + (size_t)j * lineWidth;
+        while (i < lineWidth - 2 && k < width)
+        {
+          unsigned c = ((unsigned)row[i + 2] << 16) | ((unsigned)row[i + 1] << 8) | ((unsigned)row[i]);
+          i += 3;
+          putPix(dp, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, c)));
+          ++writtenPixels;
+          ++k;
+        }
+      }
+    }
   }
+  else if (bpp == 32 && lineWidth >= 4)
+  {
+    if (colorModel == 3 && width > 0)
+    {
+      // CMYK 255: lcms per pixel took ~4.5s for a 3816x3816 photo; batch it.
+      std::vector<unsigned char> inRow((size_t)width * 4), outRow((size_t)width * 3);
+      for (unsigned j = 0; j < height; ++j)
+      {
+        unsigned i = 0, k = 0;
+        const unsigned char* row = bp + (size_t)j * lineWidth;
+        while (i < lineWidth - 3 && k < width)
+        {
+          memcpy(&inRow[(size_t)k * 4], row + i, 4);
+          i += 4; ++k;
+        }
+        if (k)
+        {
+          m_ps.convertCMYK255ToRGB8(inRow.data(), outRow.data(), k);
+          for (unsigned t = 0; t < k; ++t)
+          {
+            dp[0] = outRow[(size_t)t * 3 + 2];
+            dp[1] = outRow[(size_t)t * 3 + 1];
+            dp[2] = outRow[(size_t)t * 3 + 0];
+            dp[3] = 0;
+            dp += 4;
+          }
+          writtenPixels += k;
+        }
+      }
+    }
+    else
+    {
+      for (unsigned j = 0; j < height; ++j)
+      {
+        unsigned i = 0, k = 0;
+        const unsigned char* row = bp + (size_t)j * lineWidth;
+        while (i < lineWidth - 3 && k < width)
+        {
+          unsigned c = ((unsigned)row[i + 3] << 24) | ((unsigned)row[i + 2] << 16) |
+                       ((unsigned)row[i + 1] << 8) | ((unsigned)row[i]);
+          i += 4;
+          putPix(dp, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, c)));
+          ++writtenPixels;
+          ++k;
+        }
+      }
+    }
+  }
+  else
+    storeBMP = false;
 
   if (storeBMP)
   {
-    if (dbgBmp()) fprintf(stderr, "[bmp]   stored id=%u dib=%lu\n", imageId, (unsigned long)image.size());
-#if DUMP_IMAGE
-    librevenge::RVNGString filename;
-    filename.sprintf("bitmap%.8x.bmp", imageId);
-    FILE *f = fopen(filename.cstr(), "wb");
-    if (f)
-    {
-      const unsigned char *tmpBuffer = image.getDataBuffer();
-      for (unsigned long k = 0; k < image.size(); k++)
-        fprintf(f, "%c",tmpBuffer[k]);
-      fclose(f);
-    }
-#endif
-
-    m_ps.m_bmps[imageId] = image;
+    const size_t used = 54 + writtenPixels * 4;
+    if (used != out.size())
+      out.resize(used);
+    if (dbgBmp()) fprintf(stderr, "[bmp]   stored id=%u dib=%lu\n", imageId, (unsigned long)out.size());
+    m_ps.m_bmps[imageId] = librevenge::RVNGBinaryData(out.data(), (unsigned long)out.size());
   }
 }
 

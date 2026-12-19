@@ -27,6 +27,8 @@
 namespace librevenge
 {
 
+class RVNGBinaryData;
+
 enum RVNGUnit { RVNG_INCH, RVNG_PERCENT, RVNG_POINT, RVNG_TWIP, RVNG_GENERIC, RVNG_UNIT_ERROR };
 
 class REVENGE_API RVNGProperty
@@ -38,6 +40,8 @@ public:
 	/** returns the property unit when possible. If not, returns RVNG_UNIT_ERROR */
 	virtual RVNGUnit getUnit() const = 0;
 	virtual RVNGString getStr() const = 0;
+	/** Binary properties can be read directly, avoiding a base64 round-trip. */
+	virtual const RVNGBinaryData *getBinary() const { return nullptr; }
 	virtual RVNGProperty *clone() const = 0;
 };
 

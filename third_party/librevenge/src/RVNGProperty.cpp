@@ -104,6 +104,10 @@ public:
 		return RVNG_UNIT_ERROR;
 	}
 	virtual RVNGString getStr() const;
+	virtual const RVNGBinaryData *getBinary() const
+	{
+		return &m_data;
+	}
 	virtual RVNGProperty *clone() const;
 
 private:
