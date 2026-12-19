@@ -4137,7 +4137,9 @@ bool DecodePdfFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     if (ph <= 0) ph = 792;
 
     int capDim = maxDim > 0 ? maxDim : 1600;
-    double scale = std::min((double)capDim / std::max(pw, ph), 2.5);
+    // 矢量页按目标像素尺寸直接栅格化，不再限制 2.5 倍：放大时由调用方按需
+    // 提高 maxDim 重新渲染，文字和路径在任意缩放级别都保持清晰。
+    double scale = (double)capDim / std::max(pw, ph);
     if (scale <= 0) scale = 1;
 
     bool swap = (rotate == 90 || rotate == 270);

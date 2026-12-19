@@ -414,6 +414,8 @@ private:
 
     void FitView();
     void SetZoom(float z, POINT anchor);
+    void ScheduleVectorUpgrade();
+    void UpgradeVectorResolution();
     void ClampPan();
     void DownscaleDoc(int maxDim);
     Gdiplus::RectF ImageRect() const;
@@ -589,6 +591,7 @@ private:
     std::unordered_map<int, ContPage*> contPages_;
     std::deque<int> contPending_;
     UINT_PTR contTimer_ = 0;
+    UINT_PTR hqTimer_ = 0;              // 单页 PDF 放大后高分辨率重渲染的去抖定时器
     float dragScroll_ = 0.0f;            // 连续模式下拖动起点对应的滚动量
     int hoverPdf_ = 0;                   // 1 减号 / 2 加号
     RECT rcPdfPill_{}, rcPdfMinus_{}, rcPdfPlus_{};  // 标题栏中间「− 1/17 +」

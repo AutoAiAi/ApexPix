@@ -940,6 +940,8 @@ void ViewerApp::PaintEmptyState(Graphics& g) {
 void ViewerApp::ContPaint(Graphics& g) {
     if (!doc_.Valid() || doc_.pageCount <= 0) return;
     int targetW = (int)ContPageW();
+    if (targetW < 120) targetW = 120;
+    if (targetW > 10000) targetW = 10000;
     if (contRenderW_ != 0 && std::abs(contRenderW_ - targetW) > targetW / 12) ContClear();
 
     float pw = ContPageW();

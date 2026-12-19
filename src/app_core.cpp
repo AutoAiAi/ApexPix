@@ -1550,6 +1550,12 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 ContTick();
                 return 0;
             }
+            if (wp == 4) {  // 缩放停稳后按需提升 PDF 矢量页分辨率
+                KillTimer(hwnd_, 4);
+                hqTimer_ = 0;
+                UpgradeVectorResolution();
+                return 0;
+            }
             if (wp == 9) {  // 启动后延迟自动检查更新
                 KillTimer(hwnd_, 9);
                 updCheckTimer_ = 0;
@@ -3701,6 +3707,10 @@ void ViewerApp::LoadIndex(int index) {
     if (index < 0 || index >= (int)files_.size()) return;
     sel_ = index;
     errMsg_.clear();
+    if (hqTimer_) {
+        KillTimer(hwnd_, 4);
+        hqTimer_ = 0;
+    }
     ResetAnimation();
     if (pageThumbPath_ != files_[index].path) {
         for (auto& kv : pageThumbs_) {
@@ -3743,9 +3753,23 @@ void ViewerApp::LoadIndex(int index) {
                         _wcsicmp(ext.c_str(), L".nef") == 0 || _wcsicmp(ext.c_str(), L".arw") == 0 ||
                         _wcsicmp(ext.c_str(), L".dng") == 0 || _wcsicmp(ext.c_str(), L".raf") == 0 ||
                         _wcsicmp(ext.c_str(), L".orf") == 0 || _wcsicmp(ext.c_str(), L".rw2") == 0);
+            // PSD / PSB 长图（灯箱、展架、详情页长图）按总像素保护，不做 4096 边长压缩，
+            // 否则长条稿会被等比缩到很窄，放大时发虚。
+            bool psdDoc = (_wcsicmp(ext.c_str(), L".psd") == 0 || _wcsicmp(ext.c_str(), L".psb") == 0);
             int lim = 0;
             if (raw && !cfg_.rawFull) lim = 2400;
-            if (cfg_.imageScale == 0) lim = lim ? std::min(lim, 4096) : 4096;
+            if (cfg_.imageScale == 0) {
+                if (psdDoc) {
+                    const long long px = (long long)doc_.w * (long long)doc_.h;
+                    const long long kMaxPsdPx = 80LL * 1000 * 1000;
+                    if (px > kMaxPsdPx) {
+                        double aspect = (double)std::max(doc_.w, doc_.h) / std::max(1, std::min(doc_.w, doc_.h));
+                        lim = (int)std::ceil(std::sqrt((double)kMaxPsdPx * aspect));
+                    }
+                } else {
+                    lim = lim ? std::min(lim, 4096) : 4096;
+                }
+            }
             if (lim) DownscaleDoc(lim);
             // 智能旋转：按 EXIF 拍摄方向显示
             if (cfg_.smartRotate) {
@@ -3920,6 +3944,7 @@ void ViewerApp::FitView() {
     if (z > 1.0f) z = 1.0f;
     if (z < 0.02f) z = 0.02f;
     zoom_ = z;
+    ScheduleVectorUpgrade();
 }
 
 void ViewerApp::SetZoom(float z, POINT anchor) {
@@ -3956,6 +3981,43 @@ void ViewerApp::SetZoom(float z, POINT anchor) {
     panX_ = ((float)anchor.x - nx * dw + dw / 2.0f) - cx;
     panY_ = ((float)anchor.y - ny * dh + dh / 2.0f) - cy;
     ClampPan();
+    ScheduleVectorUpgrade();
+}
+
+// 单页 PDF 是矢量页：初始按 1600px 栅格化够浏览用，放大后按当前显示像素
+// 延迟重渲染一份高分辨率位图替换，保证继续放大时文字/线条仍然清晰。
+void ViewerApp::ScheduleVectorUpgrade() {
+    if (!doc_.Valid() || doc_.codec != Codec::Pdf || cont_) return;
+    if (!hqTimer_) hqTimer_ = SetTimer(hwnd_, 4, 160, nullptr);
+}
+
+void ViewerApp::UpgradeVectorResolution() {
+    if (!doc_.Valid() || doc_.codec != Codec::Pdf || cont_ || doc_.path.empty()) return;
+    const double dispW = std::fabs((double)doc_.w * (double)zoom_);
+    const double dispH = std::fabs((double)doc_.h * (double)zoom_);
+    const double needLong = std::max(dispW, dispH);
+    const int curLong = std::max(doc_.w, doc_.h);
+    if (curLong <= 0 || needLong <= curLong * 1.08) return;
+
+    // 单页位图上限：约 32MP 且最长边不超过 7600px，避免极端放大占满内存
+    const double aspect = (double)curLong / std::max(1, std::min(doc_.w, doc_.h));
+    double capLong = std::sqrt(32.0e6 * aspect);
+    if (capLong > 7600.0) capLong = 7600.0;
+    int target = (int)std::ceil(needLong * 1.03);
+    if (target > (int)capLong) target = (int)capLong;
+    if (target <= (int)(curLong * 1.08)) return;
+
+    const std::wstring path = doc_.path;
+    const int page = doc_.pageIndex;
+    DIB32 d;
+    int pc = 0;
+    if (!DecodePdfFile(path, d, target, page, &pc)) return;
+    if (!doc_.Valid() || doc_.path != path || doc_.pageIndex != page || cont_) return;
+    const int oldW = doc_.w;
+    if (!doc_.ReplacePixels(std::move(d))) return;
+    // 保持屏幕上显示尺寸不变：源图变清晰了，对应显示比例等比缩小
+    if (oldW > 0 && doc_.w > 0) zoom_ *= (float)oldW / (float)doc_.w;
+    Invalidate();
 }
 
 void ViewerApp::ClampPan() {
@@ -4128,8 +4190,21 @@ void ViewerApp::ContTick() {
     }
     int targetW = (int)ContPageW();
     if (targetW < 120) targetW = 120;
-    if (targetW > 2400) targetW = 2400;
+    if (targetW > 10000) targetW = 10000;
     if (contRenderW_ == 0) contRenderW_ = targetW;
+
+    // 每页的栅格化像素：随缩放比例提高；按 32MP 总像素和 8000 最长边兜底，
+    // 保证放大后矢量文字/线条清晰，又不至于单页占掉几百 MB。
+    int longEdge = (int)std::max(ContPageW(), ContPageH());
+    if (longEdge < 160) longEdge = 160;
+    {
+        double hi = std::max(ContPageW(), ContPageH());
+        double lo = std::max(1.0f, std::min(ContPageW(), ContPageH()));
+        double capEdge = std::sqrt(32.0e6 * (hi / lo));
+        if (capEdge > 8000.0) capEdge = 8000.0;
+        if (longEdge > (int)capEdge) longEdge = (int)capEdge;
+        if (longEdge < 160) longEdge = 160;
+    }
 
     // 每次只渲染一页，滚动/缩放时不卡
     while (!contPending_.empty()) {
@@ -4138,9 +4213,6 @@ void ViewerApp::ContTick() {
         if (pg < 0 || pg >= doc_.pageCount) continue;
         if (contPages_.find(pg) != contPages_.end()) continue;
 
-        int longEdge = (int)std::max(ContPageW(), ContPageH());
-        if (longEdge < 160) longEdge = 160;
-        if (longEdge > 2600) longEdge = 2600;
         DIB32 d;
         if (!DecodePageThumb(doc_.path, doc_.codec, pg, d, longEdge)) continue;
 
@@ -4156,11 +4228,12 @@ void ViewerApp::ContTick() {
         break;
     }
 
-    // 只留视口附近的页，远处的扔掉省内存
+    // 只留视口附近的页，远处的扔掉省内存；高倍率下页面位图很大，只保留相邻页
     float step = ContPageH() + ContGap();
     int cur = step > 0.0f ? (int)(contScroll_ / step) : 0;
+    int keep = (longEdge > 3000) ? 1 : 3;
     for (auto it = contPages_.begin(); it != contPages_.end();) {
-        if (it->first < cur - 3 || it->first > cur + 3) {
+        if (it->first < cur - keep || it->first > cur + keep) {
             delete it->second->bmp;
             delete it->second;
             it = contPages_.erase(it);
