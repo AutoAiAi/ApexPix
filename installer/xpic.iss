@@ -2,7 +2,7 @@
 ; 使用 Inno Setup 7 编译：ISCC.exe installer\xpic.iss
 
 #define MyAppName "3A 全能看图王"
-#define MyAppVersion "1.0.4"
+#define MyAppVersion "1.0.5"
 #define MyAppPublisher "ApexPix"
 #define MyAppURL "https://autoaiai.com/apexpix/"
 #define MyAppSupportURL "https://github.com/AutoAiAi/ApexPix/issues"
