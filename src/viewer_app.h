@@ -43,7 +43,8 @@ enum BtnId {
     B_SETTINGS,
     B_FULLSCREEN,
     B_TOPMOST,   // 标题栏图钉（置顶）
-    B_SKIN,      // 标题栏皮肤（置顶右边）
+    B_WALLMOTION, // 标题栏动态桌面（置顶和皮肤中间）
+    B_SKIN,      // 标题栏皮肤（动态桌面右边）
     B_EDIT,      // 标题栏编辑（用 AiPhoto 打开，仅在支持的类型下出现）
     B_MENU,      // 标题栏菜单
     B_SHARE,     // 标题栏分享（复制到剪贴板）
@@ -93,7 +94,8 @@ enum IconId {
     IC_HEART_ON,
     IC_PRINT,
     IC_SKIN,   // 皮肤：半明半暗的圆
-    IC_EDIT    // 编辑：铅笔
+    IC_EDIT,   // 编辑：铅笔
+    IC_WALLMOTION  // 动态桌面：显示器 + 播放/动态波纹
 };
 
 // 设置窗口里的控件（同一套矩形给绘制和命中测试共用）

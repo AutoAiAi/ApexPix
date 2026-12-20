@@ -1723,6 +1723,63 @@ AiPhotoPkg FetchAiPhotoPkg() {
     return PkgFromReleaseJson(body, 0);
 }
 
+WallMotionPkg FetchWallMotionPkg() {
+    WallMotionPkg p;
+    wchar_t env[1024]{};
+    std::wstring api = L"https://api.github.com/repos/AutoAiAi/WallMotion/releases/latest";
+    if (GetEnvironmentVariableW(L"XPIC_WALLMOTION_API", env, 1024) && env[0]) api = env;
+    std::string body;
+    std::wstring err;
+    DWORD code = 0;
+    if (!HttpGetToBuffer(api, body, &err, &code)) {
+        p.error = err.empty() ? Tr(L"查不到动态桌面安装包") : err;
+        return p;
+    }
+    JVal root;
+    JParser jp(body);
+    if (!jp.parseValue(root) || root.t != JVal::OBJ) {
+        p.error = Tr(L"版本信息解析失败");
+        return p;
+    }
+    p.version = NormalizeVersion(root.str(L"tag_name"));
+    const JVal* assets = root.get(L"assets");
+    if (!assets || assets->t != JVal::ARR) {
+        p.error = Tr(L"发布里没有可下载文件");
+        return p;
+    }
+    int bestScore = 0;
+    for (const auto& a : assets->arr) {
+        if (a.t != JVal::OBJ) continue;
+        std::wstring name = a.str(L"name");
+        std::wstring url = a.str(L"browser_download_url");
+        if (name.empty() || url.empty()) continue;
+        std::wstring low = name;
+        for (auto& c : low) c = (wchar_t)towlower(c);
+        if (low.size() < 4 || low.substr(low.size() - 4) != L".exe") continue;
+        int score = 1;
+        // 优先免安装单文件，其次任意不含 setup/install 的 exe
+        if (low.find(L"wallmotion") != std::wstring::npos) score = 2;
+        if (low.find(L"setup") == std::wstring::npos &&
+            low.find(L"install") == std::wstring::npos)
+            score += 2;
+        if (low == L"3a-wallmotion.exe") score = 10;
+        if (score > bestScore) {
+            bestScore = score;
+            p.url = url;
+            p.fileName = name;
+            const JVal* sz = a.get(L"size");
+            p.size = (sz && sz->t == JVal::NUM) ? (long long)sz->num : 0;
+        }
+    }
+    if (p.url.empty()) {
+        p.error = Tr(L"发布里没有 .exe 可执行文件");
+        return p;
+    }
+    p.ok = true;
+    Log(L"wallmotion: 最新版=%ls 文件=%ls size=%lld", p.version.c_str(), p.fileName.c_str(), p.size);
+    return p;
+}
+
 bool Sha256File(const std::wstring& path, std::wstring* hex) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);

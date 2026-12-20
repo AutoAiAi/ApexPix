@@ -5,6 +5,7 @@
 #include "embedded_preview.h"
 #include "updater.h"
 #include "aiphoto_dl.h"
+#include "wallmotion_dl.h"
 #include "cdr_renderer.h"
 
 #include <windowsx.h>
@@ -522,6 +523,9 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
                     wcscmp(cmdLine, L"--aiphoto-download") == 0)) {
         return RunAiPhotoDownloader(wcscmp(cmdLine, L"--aiphoto-prompt") == 0);
     }
+
+    if (cmdLine && wcscmp(cmdLine, L"--wallmotion-download") == 0)
+        return RunWallMotionDownloader();
 
     // 隐藏模式：单独弹一次「下载安装 AiPhoto」窗口（验证进度窗与下载链路）
     if (cmdLine && wcscmp(cmdLine, L"--aiphoto-install") == 0) {
@@ -1239,6 +1243,7 @@ void ViewerApp::Layout() {
     addTitleBtn(B_SHARE, IC_SHARE);
     addTitleBtn(B_MENU, IC_HAMBURGER);
     addTitleBtn(B_SKIN, IC_SKIN);   // 置顶右边：皮肤
+    addTitleBtnT(B_WALLMOTION, IC_WALLMOTION, Tr(L"动态桌面"), S(108));  // 置顶与皮肤中间
     addTitleBtn(B_TOPMOST, IC_PIN);
     // 编辑：只在当前文件是 AiPhoto 支持的类型时出现（置顶/皮肤左侧）
     if (CanEditInAiPhoto()) addTitleBtnT(B_EDIT, IC_EDIT, Tr(L"编辑"), S(76));
@@ -2610,6 +2615,11 @@ void ViewerApp::Activate(int id) {
         }
         case B_EDIT:
             EditInAiPhoto();
+            return;
+        case B_WALLMOTION:
+            if (!SpawnWallMotionDownloader())
+                MessageBoxW(hwnd_, Tr(L"没能启动动态桌面下载窗口，请稍后重试。"),
+                            Tr(L"动态桌面"), MB_OK | MB_ICONERROR);
             return;
         case B_MENU:
         case B_MORE: {

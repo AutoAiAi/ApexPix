@@ -391,6 +391,23 @@ void ViewerApp::DrawIcon(Graphics& g, int icon, const RectF& r, Color col, float
             g.DrawLine(&pen, X(0.68f), Y(0.28f), X(0.78f), Y(0.38f));  // 笔杆接缝
             break;
         }
+        case IC_WALLMOTION: {
+            // 动态桌面：显示器里一条动态波纹 + 播放三角
+            GraphicsPath* scr = MakeRR(RectF(X(0.12f), Y(0.18f), r.Width * 0.76f, r.Height * 0.52f),
+                                       r.Width * 0.08f);
+            g.DrawPath(&pen, scr);
+            delete scr;
+            g.DrawLine(&pen, X(0.50f), Y(0.70f), X(0.50f), Y(0.84f));
+            g.DrawLine(&pen, X(0.34f), Y(0.84f), X(0.66f), Y(0.84f));
+            GraphicsPath tri;
+            tri.AddPolygon(std::vector<PointF>{PointF(X(0.42f), Y(0.32f)),
+                                               PointF(X(0.42f), Y(0.56f)),
+                                               PointF(X(0.64f), Y(0.44f))}
+                               .data(),
+                           3);
+            g.FillPath(&brush, &tri);
+            break;
+        }
         default:
             break;
     }
@@ -404,7 +421,7 @@ void ViewerApp::PaintButton(Graphics& g, const Button& b) {
 
     const bool isTitleBtn = (b.id == B_CLOSE || b.id == B_MIN || b.id == B_MAX ||
                              b.id == B_SHARE || b.id == B_MENU || b.id == B_TOPMOST ||
-                             b.id == B_SKIN || b.id == B_EDIT);
+                             b.id == B_WALLMOTION || b.id == B_SKIN || b.id == B_EDIT);
     const bool isClose = (b.id == B_CLOSE);
 
     // 标题栏按钮：扁平，悬停浅灰底（关闭按钮悬停红底）

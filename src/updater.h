@@ -62,6 +62,19 @@ struct AiPhotoPkg {
 };
 AiPhotoPkg FetchAiPhotoPkg();
 
+// ------------------------------------------------------------------ 3A 动态桌面（WallMotion）
+// 标题栏「动态桌面」按钮：点击直接下载 AutoAiAi/WallMotion 最新版
+// （GitHub releases/latest，优先免安装的单文件 3A-WallMotion.exe）。
+struct WallMotionPkg {
+    bool ok = false;
+    std::wstring url;
+    std::wstring fileName;
+    std::wstring version;
+    long long size = 0;
+    std::wstring error;
+};
+WallMotionPkg FetchWallMotionPkg();
+
 // 本地安装器目录（存在 AiPhoto-Installer.exe 时直接用，不必下载）
 std::wstring AiPhotoLocalInstaller();
 
