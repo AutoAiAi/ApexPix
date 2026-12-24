@@ -187,39 +187,93 @@ std::map<std::string, Block> ParseBlocks(const std::vector<Code>& pairs) {
 
 Color AciColor(int idx) {
     switch (idx) {
-        case 1: return Color(255, 255, 96, 96);
-        case 2: return Color(255, 240, 220, 90);
-        case 3: return Color(255, 110, 210, 110);
-        case 4: return Color(255, 90, 210, 220);
-        case 5: return Color(255, 100, 150, 240);
-        case 6: return Color(255, 220, 120, 230);
-        case 7: return Color(255, 235, 235, 235);
-        case 8: return Color(255, 150, 150, 150);
-        case 9: return Color(255, 190, 190, 190);
-        case 250:
-        case 251:
-        case 252:
-        case 253:
-        case 254: return Color(255, 120, 120, 120);
+        case 1: return Color(255, 255, 80, 80);
+        case 2: return Color(255, 250, 235, 70);
+        case 3: return Color(255, 80, 230, 110);
+        case 4: return Color(255, 80, 225, 235);
+        case 5: return Color(255, 100, 150, 245);
+        case 6: return Color(255, 225, 110, 235);
+        case 7: return Color(255, 240, 240, 240);
+        case 8: return Color(255, 130, 130, 130);
+        case 9: return Color(255, 185, 185, 185);
+        case 250: return Color(255, 70, 70, 70);
+        case 251: return Color(255, 100, 100, 100);
+        case 252: return Color(255, 135, 135, 135);
+        case 253: return Color(255, 170, 170, 170);
+        case 254: return Color(255, 205, 205, 205);
+        case 255: return Color(255, 235, 235, 235);
         default: {
             static const Color extra[] = {
-                Color(255, 230, 120, 60),  Color(255, 200, 160, 80),
-                Color(255, 160, 200, 80),  Color(255, 90, 190, 90),
-                Color(255, 80, 200, 160),  Color(255, 80, 170, 210),
+                Color(255, 240, 120, 60),  Color(255, 210, 170, 80),
+                Color(255, 160, 210, 80),  Color(255, 80, 200, 90),
+                Color(255, 80, 205, 170),  Color(255, 80, 175, 220),
             };
             return extra[(idx / 10) % 6];
         }
     }
 }
 
-Color ResolveColor(const Ent& e, Color inherited) {
-    int aci = 7;
-    if (e.Has(62)) {
-        aci = e.Int(62, 7);
-        if (aci == 0) return inherited;           // BYBLOCK
-        if (aci == 256 || aci < 0) aci = 7;       // BYLAYER / 图层关闭仍按默认显示
+std::string LowerAscii(const std::string& s) {
+    std::string r = s;
+    for (auto& c : r)
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return r;
+}
+
+struct LayerDef {
+    Color col = Color(255, 240, 240, 240);
+    bool off = false;
+};
+
+std::map<std::string, LayerDef> ParseLayers(const std::vector<Code>& pairs) {
+    std::map<std::string, LayerDef> out;
+    std::vector<Ent> all = SectionPairs(pairs, "TABLES");
+    for (auto& e : all) {
+        if (e.type != "LAYER") continue;
+        std::string name = e.Str(2);
+        if (name.empty()) continue;
+        LayerDef d;
+        int aci = e.Int(62, 7);
+        if (e.Has(420)) {
+            unsigned long tc = strtoul(e.Str(420).c_str(), nullptr, 10);
+            d.col = Color(255, (int)((tc >> 16) & 255), (int)((tc >> 8) & 255), (int)(tc & 255));
+        } else {
+            if (aci < 0) {
+                d.off = true;
+                aci = -aci;
+            }
+            d.col = AciColor(aci);
+        }
+        out[LowerAscii(name)] = d;
     }
-    return AciColor(aci);
+    return out;
+}
+
+bool ResolveColor(const Ent& e, Color inherited, const std::map<std::string, LayerDef>& layers, Color& out) {
+    if (e.Has(420)) {
+        unsigned long tc = strtoul(e.Str(420).c_str(), nullptr, 10);
+        out = Color(255, (int)((tc >> 16) & 255), (int)((tc >> 8) & 255), (int)(tc & 255));
+        return true;
+    }
+    int aci = 256;
+    if (e.Has(62)) aci = e.Int(62, 256);
+    if (aci == 0) {  // BYBLOCK
+        out = inherited;
+        return out.GetA() != 0;
+    }
+    if (aci == 256) {  // BYLAYER
+        auto it = layers.find(LowerAscii(e.Str(8, "0")));
+        if (it == layers.end()) {
+            out = AciColor(7);
+            return true;
+        }
+        if (it->second.off) return false;
+        out = it->second.col;
+        return true;
+    }
+    if (aci < 0) return false;  // 图层/图元关闭
+    out = AciColor(aci);
+    return true;
 }
 
 std::vector<PolyV> PolyVertices(const Ent& e) {
@@ -600,6 +654,7 @@ struct DrawCtx {
     Graphics* g = nullptr;
     double baseScale = 1.0;
     const std::map<std::string, Block>* blocks = nullptr;
+    const std::map<std::string, LayerDef>* layers = nullptr;
     double maxRadius = 1e30;
     long long count = 0;
     static const long long kMaxCount = 400000;
@@ -612,8 +667,24 @@ void DrawPoints(Graphics& g, const std::vector<Pt>& pts, bool closed, const Pen&
     pf.reserve(pts.size());
     for (auto& p : pts) pf.push_back(PointF((REAL)p.first, (REAL)p.second));
     if (fill && pf.size() >= 3) {
-        SolidBrush br(fillCol);
-        g.FillPolygon(&br, pf.data(), (INT)pf.size());
+        // 跳过 CAD 里充当背景/遮罩的超大半透明填充（整页大色块），保持黑底显示
+        bool hugeBackdrop = false;
+        if (fillCol.GetA() < 255) {
+            RectF clip;
+            if (g.GetVisibleClipBounds(&clip) == Ok && clip.Width > 0 && clip.Height > 0) {
+                float x0 = pf[0].X, x1 = pf[0].X, y0 = pf[0].Y, y1 = pf[0].Y;
+                for (size_t i = 1; i < pf.size(); ++i) {
+                    x0 = std::min(x0, pf[i].X); x1 = std::max(x1, pf[i].X);
+                    y0 = std::min(y0, pf[i].Y); y1 = std::max(y1, pf[i].Y);
+                }
+                float cw = std::max(1.0f, clip.Width), ch = std::max(1.0f, clip.Height);
+                if ((x1 - x0) * (y1 - y0) > cw * ch * 0.45f) hugeBackdrop = true;
+            }
+        }
+        if (!hugeBackdrop) {
+            SolidBrush br(fillCol);
+            g.FillPolygon(&br, pf.data(), (INT)pf.size());
+        }
     }
     if (closed && pf.size() >= 3)
         g.DrawPolygon(&pen, pf.data(), (INT)pf.size());
@@ -674,8 +745,10 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
         const Ent& e = ents[k];
         const std::string& t = e.type;
         if (t == "VERTEX" || t == "SEQEND" || t == "ENDBLK" || t == "BLOCK") continue;
-        Color col = ResolveColor(e, inherited);
-        double penWorld = 1.4 / std::max(1e-9, ctx.baseScale * curScale);
+        static const std::map<std::string, LayerDef> kNoLayers;
+        Color col;
+        if (!ResolveColor(e, inherited, ctx.layers ? *ctx.layers : kNoLayers, col)) continue;
+        double penWorld = 1.25 / std::max(1e-9, ctx.baseScale * curScale);
         if (penWorld < 1e-7) penWorld = 1e-7;
         Pen pen(col, (REAL)penWorld);
         pen.SetLineJoin(LineJoinRound);
@@ -797,6 +870,7 @@ bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim) {
 
     std::vector<Ent> ents = SectionPairs(pairs, "ENTITIES");
     std::map<std::string, Block> blocks = ParseBlocks(pairs);
+    std::map<std::string, LayerDef> layers = ParseLayers(pairs);
 
     // 稳健包围盒：自动排除离群标注和损坏的大半径图元
     Bounds rawb;
@@ -831,7 +905,7 @@ bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim) {
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
         g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-        g.Clear(Color(255, 14, 18, 22));
+        g.Clear(Color(255, 0, 0, 0));
 
         double cxWorld = (bb.x0 + bb.x1) / 2.0;
         double cyWorld = (bb.y0 + bb.y1) / 2.0;
@@ -843,6 +917,7 @@ bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim) {
         ctx.g = &g;
         ctx.baseScale = scale;
         ctx.blocks = &blocks;
+        ctx.layers = &layers;
         ctx.maxRadius = std::max(spanX, spanY) * 2.0;
         DrawEntities(g, ents, blocks, ctx, AciColor(7), 1.0, 0);
     }
