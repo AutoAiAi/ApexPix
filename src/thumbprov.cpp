@@ -16,6 +16,7 @@
 #include <gdiplus.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <mutex>
 
 // {9C6E1B7A-3C0D-4B57-8A2E-5F1D2C3B4A61}
@@ -267,9 +268,23 @@ class ThumbProvider : public IThumbnailProvider,
         EnsureGdiplus();
         HBITMAP hbm = nullptr;
         {
-            Gdiplus::Bitmap bmp(png, FALSE);
-            if (bmp.GetLastStatus() == Gdiplus::Ok)
-                bmp.GetHBITMAP(Gdiplus::Color(0, 0, 0, 0), &hbm);
+            // Shell 要求回传 cx×cx 正方形缩略图；等比缩放居中留白，避免竖图被裁掉上下
+            Gdiplus::Bitmap src(png, FALSE);
+            if (src.GetLastStatus() == Gdiplus::Ok) {
+                UINT sw = src.GetWidth(), sh = src.GetHeight();
+                Gdiplus::Bitmap sq(cx, cx, PixelFormat32bppPARGB);
+                if (sq.GetLastStatus() == Gdiplus::Ok && sw > 0 && sh > 0) {
+                    Gdiplus::Graphics g(&sq);
+                    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+                    float k = std::min((float)cx / sw, (float)cx / sh);
+                    float dw = sw * k, dh = sh * k;
+                    g.DrawImage(&src, Gdiplus::RectF((cx - dw) * 0.5f, (cx - dh) * 0.5f, dw, dh),
+                                0, 0, (Gdiplus::REAL)sw, (Gdiplus::REAL)sh, Gdiplus::UnitPixel);
+                    sq.GetHBITMAP(Gdiplus::Color(0, 0, 0, 0), &hbm);
+                }
+            }
         }
         DeleteFileW(png);
         Cleanup();
