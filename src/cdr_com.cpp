@@ -389,7 +389,7 @@ bool ExportInProcess(const std::wstring& cdr, const std::wstring& pdf, CdrVector
     // 内容外框（文档单位）；单位换算等 PDF 出来后用页宽反推
     // 放在发布之后：几千个对象逐个取 BoundingBox 很耗时，也会让文档状态变复杂
     double l = 1e30, b = 1e30, r = -1e30, t = -1e30;
-    double pageW = 0;
+    double pageW = 0, pageH = 0;
     if (pdfOk) {
         Disp pages;
         if (GetObj(doc, L"Pages", pages)) {
@@ -398,6 +398,7 @@ bool ExportInProcess(const std::wstring& cdr, const std::wstring& pdf, CdrVector
             Disp page;
             if (GetItem(pages, L"Item", 1, page)) {
                 GetNum(page, L"SizeWidth", pageW);
+                GetNum(page, L"SizeHeight", pageH);
                 Disp shapes;
                 if (GetObj(page, L"Shapes", shapes)) {
                     double n = 0;
@@ -450,10 +451,21 @@ bool ExportInProcess(const std::wstring& cdr, const std::wstring& pdf, CdrVector
         double k = 72.0;
         double w = 0, h = 0;
         if (PdfPageSizePts(pdf, &w, &h) && pageW > 0 && w > 0) k = w / pageW;
-        box.l = l * k;
-        box.b = b * k;
-        box.r = r * k;
-        box.t = t * k;
+        // 只取页面内部可见范围，避免把跨页/页外对象并进来导致整页裁切错位
+        if (pageW > 0) {
+            l = std::max(0.0, l);
+            r = std::min(pageW, r);
+        }
+        if (pageH > 0) {
+            b = std::max(0.0, b);
+            t = std::min(pageH, t);
+        }
+        if (r - l > 1 && t - b > 1) {
+            box.l = l * k;
+            box.b = b * k;
+            box.r = r * k;
+            box.t = t * k;
+        }
     }
     return true;
 }

@@ -558,6 +558,15 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
             bool parsed = DecodeCdrFile(path, out, maxDim, pageIndex, &pc);
             bool hasBitmaps = CdrHasEmbeddedBitmaps(path);
             if (parsed && out.w > 0) {
+                // libcdr 把多页/隐藏层拼成横向超宽版面（内容范围远超页面框）时，
+                // 本机若装有 CorelDRAW，优先用它的矢量 PDF 出图，版面最准确。
+                if (CdrLastContentOverflow() && CdrComAvailable()) {
+                    CdrVector vec;
+                    if (CdrExportVectorPdf(path, vec) && serveVector(vec)) {
+                        g_sceneNote = Tr(L"CorelDRAW 矢量出图");
+                        return true;
+                    }
+                }
                 if (pageCount) *pageCount = pc;
                 // 有 Bitmaps.dat 却一张都没解出来：照片在容器/PowerClip 里，
                 // SVG 那条路一样解不出，但文字排版至少是对的，仍然用这份。

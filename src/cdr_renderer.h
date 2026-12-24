@@ -14,6 +14,8 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
                    int* pageCount = nullptr);
 // 上一次矢量解析实际识别出的位图对象数量（0 表示整份文档没有可绘制的位图）
 long CdrRasterCount();
+// 上一次解析的内容范围明显超出页面框（疑似 libcdr 把多页/隐藏层拼进同一页）
+bool CdrLastContentOverflow();
 
 // 调试：把某一页的图元清单追加到文本文件（排查“图片没进框 / 文字排版不对”用）
 bool CdrDumpFigures(const std::wstring& path, int pageIndex, const std::wstring& outTxt);

@@ -2806,6 +2806,11 @@ void DrawShapeFig(Graphics& g, Fig& f)
     if (st.fill == 1 && !upgradeImg) {
         Color c = st.fillColor;
         float a = ramp ? rampAlpha(0.5f) : st.opacity;
+        // 大块实色描边矩形被 libcdr 标成极低透明度（如名片底色 15%），
+        // Corel 实际按不透明实色显示。
+        if (st.fill == 1 && st.stroke != 0 && a <= 0.25f &&
+            shapeBB.Width * shapeBB.Height > 5000)
+            a = 1.0f;
         if (a < 1.0f)
             c = Color((BYTE)(c.GetAlpha() * a + 0.5f), c.GetRed(), c.GetGreen(), c.GetBlue());
         SolidBrush brush(c);
@@ -3514,9 +3519,13 @@ void ApplyCdrPreviewFallback(const std::wstring& path, DIB32& out)
 
 long CdrRasterCount() { return dbgGraphicImages + dbgFillImages; }
 
+namespace { bool g_cdrContentOverflow = false; }
+bool CdrLastContentOverflow() { return g_cdrContentOverflow; }
+
 bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageIndex, int* pageCount)
-{
+{ // NOLINT
     out = DIB32();
+    g_cdrContentOverflow = false;
     dbgGraphicImages = 0;
     dbgFillImages = 0;
     dbgFillBytes = 0;
@@ -4231,6 +4240,9 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
     // 画稿裁成只剩一角（展厅施工、房地产喜报）。只有显式设 CDR_VIEW_PAGE 才按页面取景。
     if (hasContent) view = contentB;
     if (getenv("CDR_VIEW_PAGE") && pageR.Width > 0 && pageR.Height > 0) view = pageR;
+    if (hasContent && pageR.Width > 0 && pageR.Height > 0 &&
+        (contentB.Width > pageR.Width * 1.4f || contentB.Height > pageR.Height * 1.4f))
+        g_cdrContentOverflow = true;
     if (view.Width <= 0 || view.Height <= 0) view = (hasContent ? contentB : pageR);
     if (view.Width <= 0 || view.Height <= 0) return false;
 
