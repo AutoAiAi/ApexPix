@@ -6,6 +6,8 @@
 #include "updater.h"
 #include "aiphoto_dl.h"
 #include "wallmotion_dl.h"
+#include "dwg_dl.h"
+#include "dwg_plugin.h"
 #include "cdr_renderer.h"
 
 #include <windowsx.h>
@@ -40,7 +42,7 @@ const wchar_t* kSupportedExts[] = {
     L".avif", L".avifs", L".heic", L".heif", L".hif",  L".avci", L".heics", L".heifs",
     L".avcs", L".dds",  L".wdp",  L".jxr",  L".qoi",  L".emf",  L".wmf",  L".svg",
     L".psd",  L".psb",
-    L".pdf",  L".ai",   L".eps",  L".ps",   L".cdr",  L".exr",  L".dxf",
+    L".pdf",  L".ai",   L".eps",  L".ps",   L".cdr",  L".exr",  L".dxf",  L".dwg",
     L".3fr",  L".ari",  L".arw",  L".bay",  L".cap",  L".cr2",  L".cr3",  L".crw",
     L".dcs",  L".dcr",  L".drf",  L".eip",  L".erf",  L".fff",  L".iiq",  L".k25",
     L".kdc",  L".mef",  L".mos",  L".mrw",  L".nef",  L".nrw",  L".orf",  L".ori",
@@ -59,7 +61,7 @@ bool IsImageFile(const std::wstring& name) {
 
 // 左右键翻页只走"普通图片"；设计稿/文档类（psd/pdf/cdr/ai/eps/ps/dxf）不参与翻页
 const wchar_t* kNoPagingExts[] = {L".psd", L".psb", L".pdf", L".ai",
-                                  L".eps", L".ps",  L".cdr", L".dxf"};
+                                  L".eps", L".ps",  L".cdr", L".dxf", L".dwg"};
 
 bool IsPagingImage(const std::wstring& name) {
     if (!IsImageFile(name)) return false;
@@ -526,6 +528,9 @@ int ViewerApp::Run(HINSTANCE hInst, const wchar_t* cmdLine) {
 
     if (cmdLine && wcscmp(cmdLine, L"--wallmotion-download") == 0)
         return RunWallMotionDownloader();
+
+    if (cmdLine && wcscmp(cmdLine, L"--dwg-download") == 0)
+        return RunDwgPluginDownloader();
 
     // 隐藏模式：单独弹一次「下载安装 AiPhoto」窗口（验证进度窗与下载链路）
     if (cmdLine && wcscmp(cmdLine, L"--aiphoto-install") == 0) {
@@ -3732,9 +3737,21 @@ void ViewerApp::LoadIndex(int index) {
         pageThumbPath_.clear();
     }
     if (!doc_.Load(files_[index].path)) {
-        std::wstring fmt = doc_.format;
-        if (fmt.empty()) fmt = Tr(L"这个");
-        errMsg_ = Tr(L"暂不支持打开 ") + fmt + Tr(L" 文件");
+        if (doc_.codec == Codec::Dwg) {
+            if (!DwgPluginInstalled()) {
+                errMsg_ = Tr(L"打开 DWG 需要先下载 DWG 打开插件");
+                if (MessageBoxW(hwnd_,
+                                Tr(L"打开 DWG 图纸需要单独下载「DWG 打开插件」（约 9 MB）。\n\n现在下载并安装吗？"),
+                                Tr(L"DWG 打开插件"), MB_YESNO | MB_ICONQUESTION) == IDYES)
+                    SpawnDwgPluginDownloader();
+            } else {
+                errMsg_ = Tr(L"DWG 图纸解析失败");
+            }
+        } else {
+            std::wstring fmt = doc_.format;
+            if (fmt.empty()) fmt = Tr(L"这个");
+            errMsg_ = Tr(L"暂不支持打开 ") + fmt + Tr(L" 文件");
+        }
     } else {
         // PSD 兼容模式：优先用文件内嵌的合成预览图（对特殊混合/效果更保险）
         {
@@ -5284,6 +5301,15 @@ void ViewerApp::LayoutSettings() {
         add(4, OPT_ABOUT_AIPHOTO, Tr(L"下载并安装 AiPhoto"), S(28));
         note(Tr(L"约 125 MB，8 线程加速；下载在独立窗口，关掉看图王也不中断。"));
         gap();
+        sect(Tr(L"DWG 打开插件"));
+        {
+            bool installed = DwgPluginInstalled();
+            note(installed ? Tr(L"已安装，可直接打开 .dwg 图纸。")
+                           : Tr(L"DWG 图纸需要单独下载插件（约 9 MB），不随主程序安装。"));
+            add(4, OPT_ABOUT_DWG, installed ? Tr(L"打开 DWG 插件目录") : Tr(L"下载 DWG 打开插件"),
+                S(28));
+        }
+        gap();
         sect(Tr(L"软件更新"));
         {
             std::wstring ver = Tr(L"当前版本  ") + Upd::CurrentVersion();
@@ -5527,6 +5553,14 @@ void ViewerApp::ClickSetting(int id) {
         case OPT_ABOUT_AIPHOTO:
             // 独立进程下载，关掉看图王不影响
             SpawnAiPhotoDownloader(false);
+            return;
+        case OPT_ABOUT_DWG:
+            if (DwgPluginInstalled()) {
+                std::wstring dir = DwgPluginDir();
+                ShellExecuteW(hwnd_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            } else {
+                SpawnDwgPluginDownloader();
+            }
             return;
         case OPT_SLIDE_SEQ: cfg_.slideOrder = 0; break;
         case OPT_SLIDE_RAND: cfg_.slideOrder = 1; break;

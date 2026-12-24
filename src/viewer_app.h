@@ -181,6 +181,7 @@ enum {
     OPT_ABOUT_SITE,
     OPT_ABOUT_GROUP,
     OPT_ABOUT_AIPHOTO,
+    OPT_ABOUT_DWG,
     // 常规页顶部：界面语言
     OPT_LANG = 470
 };

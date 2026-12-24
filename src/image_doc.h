@@ -42,6 +42,7 @@ enum class Codec {
     Cdr,      // CorelDRAW：内置 libcdr 解析 + 自绘完整矢量
     Exr,      // OpenEXR 扫描线图像
     Dxf,      // CAD 简易矢量预览
+    Dwg,      // DWG：需单独下载的 DWG 打开插件（转 DXF 后复用矢量渲染）
     Heif,     // HEIC / HEIF / AVIF：内置 libheif + libde265
     Wic  // 系统 WIC：光栅 + RAW 兜底
 };

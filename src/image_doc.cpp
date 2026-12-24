@@ -10,6 +10,7 @@
 #include "exr_decoder.h"
 #include "heic_decoder.h"
 #include "dxf_renderer.h"
+#include "dwg_plugin.h"
 #include "cdr_renderer.h"
 #include "cdr_preview.h"
 #include "cdr_com.h"
@@ -114,7 +115,7 @@ const std::wstring& NameForExt(const std::wstring& e) {
         {L"hif", L"HEIF"},    {L"avci", L"HEIF"},   {L"heics", L"HEIF"},  {L"heifs", L"HEIF"},
         {L"avcs", L"HEIF"},   {L"dds", L"DDS"},     {L"wdp", L"JPEG XR"}, {L"jxr", L"JPEG XR"},
         {L"qoi", L"QOI"},     {L"emf", L"EMF"},     {L"wmf", L"WMF"},     {L"svg", L"SVG"},
-        {L"ai", L"AI"},       {L"cdr", L"CDR"},     {L"dxf", L"DXF"},     {L"eps", L"EPS"},
+        {L"ai", L"AI"},       {L"cdr", L"CDR"},     {L"dxf", L"DXF"},     {L"dwg", L"DWG"},     {L"eps", L"EPS"},
         {L"pdf", L"PDF"},     {L"psd", L"PSD"},     {L"psb", L"PSB"},     {L"exr", L"EXR"},
         {L"jxl", L"JPEG XL"}, {L"3fr", L"RAW"},     {L"ari", L"RAW"},     {L"arw", L"RAW"},
         {L"bay", L"RAW"},     {L"cap", L"RAW"},     {L"cr2", L"RAW"},     {L"cr3", L"RAW"},
@@ -201,6 +202,10 @@ Codec SniffCodec(const uint8_t* head, size_t len, const std::wstring& path) {
                 if (memcmp(head + i, "x-vnd.corel", 11) == 0) return Codec::Cdr;
             }
         }
+        // AutoCAD DWG：AC10xx（R10~R2018 文件头）
+        if (len >= 6 && memcmp(head, "AC10", 4) == 0 && head[4] >= '0' && head[4] <= '9' &&
+            head[5] >= '0' && head[5] <= '9')
+            return Codec::Dwg;
         // OpenEXR：76 2F 31 01
         if (head[0] == 0x76 && head[1] == 0x2F && head[2] == 0x31 && head[3] == 0x01) return Codec::Exr;
         // HEIC / HEIF / AVIF：ISO BMFF，[4..7]="ftyp"，brand 在 [8..11]
@@ -220,6 +225,7 @@ Codec SniffCodec(const uint8_t* head, size_t len, const std::wstring& path) {
     if (e0 == L"ai" || e0 == L"eps" || e0 == L"ps") return Codec::Preview;
     if (e0 == L"cdr") return Codec::Cdr;
     if (e0 == L"dxf") return Codec::Dxf;
+    if (e0 == L"dwg") return Codec::Dwg;
     std::wstring e = LowerExt(path);
     if (e == L"emf") return Codec::Emf;
     if (e == L"wmf") return Codec::Wmf;
@@ -463,6 +469,7 @@ std::wstring DetectFormatName(const std::wstring& path) {
             head[8] == 'C' && head[9] == 'D' && head[10] == 'R')
             return L"CorelDRAW";
         if (head[0] == 'P' && head[1] == 'K' && head[2] == 0x03 && head[3] == 0x04) return L"CorelDRAW";
+        if (head[0] == 'A' && head[1] == 'C' && head[2] == '1' && head[3] == '0') return L"DWG";
     }
     return NameForExt(LowerExt(path));
 }
@@ -634,6 +641,8 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
             if (DecodeWicFile(path, out, maxDim)) return true;
             // 退路 2：容器里带的预览图
             return DecodeEmbeddedPreview(path, out, maxDim);
+        case Codec::Dwg:
+            return DecodeDwgFile(path, out, maxDim);
         case Codec::Dxf:
             return DecodeDxfFile(path, out, maxDim);
         default:

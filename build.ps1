@@ -118,6 +118,7 @@ try {
                  'psd_decoder.cpp', 'embedded_preview.cpp', 'exr_decoder.cpp', 'dxf_renderer.cpp',
                  'pdf_renderer.cpp', 'ps_renderer.cpp', 'cmyk_profile.cpp', 'updater.cpp', 'aiphoto_dl.cpp',
                  'wallmotion_dl.cpp',
+                 'dwg_plugin.cpp', 'dwg_dl.cpp',
                  'heic_decoder.cpp')
     if ($haveCdr) { $sources += @('cdr_renderer.cpp', 'cdr_preview.cpp', 'cdr_com.cpp', 'cdr_svg.cpp') }
     $args = @()

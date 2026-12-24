@@ -944,7 +944,7 @@ void ViewerApp::PaintEmptyState(Graphics& g) {
     static const wchar_t* kFmtLines[] = {
         L"JPG · JPEG · PNG · BMP · GIF · WebP · TIFF · TIF · ICO · CUR",
         L"HEIC · HEIF · AVIF · JXR · QOI · DDS · EXR · PSD · PSB",
-        L"PDF · AI · EPS · PS · SVG · CDR · DXF · EMF · WMF",
+        L"PDF · AI · EPS · PS · SVG · CDR · DXF · DWG · EMF · WMF",
         L"RAW：CR2 · CR3 · NEF · ARW · DNG · RAF · ORF · RW2"};
     for (int i = 0; i < 4; ++i) {
         Text(g, kFmtLines[i], fSmall_, RectF(box.X + SF(20), box.Y + SF(188) + i * SF(20),
