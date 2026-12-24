@@ -1,12 +1,12 @@
-﻿#pragma once
+#pragma once
 // 自动更新：从 GitHub 仓库 AutoAiAi/ApexPix 的 Release 取最新版本
 // （做法参照 AiPhoto：查版本 → 后台下载 → 校验 PE 头 → 结束后台替换 exe 再启动）
 #include <windows.h>
 #include <string>
 #include <vector>
 
-#define XPIC_VERSION L"1.0.6"
-#define XPIC_VERSION_ANSI "1.0.6.0"
+#define XPIC_VERSION L"1.0.7"
+#define XPIC_VERSION_ANSI "1.0.7.0"
 
 namespace Upd {
 
