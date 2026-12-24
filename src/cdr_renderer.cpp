@@ -4575,6 +4575,161 @@ bool DecodeCdrFile(const std::wstring& path, DIB32& out, int maxDim, int pageInd
         }
     }
 
+    // 纯矢量重复图案填充（底纹）：libcdr 把花纹平铺单元吐成一个 orphan 段，
+    // 但没有把它挂到任何容器的 PowerClip 上（容器只剩一块纯色底）。这里识别
+    // 这种「大幅、单色、由重复小图元铺成」的 orphan 瓷砖，求出它的二维平移
+    // 周期，再把瓷砖按周期复制到页面上的纯色大矩形里并按容器轮廓裁剪。
+    if (!getenv("CDR_PATTERN_OFF")) {
+        const double vArea = (double)view.Width * (double)view.Height;
+        for (auto& kv : orphanBox) {
+            const int unit = kv.first;
+            if (unit < 0x40000000 || orphanClipShape.count(unit)) continue;
+            if (unitImages.find(unit) != unitImages.end()) continue;
+            std::vector<const Fig*> tile;
+            for (auto& f : painter.figs()) {
+                if (f->page == pageIndex && f->unit == unit && f->kind == Fig::Shape &&
+                    !f->hasClip && f->st.fill == 1 && f->st.fillImg.empty() && f->st.stops.empty())
+                    tile.push_back(f.get());
+            }
+            if (tile.size() < 500) continue;
+            const RectF& sb = kv.second;
+            if (sb.Width <= 0 || sb.Height <= 0) continue;
+            if ((double)sb.Width * sb.Height < vArea * 0.08) continue;
+            const Color tc = tile[0]->st.fillColor;
+            bool sameColor = true;
+            for (const Fig* f : tile)
+                if (f->st.fillColor.GetRed() != tc.GetRed() ||
+                    f->st.fillColor.GetGreen() != tc.GetGreen() ||
+                    f->st.fillColor.GetBlue() != tc.GetBlue()) { sameColor = false; break; }
+            if (!sameColor) continue;
+
+            // 取尺寸较大的图元（文字/logo 标记）中心，拟合重复格点的基向量
+            std::vector<PointF> marks;
+            for (const Fig* f : tile) {
+                RectF b;
+                if (f->path.GetBounds(&b) != Ok) continue;
+                if (b.Width > sb.Width * 0.008f && b.Width < sb.Width * 0.1f)
+                    marks.push_back(PointF(b.X + b.Width * 0.5f, b.Y + b.Height * 0.5f));
+            }
+            if (marks.size() < 16) continue;
+            PointF v1(0, 0), v2(0, 0);
+            double d1 = 1e30, d2 = 1e30;
+            for (size_t i = 1; i < marks.size(); ++i) {
+                const double dx = marks[i].X - marks[0].X, dy = marks[i].Y - marks[0].Y;
+                const double dd = dx * dx + dy * dy;
+                if (dd > 16.0 && dd < d1) { d1 = dd; v1 = PointF((REAL)dx, (REAL)dy); }
+            }
+            if (d1 > 1e29) continue;
+            for (size_t i = 1; i < marks.size(); ++i) {
+                const double dx = marks[i].X - marks[0].X, dy = marks[i].Y - marks[0].Y;
+                const double dd = dx * dx + dy * dy;
+                const double cross = fabs((double)v1.X * dy - (double)v1.Y * dx);
+                if (dd > 16.0 && dd < d2 && cross > sqrt(d1 * dd) * 0.2) {
+                    d2 = dd; v2 = PointF((REAL)dx, (REAL)dy);
+                }
+            }
+            if (d2 > 1e29) continue;
+            auto gridSpan = [&](const PointF& v) -> int {
+                const double vv = (double)v.X * v.X + (double)v.Y * v.Y;
+                if (vv < 1e-6) return 0;
+                double lo = 1e30, hi = -1e30;
+                for (const PointF& p : marks) {
+                    const double u = ((p.X - marks[0].X) * v.X + (p.Y - marks[0].Y) * v.Y) / vv;
+                    lo = std::min(lo, u);
+                    hi = std::max(hi, u);
+                }
+                int n = (int)floor(hi - lo + 0.5) + 1;
+                if (n < 2) n = 2;
+                if (n > 64) n = 64;
+                return n;
+            };
+            const int n1 = gridSpan(v1), n2 = gridSpan(v2);
+            const PointF P1(v1.X * n1, v1.Y * n1), P2(v2.X * n2, v2.Y * n2);
+
+            // 容器：大块的纯色实心矩形（无描边、无渐变/图片填充）
+            std::vector<const Fig*> containers;
+            for (auto& s : painter.figs()) {
+                if (s->page != pageIndex || s->unit >= 0) continue;
+                if (s->kind != Fig::Shape || s->hasClip || s->toBack) continue;
+                if (s->st.fill != 1 || s->st.stroke != 0 || !s->st.fillImg.empty() || !s->st.stops.empty())
+                    continue;
+                if (s->st.opacity < 0.9f) continue;
+                INT pc = s->path.GetPointCount();
+                if (pc < 3 || pc > 16) continue;
+                RectF b;
+                if (s->path.GetBounds(&b) != Ok) continue;
+                const double ba = (double)b.Width * b.Height;
+                if (ba < vArea * 0.03) continue;
+                containers.push_back(s.get());
+            }
+            if (containers.empty() || containers.size() > 12) continue;
+
+            std::vector<std::vector<std::unique_ptr<Fig>>> adds(containers.size());
+            size_t totalAdds = 0;
+            unsigned synthId = 0x50000000u;
+            const float tcx = (sb.X + sb.X + sb.Width) * 0.5f;
+            const float tcy = (sb.Y + sb.Y + sb.Height) * 0.5f;
+            for (size_t ci = 0; ci < containers.size(); ++ci) {
+                const Fig* cont = containers[ci];
+                RectF cb;
+                if (cont->path.GetBounds(&cb) != Ok) continue;
+                // 让一块瓷砖的中心对准容器中心，再向四周按周期铺满
+                const float baseTx = (cb.X + cb.Width * 0.5f) - tcx;
+                const float baseTy = (cb.Y + cb.Height * 0.5f) - tcy;
+                for (int ii = -2; ii <= 2; ++ii) {
+                    for (int jj = -2; jj <= 2; ++jj) {
+                        const float tx = baseTx + ii * P1.X + jj * P2.X;
+                        const float ty = baseTy + ii * P1.Y + jj * P2.Y;
+                        RectF tb(sb.X + tx, sb.Y + ty, sb.Width, sb.Height);
+                        RectF hit(0, 0, 0, 0);
+                        if (!RectF::Intersect(hit, tb, cb) || hit.Width <= 0 || hit.Height <= 0)
+                            continue;
+                        for (const Fig* tf : tile) {
+                            RectF fb;
+                            if (tf->path.GetBounds(&fb) != Ok) continue;
+                            fb.X += tx; fb.Y += ty;
+                            if (fb.X >= cb.X + cb.Width || fb.X + fb.Width <= cb.X ||
+                                fb.Y >= cb.Y + cb.Height || fb.Y + fb.Height <= cb.Y)
+                                continue;
+                            std::unique_ptr<Fig> c = CloneFig(tf);
+                            Matrix xm(1, 0, 0, 1, tx, ty);
+                            c->path.Transform(&xm);
+                            c->unit = (int)++synthId;
+                            c->page = pageIndex;
+                            c->hasXf = false;
+                            c->hasClip = false;
+                            c->toBack = false;
+                            c->wmClip = nullptr;
+                            c->blendIdx = -1;
+                            orphanClipShape[c->unit] = cont;
+                            adds[ci].push_back(std::move(c));
+                            ++totalAdds;
+                        }
+                    }
+                }
+            }
+            if (totalAdds == 0) continue;
+            if (getenv("CDR_DEBUG_CLIP"))
+                fprintf(stderr, "[pattern] unit=%d tile=%zu marks=%zu n=%dx%d period=(%.1f,%.1f)/(%.1f,%.1f) containers=%zu copies=%zu\n",
+                        unit, tile.size(), marks.size(), n1, n2, P1.X, P1.Y, P2.X, P2.Y,
+                        containers.size(), totalAdds);
+            // 把克隆的图案图元插到各自容器图元后面，保持原有 z 序
+            auto& figs = painter.figs();
+            std::vector<std::unique_ptr<Fig>> rebuilt;
+            rebuilt.reserve(figs.size() + totalAdds);
+            for (auto& up : figs) {
+                const Fig* raw = up.get();
+                rebuilt.push_back(std::move(up));
+                for (size_t ci = 0; ci < containers.size(); ++ci) {
+                    if (containers[ci] != raw) continue;
+                    for (auto& add : adds[ci]) rebuilt.push_back(std::move(add));
+                    break;
+                }
+            }
+            figs.swap(rebuilt);
+        }
+    }
+
     // 文字排版宽度：libcdr 给的文本框常常比它所在的版块宽得多（例如 553pt 的框
     // 实际排在 340pt 的海报里），按框宽排就整行冲出画面。这里找“包含文字起点、
     // 比文本框窄、且够高”的填充形状当作版块，把排版宽度收到版块右边。

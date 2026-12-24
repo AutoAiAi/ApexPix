@@ -162,6 +162,19 @@ bool ReadWholeFile(const std::wstring& path, std::vector<BYTE>& out) {
 
 Codec SniffCodec(const uint8_t* head, size_t len, const std::wstring& path) {
     if (head && len >= 4) {
+        // 常见位图先按魔数认定为 WIC，避免文件头里的 SVG 元数据（如 PNG 的 C2PA
+        // caBX 内容凭证中内嵌 OpenAI 图标 SVG）被误判成 SVG 而显示成水印图标
+        static const uint8_t kPng[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        if (len >= 8 && memcmp(head, kPng, 8) == 0) return Codec::Wic;
+        if (len >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF) return Codec::Wic;
+        if (len >= 6 && (memcmp(head, "GIF87a", 6) == 0 || memcmp(head, "GIF89a", 6) == 0))
+            return Codec::Wic;
+        if (head[0] == 'B' && head[1] == 'M') return Codec::Wic;
+        if (len >= 4 && ((head[0] == 'I' && head[1] == 'I' && head[2] == 0x2A && head[3] == 0x00) ||
+                         (head[0] == 'M' && head[1] == 'M' && head[2] == 0x00 && head[3] == 0x2A)))
+            return Codec::Wic;
+        if (len >= 12 && memcmp(head, "RIFF", 4) == 0 && memcmp(head + 8, "WEBP", 4) == 0)
+            return Codec::Wic;
         if (head[0] == 'q' && head[1] == 'o' && head[2] == 'i' && head[3] == 'f') return Codec::Qoi;
         // EMF：ENHMETAHEADER.iType = 1 (LE)
         if (head[0] == 0x01 && head[1] == 0x00 && head[2] == 0x00 && head[3] == 0x00)
