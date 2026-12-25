@@ -155,11 +155,30 @@ bool InstallDwgPluginZip(const std::wstring& zip, std::wstring* err) {
     std::wstring tmp = Upd::PackagesDir() + L"\\DwgPlugin_tmp_" + std::to_wstring(GetCurrentProcessId());
     RemoveTreeQuiet(tmp);
     CreateDirectoryW(tmp.c_str(), nullptr);
-    std::wstring exeOut, zerr;
-    if (!Upd::ExtractZip(zip, tmp, &exeOut, &zerr)) {
-        if (err) *err = zerr.empty() ? Tr(L"插件解压失败") : zerr;
-        RemoveTreeQuiet(tmp);
-        return false;
+    {
+        // 插件包只有 dll（没有 exe），直接用 PowerShell Expand-Archive 解压
+        std::wstring cmd = L"powershell -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive "
+                           L"-LiteralPath '" + zip + L"' -DestinationPath '" + tmp + L"' -Force\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+        buf.push_back(0);
+        DWORD wr = 1;
+        if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                           nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 60000);
+            GetExitCodeProcess(pi.hProcess, &wr);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (wr != 0) {
+            if (err) *err = Tr(L"插件解压失败");
+            RemoveTreeQuiet(tmp);
+            return false;
+        }
     }
     // 把解压出来的全部文件（dll / 许可文件）复制到插件目录
     WIN32_FIND_DATAW fd{};
