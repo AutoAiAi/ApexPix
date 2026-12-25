@@ -20,11 +20,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "ApexPix"
             VALUE "FileDescription",  "3A 全能看图王"
-            VALUE "FileVersion",      "1.0.7.0"
+            VALUE "FileVersion",      "1.0.8.0"
             VALUE "InternalName",     "ApexPix"
             VALUE "LegalCopyright",   "Copyright (C) 2026"
             VALUE "ProductName",      "3A 全能看图王"
-            VALUE "ProductVersion",   "1.0.7"
+            VALUE "ProductVersion",   "1.0.8"
         END
     END
     BLOCK "VarFileInfo"
