@@ -1013,6 +1013,13 @@ struct DwgObj {
     std::vector<uint32_t> refs;
     bool hasExtr = false;
     double ex = 0, ey = 0, ez = 1;
+    // LWPOLYLINE flag / POLYLINE_2D flag
+    int lwflag = 0;
+    // VERTEX_2D / VERTEX_3D
+    double px = 0, py = 0, pz = 0, bulge = 0, startW = 0, endW = 0;
+    bool hasPoint = false;
+    // ATTRIB
+    int attrFlags = 0;
 };
 
 static void AppendUtf8(std::string& out, unsigned int cp) {
@@ -1444,6 +1451,19 @@ struct JsonCur {
                 if (!Bool(o.off)) return false;
             } else if (k == "frozen") {
                 if (!Bool(o.frozen)) return false;
+            } else if (k == "flag") {
+                if (!Int(o.lwflag)) return false;
+            } else if (k == "point") {
+                if (!Point(o.px, o.py, &o.pz)) return false;
+                o.hasPoint = true;
+            } else if (k == "bulge") {
+                if (!Num(o.bulge)) return false;
+            } else if (k == "start_width") {
+                if (!Num(o.startW)) return false;
+            } else if (k == "end_width") {
+                if (!Num(o.endW)) return false;
+            } else if (k == "attr_flags") {
+                if (!Int(o.attrFlags)) return false;
             } else if (k == "extrusion") {
                 o.ez = 0;
                 if (!Point(o.ex, o.ey, &o.ez)) return false;
@@ -1489,11 +1509,13 @@ static void ApplyObjColorAndLayer(const DwgObj& o, const std::map<uint32_t, std:
 }
 
 static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>& blockName,
-                          const std::map<uint32_t, std::string>& layerName, std::vector<Ent>& out) {
+                          const std::map<uint32_t, std::string>& layerName, std::vector<Ent>& out,
+                          const std::vector<DwgObj>* all = nullptr) {
     const std::string& k = o.kind;
     if (k.empty() || k == "BLOCK" || k == "ENDBLK" || k == "SEQEND" || k == "VERTEX" ||
-        k == "POINT" || k == "ATTDEF" || k == "ATTRIB" || k == "VIEWPORT" || k == "OLE2FRAME" ||
-        k == "PROXY_ENTITY" || k == "HATCH")
+        k == "VERTEX_2D" || k == "VERTEX_3D" || k == "VERTEX_MESH" || k == "VERTEX_PFACE" ||
+        k == "VERTEX_PFACE_FACE" || k == "POINT" || k == "ATTDEF" || k == "VIEWPORT" ||
+        k == "OLE2FRAME" || k == "PROXY_ENTITY" || k == "HATCH")
         return false;
     OcsM ocs = OcsOf(o);
     Ent e;
@@ -1522,7 +1544,7 @@ static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>
             if (ocs.det < 0) bulge = -bulge;
             if (std::fabs(bulge) > 1e-12) AddNum(e, 42, bulge);
         }
-        AddInt(e, 70, 0);
+        AddInt(e, 70, (o.lwflag & 512) ? 1 : 0);  // DWG flag bit 512 = closed
         ApplyObjColorAndLayer(o, layerName, e);
         finish();
         return true;
@@ -1585,10 +1607,11 @@ static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>
         finish();
         return true;
     }
-    if (k == "TEXT" || k == "ATTDEF") {
+    if (k == "TEXT" || k == "ATTRIB") {
+        if (k == "ATTRIB" && (o.attrFlags & 1)) return false;  // invisible attribute
         std::string txt = FixDwgJsonString(o.text);
         if (txt.empty()) return false;
-        e.type = "TEXT";
+        e.type = (k == "ATTRIB") ? "ATTRIB" : "TEXT";
         double x = o.insx, y = o.insy;
         if ((o.halign != 0 || o.valign != 0) && o.hasAlignPt) { x = o.alignX; y = o.alignY; }
         double wx, wy;
@@ -1624,7 +1647,7 @@ static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>
         finish();
         return true;
     }
-    if (k == "INSERT") {
+    if (k == "INSERT" || k == "MINSERT") {
         auto it = blockName.find(o.blockRef);
         if (it == blockName.end()) return false;
         e.type = "INSERT";
@@ -1649,6 +1672,40 @@ static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>
         AddNum(e, 50, rot * 180.0 / kPi);
         ApplyObjColorAndLayer(o, layerName, e);
         finish();
+        return true;
+    }
+    if (k == "LEADER") {
+        if (o.pts.size() < 2) return false;
+        e.type = "LEADER";
+        for (auto& p : o.pts) { AddNum(e, 10, p[0]); AddNum(e, 20, p[1]); }
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "POLYLINE_2D" || k == "POLYLINE_3D" || k == "POLYLINE_MESH" || k == "POLYLINE_PFACE") {
+        e.type = "POLYLINE";
+        AddInt(e, 70, (o.lwflag & 1) ? 1 : 0);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        if (all) {
+            for (auto& v : *all) {
+                if (v.owner != o.handle) continue;
+                if (v.kind != "VERTEX_2D" && v.kind != "VERTEX_3D" && v.kind != "VERTEX_MESH") continue;
+                Ent ve;
+                ve.type = "VERTEX";
+                double vx = v.px, vy = v.py, wx, wy;
+                if (!v.hasPoint) { vx = v.cx; vy = v.cy; }
+                if (k == "POLYLINE_2D") ocs.Apply(vx, vy, wx, wy);
+                else { wx = vx; wy = vy; }
+                AddNum(ve, 10, wx); AddNum(ve, 20, wy);
+                if (v.kind == "VERTEX_2D") {
+                    if (std::fabs(v.bulge) > 1e-12) AddNum(ve, 42, ocs.det < 0 ? -v.bulge : v.bulge);
+                    if (std::fabs(v.startW) > 1e-12) AddNum(ve, 40, v.startW);
+                    if (std::fabs(v.endW) > 1e-12) AddNum(ve, 41, v.endW);
+                }
+                out.push_back(std::move(ve));
+            }
+        }
         return true;
     }
     if (k == "SOLID" || k == "TRACE" || k == "3DFACE") {
@@ -1771,8 +1828,10 @@ static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
     std::map<uint32_t, std::vector<uint32_t>> blockMembers;
     for (auto& o : objs) {
         if (o.kind != "BLOCK_HEADER") continue;
-        std::string nm = FixDwgJsonString(o.name);
-        if (nm.empty()) nm = "#" + std::to_string(o.handle);
+        std::string rawNm = FixDwgJsonString(o.name);
+        std::string nm = rawNm.empty() ? ("#" + std::to_string(o.handle)) : rawNm;
+        // *D / *U / *X 等匿名块在 DWG 里可以重名，必须按句柄区分，否则会互相覆盖
+        if (!nm.empty() && nm[0] == '*') nm += "#" + std::to_string(o.handle);
         blockName[o.handle] = nm;
         if (!o.refs.empty()) blockMembers[o.handle] = o.refs;
     }
@@ -1790,7 +1849,7 @@ static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
         for (auto& o : objs) {
             if (o.entmode == 0 && !o.kind.empty() && o.kind != "BLOCK_HEADER" &&
                 o.kind != "BLOCK" && o.kind != "ENDBLK")
-                ConvertDwgObj(o, blockName, layerName, rootEnts);
+                ConvertDwgObj(o, blockName, layerName, rootEnts, &objs);
         }
         return !rootEnts.empty();
     }
@@ -1798,14 +1857,14 @@ static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
     for (auto& o : objs) {
         if (o.kind != "BLOCK_HEADER" || &o == model) continue;
         std::string nm = blockName[o.handle];
-        if (_stricmp(nm.c_str(), "*Paper_Space") == 0) continue;
+        if (nm.rfind("*Paper_Space#", 0) == 0) continue;
         Block b;
         b.bx = o.baseX;
         b.by = o.baseY;
         for (uint32_t h : membersOf(o.handle)) {
             auto it = byH.find(h);
             if (it == byH.end()) continue;
-            ConvertDwgObj(*it->second, blockName, layerName, b.ents);
+            ConvertDwgObj(*it->second, blockName, layerName, b.ents, &objs);
         }
         if (b.ents.empty()) continue;
         blocksOut[nm] = std::move(b);
@@ -1817,13 +1876,13 @@ static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
         if (!seen.insert(h).second) continue;
         auto it = byH.find(h);
         if (it == byH.end()) continue;
-        ConvertDwgObj(*it->second, blockName, layerName, rootEnts);
+        ConvertDwgObj(*it->second, blockName, layerName, rootEnts, &objs);
     }
     if (rootEnts.empty()) {
         for (auto& o : objs) {
             if (o.owner == model->handle && o.kind != "BLOCK_HEADER" && o.kind != "BLOCK" &&
                 o.kind != "ENDBLK")
-                ConvertDwgObj(o, blockName, layerName, rootEnts);
+                ConvertDwgObj(o, blockName, layerName, rootEnts, &objs);
         }
     }
     return !rootEnts.empty();
