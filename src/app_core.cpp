@@ -1250,7 +1250,6 @@ void ViewerApp::Layout() {
     addTitleBtn(B_MENU, IC_HAMBURGER);
     addTitleBtn(B_SKIN, IC_SKIN);   // 置顶右边：皮肤
     addTitleBtnT(B_WALLMOTION, IC_WALLMOTION, Tr(L"动态桌面"), S(108));  // 置顶与皮肤中间
-    addTitleBtnT(B_DWGPLUG, IC_FOLDER, Tr(L"DWG插件"), S(92));  // DWG 插件下载 / 管理入口
     addTitleBtn(B_TOPMOST, IC_PIN);
     // 编辑：只在当前文件是 AiPhoto 支持的类型时出现（置顶/皮肤左侧）
     if (CanEditInAiPhoto()) addTitleBtnT(B_EDIT, IC_EDIT, Tr(L"编辑"), S(76));
