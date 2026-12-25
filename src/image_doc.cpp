@@ -692,6 +692,7 @@ static bool HasTransparentPixel(const DIB32& d)
 }
 
 void ImageDoc::Clear() {
+    ++generation;
     if (bmp) {
         delete bmp;
         bmp = nullptr;
@@ -724,10 +725,11 @@ bool ImageDoc::ReplacePixels(DIB32&& d) {
     h = d.h;
     hasAlpha = HasTransparentPixel(d);
     pixels_ = std::move(d.bits);
+    ++generation;
     return true;
 }
 
-bool ImageDoc::Load(const std::wstring& p) {
+bool ImageDoc::Load(const std::wstring& p, int decodeMaxDim) {
     Clear();
     path = p;
     format = DetectFormatName(p);
@@ -735,7 +737,7 @@ bool ImageDoc::Load(const std::wstring& p) {
     DIB32 d;
     Codec c = Codec::Unknown;
     int pc = 0;
-    if (!DecodeAnyFile(p, d, 0, &c, 0, &pc)) {
+    if (!DecodeAnyFile(p, d, decodeMaxDim, &c, 0, &pc)) {
         codec = c;
         return false;
     }
@@ -754,12 +756,37 @@ bool ImageDoc::Load(const std::wstring& p) {
     pageIndex = 0;
     pageCount = pc;
     pixels_ = std::move(d.bits);
+    ++generation;
     note = LastSceneNote();
 
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) {
         bytes = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
     }
+    return true;
+}
+
+bool ImageDoc::LoadCadPlaceholder(const std::wstring& p, int cw, int ch, Codec c) {
+    Clear();
+    path = p;
+    format = DetectFormatName(p);
+    codec = c;
+    w = std::max(1, cw);
+    h = std::max(1, ch);
+    pageIndex = 0;
+    pageCount = 1;
+    hasAlpha = false;
+    pixels_.assign(4, 0);
+    bmp = new Gdiplus::Bitmap(1, 1, 4, PixelFormat32bppPARGB, pixels_.data());
+    if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) {
+        Clear();
+        return false;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) {
+        bytes = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    }
+    ++generation;
     return true;
 }
 

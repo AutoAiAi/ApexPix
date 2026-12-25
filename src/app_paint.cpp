@@ -1096,16 +1096,38 @@ void ViewerApp::PaintCanvas(Graphics& g) {
         if (doc_.rotation) g.RotateTransform((REAL)doc_.rotation);
 
         if (cad_) {
-            // CAD：按矢量直接绘制，任意放大都保持清晰
-            PaintCadScene(g, *cad_, zoom_);
+            // CAD 大图重绘/悬停时直接贴当前缩放的离屏位图；放大到缓存上限外再矢量直绘
+            bool useCadCache = cadCache_ && cadCacheScene_ == cad_.get() && cadCacheW_ > 0 &&
+                               cadCacheH_ > 0;
+            if (useCadCache) {
+                float dw = (float)doc_.w * zoom_;
+                float dh = (float)doc_.h * zoom_;
+                g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+                g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+                g.DrawImage(cadCache_, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f,
+                            (REAL)cadCacheW_, (REAL)cadCacheH_, UnitPixel);
+            } else {
+                // CAD：按矢量直接绘制，任意放大都保持清晰
+                PaintCadScene(g, *cad_, zoom_);
+            }
         } else {
             float dw = (float)doc_.w * zoom_;
             float dh = (float)doc_.h * zoom_;
-            g.SetInterpolationMode((!cfg_.zoomHq || zoom_ > 2.0f) ? InterpolationModeNearestNeighbor
-                                                                  : InterpolationModeHighQualityBicubic);
-            g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
-            g.DrawImage(doc_.bmp, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f, (REAL)doc_.w,
-                        (REAL)doc_.h, UnitPixel);
+            bool useCache = dispCache_ && dispCacheGen_ == doc_.generation && dispCacheW_ > 0 &&
+                            dispCacheH_ > 0 && cfg_.zoomHq && zoom_ <= 2.0f;
+            if (useCache) {
+                // 大图重绘/拖动时直接用按当前缩放预算好的显示位图，避免每帧对原图做双三次重采样
+                g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+                g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+                g.DrawImage(dispCache_, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f,
+                            (REAL)dispCacheW_, (REAL)dispCacheH_, UnitPixel);
+            } else {
+                g.SetInterpolationMode((!cfg_.zoomHq || zoom_ > 2.0f) ? InterpolationModeNearestNeighbor
+                                                                      : InterpolationModeHighQualityBicubic);
+                g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+                g.DrawImage(doc_.bmp, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f, (REAL)doc_.w,
+                            (REAL)doc_.h, UnitPixel);
+            }
         }
     }
     g.Restore(st);

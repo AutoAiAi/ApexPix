@@ -430,6 +430,11 @@ private:
     void SetZoom(float z, POINT anchor);
     void ScheduleVectorUpgrade();
     void UpgradeVectorResolution();
+    void ScheduleDisplayCache();
+    void BuildDisplayCache();
+    void ReleaseDisplayCache();
+    void BuildCadCache();
+    void ReleaseCadCache();
     void ClampPan();
     void DownscaleDoc(int maxDim);
     Gdiplus::RectF ImageRect() const;
@@ -570,6 +575,16 @@ private:
     std::wstring bookmarksFor_;
 
     ImageDoc doc_;
+    // 大图显示缓存：按当前缩放预缩小的位图，避免每次重绘都对几千万像素做双三次重采样
+    Gdiplus::Bitmap* dispCache_ = nullptr;
+    std::vector<BYTE> dispCachePx_;
+    unsigned long long dispCacheGen_ = 0;
+    int dispCacheW_ = 0, dispCacheH_ = 0;
+    // CAD 矢量场景的离屏位图缓存（当前缩放），重绘/悬停工具条时直接贴图，不必重画几十万图元
+    Gdiplus::Bitmap* cadCache_ = nullptr;
+    const CadScene* cadCacheScene_ = nullptr;
+    int cadCacheW_ = 0, cadCacheH_ = 0;
+    float cadCacheZoom_ = 0.0f;
     float zoom_ = 1.0f;
     bool fit_ = true;
     float panX_ = 0.0f;

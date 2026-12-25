@@ -83,13 +83,20 @@ public:
     ImageDoc& operator=(const ImageDoc&) = delete;
 
     void Clear();
-    bool Load(const std::wstring& path);
+    // decodeMaxDim > 0 时允许解码器直接按该边长缩放解码（大图打开提速，避免先解全尺寸再缩）
+    bool Load(const std::wstring& path, int decodeMaxDim = 0);
+    // CAD（DXF/DWG）：矢量场景单独加载，主文档只占位记录尺寸/格式，不再额外栅格化一遍
+    bool LoadCadPlaceholder(const std::wstring& path, int w, int h, Codec c);
     // 多页文档（PDF）翻到第 idx 页；成功则替换当前像素
     bool LoadPage(int idx);
     // 用新像素替换当前显示（动图切帧用），尺寸变化时同步更新 w/h
     bool ReplacePixels(DIB32&& d);
 
     bool Valid() const { return bmp != nullptr; }
+    // 像素内容版本号（加载/换页/换帧递增），供显示缓存判断是否失效
+    unsigned long long generation = 0;
+    int PixelStride() const { return h > 0 ? (int)(pixels_.size() / (size_t)h) : 0; }
+    const std::vector<BYTE>& Pixels() const { return pixels_; }
 
     Gdiplus::Bitmap* bmp = nullptr;
     std::wstring path;

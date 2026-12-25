@@ -1583,6 +1583,8 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 KillTimer(hwnd_, 4);
                 hqTimer_ = 0;
                 UpgradeVectorResolution();
+                BuildDisplayCache();
+                BuildCadCache();
                 return 0;
             }
             if (wp == 9) {  // 启动后延迟自动检查更新
@@ -3844,6 +3846,8 @@ void ViewerApp::LoadIndex(int index) {
         hqTimer_ = 0;
     }
     ResetAnimation();
+    ReleaseDisplayCache();
+    ReleaseCadCache();
     cad_.reset();
     cadMeasureOn_ = false;
     cadMeasure_.clear();
@@ -3859,7 +3863,50 @@ void ViewerApp::LoadIndex(int index) {
         pendingPages_.clear();
         pageThumbPath_.clear();
     }
-    if (!doc_.Load(files_[index].path)) {
+    // 大图解码提示：常见位图让解码器直接按目标边长缩放解码，避免先解全尺寸再缩；
+    // PSD/PDF/CDR/CAD 等特殊格式仍走各自管线（后面按原逻辑 DownscaleDoc）。
+    int decodeHint = 0;
+    bool isCad = false;
+    Codec cadCodec = Codec::Unknown;
+    {
+        std::wstring ext;
+        size_t dot = files_[index].path.find_last_of(L'.');
+        if (dot != std::wstring::npos) ext = files_[index].path.substr(dot);
+        auto isExt = [&](std::initializer_list<const wchar_t*> xs) {
+            for (const wchar_t* e : xs)
+                if (_wcsicmp(ext.c_str(), e) == 0) return true;
+            return false;
+        };
+        bool raw = isExt({L".cr2", L".cr3", L".nef", L".arw", L".dng", L".raf", L".orf", L".rw2"});
+        if (isExt({L".dwg"})) { isCad = true; cadCodec = Codec::Dwg; }
+        if (isExt({L".dxf"})) { isCad = true; cadCodec = Codec::Dxf; }
+        bool special = isExt({L".psd", L".psb", L".pdf", L".cdr", L".svg", L".ai", L".eps",
+                              L".ps", L".dxf", L".dwg", L".exr", L".qoi", L".emf", L".wmf"});
+        if (!special) {
+            if (raw && !cfg_.rawFull) decodeHint = 2400;
+            if (cfg_.imageScale == 0)
+                decodeHint = decodeHint ? std::min(decodeHint, 4096) : 4096;
+        }
+    }
+    // CAD 直接只加载一次矢量场景，不再先栅格化整张图（大图纸打开时间/内存直接减半）
+    bool loadOk = false;
+    if (isCad) {
+        cad_ = LoadCadScene(files_[index].path, 0);
+        if (cad_) {
+            int cw = 0, ch = 0;
+            CadSceneInfo(*cad_, nullptr, nullptr, nullptr, &cw, &ch);
+            loadOk = doc_.LoadCadPlaceholder(files_[index].path, cw, ch, cadCodec);
+            if (loadOk) doc_.note = Tr(L"CAD 矢量模式");
+        } else {
+            doc_.path = files_[index].path;
+            doc_.format = DetectFormatName(files_[index].path);
+            doc_.codec = cadCodec;
+            loadOk = false;
+        }
+    } else {
+        loadOk = doc_.Load(files_[index].path, decodeHint);
+    }
+    if (!loadOk) {
         if (doc_.codec == Codec::Dwg) {
             if (!DwgPluginInstalled()) {
                 errMsg_ = Tr(L"打开 DWG 需要先下载 DWG 打开插件");
@@ -3876,8 +3923,8 @@ void ViewerApp::LoadIndex(int index) {
             errMsg_ = Tr(L"暂不支持打开 ") + fmt + Tr(L" 文件");
         }
     } else {
-        // CAD 图纸（DXF / DWG）：加载矢量场景，画图时直接矢量渲染，放大不发虚
-        if (doc_.Valid() && (doc_.codec == Codec::Dxf || doc_.codec == Codec::Dwg)) {
+        // 兼容兜底：非 .dxf/.dwg 扩展但被识别成 CAD 的文件仍补加载矢量场景
+        if (doc_.Valid() && !cad_ && (doc_.codec == Codec::Dxf || doc_.codec == Codec::Dwg)) {
             cad_ = LoadCadScene(doc_.path, 0);
             if (cad_) doc_.note = Tr(L"CAD 矢量模式");
         }
@@ -3947,6 +3994,8 @@ void ViewerApp::LoadIndex(int index) {
     UpdateSidebarAuto();
     Layout();
     FitView();
+    BuildDisplayCache();
+    BuildCadCache();
     EnsureVisible(PagesMode() ? doc_.pageIndex : index);
     ApplyTitle();
     Invalidate();
@@ -4100,6 +4149,7 @@ void ViewerApp::FitView() {
     if (z < 0.02f) z = 0.02f;
     zoom_ = z;
     ScheduleVectorUpgrade();
+    ScheduleDisplayCache();
 }
 
 void ViewerApp::SetZoom(float z, POINT anchor) {
@@ -4137,6 +4187,7 @@ void ViewerApp::SetZoom(float z, POINT anchor) {
     panY_ = ((float)anchor.y - ny * dh + dh / 2.0f) - cy;
     ClampPan();
     ScheduleVectorUpgrade();
+    ScheduleDisplayCache();
 }
 
 // 单页 PDF 是矢量页：初始按 1600px 栅格化够浏览用，放大后按当前显示像素
@@ -4175,7 +4226,165 @@ void ViewerApp::UpgradeVectorResolution() {
     Invalidate();
 }
 
+// ---------------- 大图显示缓存 ----------------
+void ViewerApp::ReleaseDisplayCache() {
+    if (dispCache_) {
+        delete dispCache_;
+        dispCache_ = nullptr;
+    }
+    dispCachePx_.clear();
+    dispCachePx_.shrink_to_fit();
+    dispCacheGen_ = 0;
+    dispCacheW_ = dispCacheH_ = 0;
+}
+
+void ViewerApp::ScheduleDisplayCache() {
+    if (!doc_.Valid() || cont_) return;
+    if (!cad_ && !cfg_.zoomHq) return;
+    if (!hqTimer_) hqTimer_ = SetTimer(hwnd_, 4, 160, nullptr);
+}
+
+void ViewerApp::BuildDisplayCache() {
+    if (!doc_.Valid() || cad_ || cont_ || !doc_.bmp || !cfg_.zoomHq || zoom_ <= 0) {
+        if (dispCache_) ReleaseDisplayCache();
+        return;
+    }
+    const long long srcPx = (long long)doc_.w * (long long)doc_.h;
+    // 小图本身重绘很快，不做缓存
+    if (srcPx < 4LL * 1000 * 1000 || zoom_ >= 0.85f || zoom_ > 2.0f) {
+        if (dispCache_) ReleaseDisplayCache();
+        return;
+    }
+    int tw = (int)llround((double)doc_.w * (double)zoom_);
+    int th = (int)llround((double)doc_.h * (double)zoom_);
+    if (tw < 16 || th < 16) {
+        if (dispCache_) ReleaseDisplayCache();
+        return;
+    }
+    // 缓存上限约 8MP、最长边 4096，既明显小于原图又不占太多内存
+    const long long kMaxPx = 8LL * 1000 * 1000;
+    double cap = 1.0;
+    long long tp = (long long)tw * (long long)th;
+    if (tp > kMaxPx) cap = std::min(cap, std::sqrt((double)kMaxPx / (double)tp));
+    int mx = std::max(tw, th);
+    if (mx > 4096) cap = std::min(cap, 4096.0 / (double)mx);
+    if (cap < 1.0) {
+        tw = std::max(1, (int)llround(tw * cap));
+        th = std::max(1, (int)llround(th * cap));
+    }
+    if ((long long)tw * th >= srcPx * 92 / 100) {
+        if (dispCache_) ReleaseDisplayCache();
+        return;
+    }
+    if (dispCache_ && dispCacheGen_ == doc_.generation && dispCacheW_ == tw && dispCacheH_ == th)
+        return;
+
+    const std::vector<BYTE>& px = doc_.Pixels();
+    const int stride = doc_.PixelStride();
+    const int sw = doc_.w, sh = doc_.h;
+    if (stride <= 0 || px.size() < (size_t)stride * (size_t)sh) return;
+
+    std::vector<BYTE> dst((size_t)tw * (size_t)th * 4);
+    // 区域平均（盒式滤波）：预乘 alpha 下直接按通道取均值即可，缩小时不闪烁不出锯齿
+    for (int y = 0; y < th; ++y) {
+        int y0 = (int)((long long)y * sh / th);
+        int y1 = (int)((long long)(y + 1) * sh / th);
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > sh) y1 = sh;
+        BYTE* drow = dst.data() + (size_t)y * (size_t)tw * 4;
+        for (int x = 0; x < tw; ++x) {
+            int x0 = (int)((long long)x * sw / tw);
+            int x1 = (int)((long long)(x + 1) * sw / tw);
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x1 > sw) x1 = sw;
+            unsigned long long sb = 0, sg = 0, sr = 0, sa = 0, cnt = 0;
+            for (int sy = y0; sy < y1; ++sy) {
+                const BYTE* srow = px.data() + (size_t)sy * (size_t)stride + (size_t)x0 * 4;
+                for (int sx = x0; sx < x1; ++sx, srow += 4) {
+                    sb += srow[0]; sg += srow[1]; sr += srow[2]; sa += srow[3];
+                    ++cnt;
+                }
+            }
+            if (!cnt) cnt = 1;
+            BYTE* d = drow + (size_t)x * 4;
+            d[0] = (BYTE)(sb / cnt);
+            d[1] = (BYTE)(sg / cnt);
+            d[2] = (BYTE)(sr / cnt);
+            d[3] = (BYTE)(sa / cnt);
+        }
+    }
+
+    ReleaseDisplayCache();
+    dispCachePx_ = std::move(dst);
+    dispCache_ = new Gdiplus::Bitmap(tw, th, tw * 4, PixelFormat32bppPARGB, dispCachePx_.data());
+    if (!dispCache_ || dispCache_->GetLastStatus() != Gdiplus::Ok) {
+        ReleaseDisplayCache();
+        return;
+    }
+    dispCacheGen_ = doc_.generation;
+    dispCacheW_ = tw;
+    dispCacheH_ = th;
+    InvalidateCanvas();
+}
+
+void ViewerApp::ReleaseCadCache() {
+    if (cadCache_) {
+        delete cadCache_;
+        cadCache_ = nullptr;
+    }
+    cadCacheScene_ = nullptr;
+    cadCacheW_ = cadCacheH_ = 0;
+    cadCacheZoom_ = 0.0f;
+}
+
+void ViewerApp::BuildCadCache() {
+    if (!cad_ || !doc_.Valid() || !doc_.bmp || cont_ || zoom_ <= 0) {
+        if (cadCache_) ReleaseCadCache();
+        return;
+    }
+    const int baseW = doc_.w, baseH = doc_.h;
+    if (baseW <= 0 || baseH <= 0) {
+        if (cadCache_) ReleaseCadCache();
+        return;
+    }
+    int bw = (int)llround((double)baseW * (double)zoom_);
+    int bh = (int)llround((double)baseH * (double)zoom_);
+    if (bw < 8 || bh < 8) {
+        if (cadCache_) ReleaseCadCache();
+        return;
+    }
+    // 超过缓存上限（放大很深）时不用缓存，直接走带裁剪的矢量绘制，保证线条锐利
+    const long long kMaxPx = 12LL * 1000 * 1000;
+    if ((long long)bw * bh > kMaxPx || std::max(bw, bh) > 5000) {
+        if (cadCache_) ReleaseCadCache();
+        return;
+    }
+    if (cadCache_ && cadCacheScene_ == cad_.get() && cadCacheW_ == bw && cadCacheH_ == bh &&
+        std::fabs(cadCacheZoom_ - zoom_) < 1e-5f)
+        return;
+
+    Gdiplus::Bitmap* nb = new Gdiplus::Bitmap(bw, bh, PixelFormat32bppPARGB);
+    if (!nb || nb->GetLastStatus() != Gdiplus::Ok) {
+        delete nb;
+        return;
+    }
+    {
+        Gdiplus::Graphics gg(nb);
+        gg.Clear(Gdiplus::Color(255, 0, 0, 0));
+        gg.TranslateTransform((Gdiplus::REAL)(bw / 2.0f), (Gdiplus::REAL)(bh / 2.0f));
+        PaintCadScene(gg, *cad_, zoom_);
+    }
+    ReleaseCadCache();
+    cadCache_ = nb;
+    cadCacheScene_ = cad_.get();
+    cadCacheW_ = bw;
+    cadCacheH_ = bh;
+    cadCacheZoom_ = zoom_;
+    InvalidateCanvas();
+}
+
 void ViewerApp::ClearCad() {
+    ReleaseCadCache();
     cad_.reset();
     cadMeasureOn_ = false;
     cadMeasure_.clear();

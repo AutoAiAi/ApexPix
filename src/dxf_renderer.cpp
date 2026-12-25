@@ -850,8 +850,21 @@ void DrawBlock(Graphics& g, const std::string& name, const std::map<std::string,
 void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std::string, Block>& blocks,
                   DrawCtx& ctx, Color inherited, double curScale, int depth) {
     if (depth > 16) return;
+    GraphicsPath lineBatch;
+    int lineColor = -1;
+    double linePenW = 0.01;
+    int lineCount = 0;
+    auto flushLines = [&]() {
+        if (lineCount > 0) {
+            Pen bp(lineColor, (REAL)linePenW);
+            bp.SetLineJoin(LineJoinRound);
+            g.DrawPath(&bp, &lineBatch);
+            lineBatch.Reset();
+            lineCount = 0;
+        }
+    };
     for (size_t k = 0; k < ents.size(); ++k) {
-        if (++ctx.count > DrawCtx::kMaxCount) return;
+        if (++ctx.count > DrawCtx::kMaxCount) { flushLines(); return; }
         const Ent& e = ents[k];
         const std::string& t = e.type;
         if (t == "VERTEX" || t == "SEQEND" || t == "ENDBLK" || t == "BLOCK") continue;
@@ -864,12 +877,21 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
         Pen pen(col, (REAL)penWorld);
         pen.SetLineJoin(LineJoinRound);
 
+        if (t != "LINE" && lineCount > 0) flushLines();
         if (t == "LINE") {
             double lx1 = e.Num(10), ly1 = e.Num(20), lx2 = e.Num(11), ly2 = e.Num(21);
             if (depth == 0 && ctx.hasClip &&
                 !SegTouchesBox(lx1, ly1, lx2, ly2, ctx.clipX0, ctx.clipY0, ctx.clipX1, ctx.clipY1))
                 continue;
-            g.DrawLine(&pen, (REAL)lx1, (REAL)ly1, (REAL)lx2, (REAL)ly2);
+            // 大量同色直线合并进一个 GraphicsPath 一次绘制，比逐条 DrawLine 快数倍
+            if (lineCount == 0 || lineColor != col.GetValue() || lineCount >= 20000) {
+                flushLines();
+                lineColor = col.GetValue();
+                linePenW = penWorld;
+            }
+            lineBatch.StartFigure();
+            lineBatch.AddLine((REAL)lx1, (REAL)ly1, (REAL)lx2, (REAL)ly2);
+            ++lineCount;
         } else if (t == "CIRCLE" || t == "ARC") {
             double cx = e.Num(10), cy = e.Num(20), r = e.Num(40);
             if (r <= 0 || r > ctx.maxRadius) continue;
@@ -980,6 +1002,7 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
             // 图案填充不解析内部图案线（原样连接边界点会产生跨图斜线），保持黑底线稿清晰
         }
     }
+    flushLines();
 }
 
 }  // namespace
