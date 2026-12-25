@@ -1989,9 +1989,27 @@ void ViewerApp::OnMouseMove(int x, int y) {
             return;
         }
         if (cadMeasureOn_ && onCanvas) {
+            if (cadHasCur_) {
+                double cx = 0, cy = 0, sc = 1;
+                int bw = 0, bh = 0;
+                CadSceneInfo(*cad_, &cx, &cy, &sc, &bw, &bh);
+                double tol = 12.0 / std::max(1e-9, sc * (double)zoom_);
+                double sx = 0, sy = 0;
+                if (CadSceneSnap(*cad_, cadCurX_, cadCurY_, tol, &sx, &sy)) {
+                    cadSnapActive_ = true;
+                    cadSnapX_ = sx; cadSnapY_ = sy;
+                    cadCurX_ = sx; cadCurY_ = sy;
+                } else {
+                    cadSnapActive_ = false;
+                }
+            } else {
+                cadSnapActive_ = false;
+            }
             InvalidateCanvas();
             SetCursor(LoadCursorW(nullptr, IDC_CROSS));
             return;
+        } else {
+            cadSnapActive_ = false;
         }
     }
 
@@ -2194,6 +2212,12 @@ void ViewerApp::OnLButtonDown(int x, int y) {
         if (cadMeasureOn_) {
             double wx = 0, wy = 0;
             if (CadScreenToWorld(x, y, wx, wy)) {
+                double cx = 0, cy = 0, sc = 1;
+                int bw = 0, bh = 0;
+                CadSceneInfo(*cad_, &cx, &cy, &sc, &bw, &bh);
+                double tol = 12.0 / std::max(1e-9, sc * (double)zoom_);
+                double sx = 0, sy = 0;
+                if (CadSceneSnap(*cad_, wx, wy, tol, &sx, &sy)) { wx = sx; wy = sy; }
                 if (cadMeasure_.size() >= 2) cadMeasure_.clear();
                 cadMeasure_.push_back({wx, wy});
                 cadCurX_ = wx;
@@ -3823,6 +3847,7 @@ void ViewerApp::LoadIndex(int index) {
     cad_.reset();
     cadMeasureOn_ = false;
     cadMeasure_.clear();
+    cadSnapActive_ = false;
     cadHasCur_ = false;
     cadHover_ = 0;
     if (pageThumbPath_ != files_[index].path) {
@@ -4154,6 +4179,7 @@ void ViewerApp::ClearCad() {
     cad_.reset();
     cadMeasureOn_ = false;
     cadMeasure_.clear();
+    cadSnapActive_ = false;
     cadHasCur_ = false;
     cadHover_ = 0;
     SetRectEmpty(&rcCadBar_);
@@ -4221,11 +4247,12 @@ void ViewerApp::CadActivate(int idx) {
         case 4: SetZoom(1.0f, center); break;
         case 5:
             cadMeasureOn_ = !cadMeasureOn_;
-            if (!cadMeasureOn_) cadMeasure_.clear();
+            if (!cadMeasureOn_) { cadMeasure_.clear(); cadSnapActive_ = false; }
             Invalidate();
             break;
         case 6:
             cadMeasure_.clear();
+            cadSnapActive_ = false;
             Invalidate();
             break;
         default: break;
@@ -4971,15 +4998,16 @@ const wchar_t* kAssocExts[kAssocCount] = {
     L".jpg",  L".jpeg", L".png",  L".bmp",  L".gif",  L".webp", L".tif",  L".tiff",
     L".ico",  L".cur",  L".heic", L".heif", L".avif", L".jxr",  L".qoi",  L".psd",
     L".psb",  L".pdf",  L".ai",   L".eps",  L".ps",   L".svg",  L".cdr",  L".dxf",
-    L".emf",  L".wmf",  L".exr",  L".dds",  L".cr2",  L".cr3",  L".nef",  L".arw",
-    L".dng",  L".raf",  L".orf",  L".rw2"};
+    L".dwg",  L".emf",  L".wmf",  L".exr",  L".dds",  L".cr2",  L".cr3",  L".nef",
+    L".arw",  L".dng",  L".raf",  L".orf",  L".rw2"};
 const wchar_t* kAssocNames[kAssocCount] = {
     L"JPG 图片",  L"JPEG 图片", L"PNG 图片",  L"BMP 位图",  L"GIF 动图",  L"WebP 图片",
     L"TIFF 图片", L"TIFF 图片", L"ICO 图标",  L"CUR 光标",  L"HEIC 照片", L"HEIF 照片",
     L"AVIF 图片", L"JPEG XR",   L"QOI 图片",  L"PSD 文档",  L"PSB 文档",  L"PDF 文档",
     L"AI 矢量",   L"EPS 矢量",   L"PS 文档",   L"SVG 矢量",  L"CDR 文档",  L"DXF 图纸",
-    L"EMF 图元",  L"WMF 图元",  L"EXR 图像",  L"DDS 贴图",  L"CR2 照片",  L"CR3 照片",
-    L"NEF 照片",  L"ARW 照片",  L"DNG 照片",  L"RAF 照片",  L"ORF 照片",  L"RW2 照片"};
+    L"DWG 图纸",  L"EMF 图元",  L"WMF 图元",  L"EXR 图像",  L"DDS 贴图",  L"CR2 照片",
+    L"CR3 照片",  L"NEF 照片",  L"ARW 照片",  L"DNG 照片",  L"RAF 照片",  L"ORF 照片",
+    L"RW2 照片"};
 const wchar_t* kThumbNames[8] = {L"AI", L"PSD", L"PSB", L"PDF", L"TBI", L"TIF", L"RAW", L"WEBP"};
 
 std::wstring SettingsIniPath() {

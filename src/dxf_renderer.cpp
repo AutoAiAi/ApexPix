@@ -2021,6 +2021,170 @@ void PaintCadScene(Gdiplus::Graphics& g, const CadScene& s, float zoom) {
     g.Restore(gs);
 }
 
+// ---------------- 测量吸附（边 / 端点 / 圆弧最近点） ----------------
+namespace {
+
+struct SnapCtx {
+    double qx = 0, qy = 0, tol2 = 0;
+    double best = 1e300, bx = 0, by = 0;
+    bool found = false;
+
+    void AddPoint(double x, double y) {
+        double dx = x - qx, dy = y - qy;
+        double d2 = dx * dx + dy * dy;
+        if (d2 <= tol2 && d2 < best) {
+            best = d2;
+            bx = x;
+            by = y;
+            found = true;
+        }
+    }
+    void AddSegment(double x1, double y1, double x2, double y2) {
+        double vx = x2 - x1, vy = y2 - y1;
+        double L2 = vx * vx + vy * vy;
+        double t = 0;
+        if (L2 > 1e-18) {
+            t = ((qx - x1) * vx + (qy - y1) * vy) / L2;
+            if (t < 0) t = 0;
+            if (t > 1) t = 1;
+        }
+        AddPoint(x1 + t * vx, y1 + t * vy);
+    }
+};
+
+void SnapTransformedPoly(SnapCtx& sc, const std::vector<Pt>& pts, bool closed, const Mat& m) {
+    if (pts.size() < 2) return;
+    Pt prev = Apply(m, pts[0].first, pts[0].second);
+    for (size_t i = 1; i < pts.size(); ++i) {
+        Pt cur = Apply(m, pts[i].first, pts[i].second);
+        sc.AddSegment(prev.first, prev.second, cur.first, cur.second);
+        prev = cur;
+    }
+    if (closed) {
+        Pt cur = Apply(m, pts[0].first, pts[0].second);
+        sc.AddSegment(prev.first, prev.second, cur.first, cur.second);
+    }
+}
+
+void SnapEnts(const std::vector<Ent>& ents, const std::map<std::string, Block>& blocks,
+              const std::map<std::string, LayerDef>& layers, const Mat& m, SnapCtx& sc, int depth) {
+    if (depth > 16) return;
+    for (size_t k = 0; k < ents.size(); ++k) {
+        const Ent& e = ents[k];
+        const std::string& t = e.type;
+        if (t == "VERTEX" || t == "SEQEND" || t == "ENDBLK" || t == "BLOCK") continue;
+        if (e.Int(60, 0) == 1) continue;
+        if (t == "POLYLINE") {
+            size_t next = k + 1;
+            auto v = CollectPolylineVerts(ents, k + 1, &next);
+            std::vector<Pt> pts;
+            for (auto& p : v) pts.push_back({p.x, p.y});
+            SnapTransformedPoly(sc, pts, (e.Int(70) & 1) != 0, m);
+            k = next > 0 ? next - 1 : k;
+            continue;
+        }
+        Color col;
+        if (!ResolveColor(e, Color(255, 240, 240, 240), layers, col)) continue;
+        if (t == "LINE") {
+            Pt a = Apply(m, e.Num(10), e.Num(20));
+            Pt b = Apply(m, e.Num(11), e.Num(21));
+            sc.AddSegment(a.first, a.second, b.first, b.second);
+        } else if (t == "LWPOLYLINE") {
+            auto v = PolyVertices(e);
+            bool closed = (e.Int(70) & 1) != 0;
+            auto pts = FlattenPoly(v, closed, nullptr);
+            SnapTransformedPoly(sc, pts, closed, m);
+        } else if (t == "CIRCLE" || t == "ARC") {
+            double cx = e.Num(10), cy = e.Num(20), r = e.Num(40);
+            if (r <= 0) continue;
+            double a0 = 0, a1 = 360.0;
+            if (t == "ARC") {
+                a0 = e.Num(50, 0.0);
+                double b1 = e.Num(51, 360.0);
+                double sweep = b1 - a0;
+                while (sweep <= 0) sweep += 360.0;
+                if (sweep > 360.0) sweep = 360.0;
+                a1 = a0 + sweep;
+            }
+            int n = t == "CIRCLE" ? 72 : std::max(8, (int)ceil((a1 - a0) / 5.0));
+            if (n > 180) n = 180;
+            std::vector<Pt> pts;
+            for (int i = 0; i <= n; ++i) {
+                double a = (a0 + (a1 - a0) * i / n) * kPi / 180.0;
+                pts.push_back({cx + r * cos(a), cy + r * sin(a)});
+            }
+            SnapTransformedPoly(sc, pts, false, m);
+        } else if (t == "ELLIPSE") {
+            double cx = e.Num(10), cy = e.Num(20);
+            double mx = e.Num(11), my = e.Num(21);
+            double ratio = e.Num(40, 1.0);
+            double major = sqrt(mx * mx + my * my);
+            if (major <= 1e-9) continue;
+            double minor = major * ratio;
+            double ang = atan2(my, mx);
+            double p0 = e.Num(41, 0.0), p1 = e.Num(42, 2.0 * kPi);
+            double sweep = p1 - p0;
+            if (sweep <= 0) sweep += 2.0 * kPi;
+            if (sweep > 2.0 * kPi) sweep = 2.0 * kPi;
+            int n = std::max(16, (int)ceil(sweep / (kPi / 36.0)));
+            if (n > 180) n = 180;
+            std::vector<Pt> pts;
+            for (int i = 0; i <= n; ++i) {
+                double a = p0 + sweep * i / n;
+                double lx = major * cos(a), ly = minor * sin(a);
+                pts.push_back({cx + lx * cos(ang) - ly * sin(ang), cy + lx * sin(ang) + ly * cos(ang)});
+            }
+            SnapTransformedPoly(sc, pts, false, m);
+        } else if (t == "SPLINE") {
+            auto pts = FlattenSpline(e);
+            SnapTransformedPoly(sc, pts, false, m);
+        } else if (t == "SOLID" || t == "TRACE" || t == "3DFACE") {
+            std::vector<Pt> pts{{e.Num(10), e.Num(20)}, {e.Num(11), e.Num(21)},
+                                {e.Num(12), e.Num(22)}, {e.Num(13, e.Num(12)), e.Num(23, e.Num(22))}};
+            SnapTransformedPoly(sc, pts, true, m);
+        } else if (t == "LEADER") {
+            std::vector<Pt> pts;
+            bool haveX = false;
+            double lx = 0;
+            for (auto& c : e.codes) {
+                if (c.code == 10) { lx = atof(c.value.c_str()); haveX = true; }
+                else if (c.code == 20 && haveX) { pts.push_back({lx, atof(c.value.c_str())}); haveX = false; }
+            }
+            SnapTransformedPoly(sc, pts, false, m);
+        } else if (t == "INSERT") {
+            auto it = blocks.find(e.Str(2));
+            if (it != blocks.end()) {
+                int cols = std::max(1, std::min(64, e.Int(70, 1)));
+                int rows = std::max(1, std::min(64, e.Int(71, 1)));
+                double cs = e.Num(44), rs = e.Num(45);
+                for (int r = 0; r < rows; ++r)
+                    for (int c = 0; c < cols; ++c) {
+                        Mat m2 = Mul(m, InsertMatrix(e, it->second, c * cs, r * rs));
+                        SnapEnts(it->second.ents, blocks, layers, m2, sc, depth + 1);
+                    }
+            }
+        } else if (t == "DIMENSION") {
+            auto it = blocks.find(e.Str(2));
+            if (it != blocks.end()) SnapEnts(it->second.ents, blocks, layers, m, sc, depth + 1);
+        }
+    }
+}
+
+}  // namespace
+
+bool CadSceneSnap(const CadScene& scene, double wx, double wy, double tolWorld, double* outX, double* outY) {
+    if (tolWorld <= 0) return false;
+    SnapCtx sc;
+    sc.qx = wx; sc.qy = wy;
+    sc.tol2 = tolWorld * tolWorld;
+    Mat ident;
+    SnapEnts(scene.ents, scene.blocks, scene.layers, ident, sc, 0);
+    if (!sc.found) return false;
+    if (outX) *outX = sc.bx;
+    if (outY) *outY = sc.by;
+    return true;
+}
+
 bool RenderCadSceneToDib(const std::shared_ptr<CadScene>& scene, DIB32& out) {
     out = DIB32();
     if (!scene) return false;

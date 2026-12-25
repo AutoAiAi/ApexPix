@@ -191,7 +191,7 @@ enum {
 };
 
 // 设置里「格式关联」表支持的行数，和 app_core.cpp 里的 kAssocExts 保持一致
-constexpr int kAssocCount = 36;
+constexpr int kAssocCount = 37;
 
 struct AppSettings {
     // 常规
@@ -226,7 +226,8 @@ struct AppSettings {
     bool assocPick[kAssocCount] = {
         true, true, true, true, true, true, true, true, true, true, true, true,
         true, true, true, true, true, true, true, true, true, true, true, true,
-        true, true, true, true, true, true, true, true, true, true, true, true};
+        true, true, true, true, true, true, true, true, true, true, true, true,
+        true};
     bool thumbPrev[8] = {true, true, true, true, true, true, true, true};
     bool badge = true;
     // 幻灯片
@@ -617,6 +618,8 @@ private:
     std::vector<std::pair<double, double>> cadMeasure_;  // 测量点（世界坐标，最多 2 个）
     bool cadHasCur_ = false;
     double cadCurX_ = 0, cadCurY_ = 0;   // 鼠标当前位置（世界坐标）
+    bool cadSnapActive_ = false;         // 测量吸附到边/端点
+    double cadSnapX_ = 0, cadSnapY_ = 0;
     RECT rcCadBar_{}, rcCadBtn_[6]{};
 
     std::wstring errMsg_;

@@ -1202,6 +1202,18 @@ void ViewerApp::PaintCadOverlay(Graphics& g) {
         }
     }
 
+    // 测量吸附点标记（吸附到边/端点时显示绿色方框 + 十字）
+    if (cadMeasureOn_ && cadSnapActive_) {
+        float sx = 0, sy = 0;
+        if (CadWorldToScreen(cadSnapX_, cadSnapY_, sx, sy)) {
+            float s = SF(5.0f);
+            Pen sp(Color(255, 90, 235, 130), 1.5f);
+            g.DrawRectangle(&sp, sx - s, sy - s, s * 2, s * 2);
+            g.DrawLine(&sp, sx - s * 1.8f, sy, sx + s * 1.8f, sy);
+            g.DrawLine(&sp, sx, sy - s * 1.8f, sx, sy + s * 1.8f);
+        }
+    }
+
     if (rcCadBar_.right <= rcCadBar_.left) return;
     static const wchar_t* labels[6] = {L"放大", L"缩小", L"适应", L"1:1", L"测量", L"清除"};
     RectF bar((REAL)rcCadBar_.left, (REAL)rcCadBar_.top, (REAL)(rcCadBar_.right - rcCadBar_.left),

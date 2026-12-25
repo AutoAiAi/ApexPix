@@ -59,8 +59,8 @@ chinesesimplified.LaunchApp=运行 3A 全能看图王
 english.LaunchApp=Launch 3A 全能看图王
 chinesesimplified.UninstallShortcut=卸载 3A 全能看图王
 english.UninstallShortcut=Uninstall 3A 全能看图王
-chinesesimplified.AssocPrompt=安装已完成。%n%n是否现在将「3A 全能看图王」设为图片与设计稿文档（JPG / PNG / PSD / PDF / AI / CDR 等 36 种格式）的默认打开程序？%n%n选择“否”不影响软件使用；之后可在软件设置中随时开启文件关联。
-english.AssocPrompt=Setup is complete.%n%nDo you want to set "3A 全能看图王" as the default app for 36 image and design document formats (JPG / PNG / PSD / PDF / AI / CDR, etc.)?%n%nChoosing No does not affect the app. You can enable file associations later in Settings.
+chinesesimplified.AssocPrompt=安装已完成。%n%n是否现在将「3A 全能看图王」设为图片与设计稿文档（JPG / PNG / PSD / PDF / AI / CDR / DWG 等 37 种格式）的默认打开程序？%n%n选择“否”不影响软件使用；之后可在软件设置中随时开启文件关联。
+english.AssocPrompt=Setup is complete.%n%nDo you want to set "3A 全能看图王" as the default app for 37 image and design document formats (JPG / PNG / PSD / PDF / AI / CDR / DWG, etc.)?%n%nChoosing No does not affect the app. You can enable file associations later in Settings.
 
 [Tasks]
 Name: "assoc"; Description: "{cm:TaskAssocDesc}"; GroupDescription: "{cm:TaskAssocGroup}"; Flags: checkedonce
@@ -135,7 +135,7 @@ end;
 
 procedure InitAssocExts();
 begin
-  SetArrayLength(AssocExts, 36);
+  SetArrayLength(AssocExts, 37);
   AssocExts[0]  := '.jpg';  AssocExts[1]  := '.jpeg'; AssocExts[2]  := '.png';
   AssocExts[3]  := '.bmp';  AssocExts[4]  := '.gif';  AssocExts[5]  := '.webp';
   AssocExts[6]  := '.tif';  AssocExts[7]  := '.tiff'; AssocExts[8]  := '.ico';
@@ -148,6 +148,7 @@ begin
   AssocExts[27] := '.dds';  AssocExts[28] := '.cr2';  AssocExts[29] := '.cr3';
   AssocExts[30] := '.nef';  AssocExts[31] := '.arw';  AssocExts[32] := '.dng';
   AssocExts[33] := '.raf';  AssocExts[34] := '.orf';  AssocExts[35] := '.rw2';
+  AssocExts[36] := '.dwg';
 end;
 
 procedure RegisterAssociations();

@@ -20,6 +20,9 @@ void PaintCadScene(Gdiplus::Graphics& g, const CadScene& scene, float zoom);
 // 场景基准信息（用于坐标显示 / 测量）
 void CadSceneInfo(const CadScene& scene, double* cx, double* cy, double* scale, int* w, int* h);
 
+// 测量吸附：在 tolWorld 世界坐标容差内找最近的边/端点，返回是否吸附
+bool CadSceneSnap(const CadScene& scene, double wx, double wy, double tolWorld, double* outX, double* outY);
+
 // 把场景渲染成位图（缩略图 / 非矢量查看）
 bool RenderCadSceneToDib(const std::shared_ptr<CadScene>& scene, DIB32& out);
 
