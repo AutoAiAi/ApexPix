@@ -20,5 +20,8 @@ void PaintCadScene(Gdiplus::Graphics& g, const CadScene& scene, float zoom);
 // 场景基准信息（用于坐标显示 / 测量）
 void CadSceneInfo(const CadScene& scene, double* cx, double* cy, double* scale, int* w, int* h);
 
+// 把场景渲染成位图（缩略图 / 非矢量查看）
+bool RenderCadSceneToDib(const std::shared_ptr<CadScene>& scene, DIB32& out);
+
 // DXF 解码入口（列表缩略图 / 非矢量查看）
 bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim);

@@ -5,7 +5,12 @@
 #include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <cstdio>
+#include <array>
 #include <memory>
+#include <unordered_set>
+#include <unordered_map>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -979,6 +984,851 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
 
 }  // namespace
 
+// ======================= dwg-kernel JSON 解析 =======================
+// dwg-kernel（自研 Rust DWG 内核）输出的是 JSON，本段把它直接转成与 DXF 相同的
+// Ent / Block / Layer 结构，后续的包围盒计算与矢量/光栅绘制完全共用。
+
+struct DwgObj {
+    std::string kind;
+    uint32_t handle = 0, owner = 0, layer = 0, blockRef = 0, dimBlock = 0;
+    int entmode = 0;
+    bool invisible = false;
+    // colour
+    int colorIndex = 256;
+    uint32_t trueColor = 0xFFFFFFFFu;
+    // geometry
+    double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    double cx = 0, cy = 0, radius = 0, angle0 = 0, angle1 = 0;
+    double smx = 0, smy = 0, ratio = 1;
+    double insx = 0, insy = 0, height = 12, rot = 0;
+    double scaleX = 1, scaleY = 1;
+    double alignX = 0, alignY = 0, axX = 1, axY = 0;
+    int halign = 0, valign = 0, attachment = 1;
+    bool hasAlignPt = false;
+    double baseX = 0, baseY = 0;
+    bool off = false, frozen = false;
+    std::string text, name;
+    std::vector<std::array<double, 2>> pts, fitPts, ctrlPts;
+    std::vector<double> bulges;
+    std::vector<uint32_t> refs;
+    bool hasExtr = false;
+    double ex = 0, ey = 0, ez = 1;
+};
+
+static void AppendUtf8(std::string& out, unsigned int cp) {
+    if (cp < 0x80) out.push_back((char)cp);
+    else if (cp < 0x800) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+// dwg-kernel 的 strings_encoding = latin1-bytes：JSON 里的每个 U+00xx 实际是
+// 原 DWG 的一个字节（中文图纸是 GBK/CP936），这里还原成 UTF-8 供 GDI+ 显示。
+static std::string FixDwgJsonString(const std::string& s) {
+    bool allLatin1 = true;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        unsigned int cp = 0;
+        int n = 0;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+            n = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) |
+                 ((unsigned char)s[i + 2] & 0x3F);
+            n = 3;
+        } else { allLatin1 = false; break; }
+        if (cp > 0xFF) { allLatin1 = false; break; }
+        i += n;
+    }
+    if (!allLatin1) return s;
+    std::string bytes;
+    bytes.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        unsigned int cp = 0;
+        int n = 0;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0xE0) == 0xC0) { cp = ((c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F); n = 2; }
+        else { cp = ((c & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) | ((unsigned char)s[i + 2] & 0x3F); n = 3; }
+        bytes.push_back((char)(cp & 0xFF));
+        i += n;
+    }
+    int wn = MultiByteToWideChar(936, 0, bytes.data(), (int)bytes.size(), nullptr, 0);
+    if (wn <= 0) return s;
+    std::wstring ws((size_t)wn, L'\0');
+    MultiByteToWideChar(936, 0, bytes.data(), (int)bytes.size(), &ws[0], wn);
+    int un = WideCharToMultiByte(CP_UTF8, 0, ws.data(), wn, nullptr, 0, nullptr, nullptr);
+    if (un <= 0) return s;
+    std::string out((size_t)un, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), wn, &out[0], un, nullptr, nullptr);
+    return out;
+}
+
+struct OcsM {
+    double axx = 1, axy = 0, ayx = 0, ayy = 1;
+    double det = 1;
+    bool identity = true;
+    void Apply(double x, double y, double& wx, double& wy) const {
+        wx = axx * x + ayx * y;
+        wy = axy * x + ayy * y;
+    }
+    void Linear(double vx, double vy, double& wx, double& wy) const {
+        wx = axx * vx + ayx * vy;
+        wy = axy * vx + ayy * vy;
+    }
+};
+
+static OcsM OcsOf(const DwgObj& o) {
+    OcsM m;
+    if (!o.hasExtr) return m;
+    double nx = o.ex, ny = o.ey, nz = o.ez;
+    double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (!(len > 1e-12)) return m;
+    nx /= len; ny /= len; nz /= len;
+    if (std::fabs(nx - 0.0) < 1e-12 && std::fabs(ny - 0.0) < 1e-12 && nz > 0) return m;
+    double axx, axy, axz;
+    if (std::fabs(nx) < 1.0 / 64.0 && std::fabs(ny) < 1.0 / 64.0) {
+        axx = nz; axy = 0; axz = -nx;
+    } else {
+        axx = -ny; axy = nx; axz = 0;
+    }
+    double alen = std::sqrt(axx * axx + axy * axy + axz * axz);
+    if (!(alen > 1e-12)) return m;
+    axx /= alen; axy /= alen; axz /= alen;
+    double ayx = ny * axz - nz * axy;
+    double ayy = nz * axx - nx * axz;
+    m.axx = axx; m.axy = axy; m.ayx = ayx; m.ayy = ayy;
+    m.det = axx * ayy - ayx * axy;
+    m.identity = false;
+    return m;
+}
+
+struct JsonCur {
+    const char* p = nullptr;
+    const char* e = nullptr;
+    void Ws() {
+        while (p < e && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    }
+    bool Ch(char c) {
+        Ws();
+        if (p < e && *p == c) { ++p; return true; }
+        return false;
+    }
+    bool Str(std::string& out) {
+        Ws();
+        if (p >= e || *p != '"') return false;
+        ++p;
+        out.clear();
+        while (p < e) {
+            unsigned char c = (unsigned char)*p++;
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= e) return false;
+                char x = *p++;
+                switch (x) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (p + 4 > e) return false;
+                        unsigned int cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            char h = *p++;
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                        }
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= e && p[0] == '\\' && p[1] == 'u') {
+                            p += 2;
+                            unsigned int lo = 0;
+                            for (int i = 0; i < 4; ++i) {
+                                char h = *p++;
+                                lo <<= 4;
+                                if (h >= '0' && h <= '9') lo |= (unsigned)(h - '0');
+                                else if (h >= 'a' && h <= 'f') lo |= (unsigned)(h - 'a' + 10);
+                                else if (h >= 'A' && h <= 'F') lo |= (unsigned)(h - 'A' + 10);
+                            }
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        }
+                        AppendUtf8(out, cp);
+                        break;
+                    }
+                    default: out.push_back(x); break;
+                }
+            } else {
+                out.push_back((char)c);
+            }
+        }
+        return false;
+    }
+    bool Num(double& d) {
+        Ws();
+        if (p >= e) return false;
+        char* endp = nullptr;
+        d = strtod(p, &endp);
+        if (endp == p) return false;
+        p = endp;
+        return true;
+    }
+    bool Int(int& v) {
+        double d = 0;
+        if (!Num(d)) return false;
+        v = (int)d;
+        return true;
+    }
+    bool Bool(bool& v) {
+        Ws();
+        if (p + 4 <= e && memcmp(p, "true", 4) == 0) { p += 4; v = true; return true; }
+        if (p + 5 <= e && memcmp(p, "false", 5) == 0) { p += 5; v = false; return true; }
+        v = false;
+        return true;
+    }
+    bool Skip() {
+        Ws();
+        if (p >= e) return false;
+        char c = *p;
+        if (c == '"') { std::string t; return Str(t); }
+        if (c == '{') {
+            ++p;
+            Ws();
+            if (Ch('}')) return true;
+            while (true) {
+                std::string k;
+                if (!Str(k)) return false;
+                if (!Ch(':')) return false;
+                if (!Skip()) return false;
+                Ws();
+                if (Ch(',')) continue;
+                return Ch('}');
+            }
+        }
+        if (c == '[') {
+            ++p;
+            Ws();
+            if (Ch(']')) return true;
+            while (true) {
+                if (!Skip()) return false;
+                Ws();
+                if (Ch(',')) continue;
+                return Ch(']');
+            }
+        }
+        if (p + 4 <= e && memcmp(p, "true", 4) == 0) { p += 4; return true; }
+        if (p + 5 <= e && memcmp(p, "false", 5) == 0) { p += 5; return true; }
+        if (p + 4 <= e && memcmp(p, "null", 4) == 0) { p += 4; return true; }
+        double d;
+        return Num(d);
+    }
+    bool Point(double& x, double& y, double* zOut = nullptr) {
+        Ws();
+        if (!Ch('[')) return false;
+        double a = 0, b = 0, c = 0;
+        if (!Num(a)) return false;
+        Ws();
+        if (!Ch(',')) return false;
+        if (!Num(b)) return false;
+        x = a; y = b;
+        Ws();
+        bool firstExtra = true;
+        while (Ch(',')) {
+            if (!Num(c)) { Ws(); if (!Skip()) return false; }
+            else if (firstExtra && zOut) { *zOut = c; }
+            firstExtra = false;
+        }
+        return Ch(']');
+    }
+    bool Points(std::vector<std::array<double, 2>>& out) {
+        Ws();
+        if (!Ch('[')) return false;
+        Ws();
+        if (Ch(']')) return true;
+        while (true) {
+            Ws();
+            if (p < e && *p == '[') {
+                double x = 0, y = 0;
+                if (!Point(x, y)) return false;
+                out.push_back({x, y});
+            } else if (!Skip()) return false;
+            Ws();
+            if (Ch(',')) continue;
+            return Ch(']');
+        }
+    }
+    bool Doubles(std::vector<double>& out) {
+        Ws();
+        if (!Ch('[')) return false;
+        Ws();
+        if (Ch(']')) return true;
+        while (true) {
+            Ws();
+            double d = 0;
+            if (!Num(d)) { if (!Skip()) return false; }
+            else out.push_back(d);
+            Ws();
+            if (Ch(',')) continue;
+            return Ch(']');
+        }
+    }
+    bool Handle(uint32_t& h) {
+        Ws();
+        if (p < e && *p == '[') {
+            std::vector<double> nums;
+            if (!Doubles(nums)) return false;
+            if (!nums.empty()) h = (uint32_t)nums.back();
+            return true;
+        }
+        double d = 0;
+        if (!Num(d)) return Skip();
+        h = (uint32_t)d;
+        return true;
+    }
+    bool Handles(std::vector<uint32_t>& out) {
+        Ws();
+        if (!Ch('[')) return false;
+        Ws();
+        if (Ch(']')) return true;
+        while (true) {
+            Ws();
+            uint32_t h = 0;
+            if (!Handle(h)) return false;
+            if (h) out.push_back(h);
+            Ws();
+            if (Ch(',')) continue;
+            return Ch(']');
+        }
+    }
+    void Color(DwgObj& o) {
+        Ws();
+        if (p < e && *p == '{') {
+            ++p;
+            Ws();
+            if (Ch('}')) return;
+            while (true) {
+                std::string k;
+                if (!Str(k)) return;
+                if (!Ch(':')) return;
+                if (k == "index") {
+                    int v = 0;
+                    if (Int(v)) o.colorIndex = v;
+                    else Skip();
+                } else if (k == "rgb") {
+                    std::string s;
+                    if (Str(s)) {
+                        unsigned long long w = strtoull(s.c_str(), nullptr, 16);
+                        if (w != 0) {
+                            if ((w >> 24) == 0xC3ull) {
+                                o.colorIndex = (int)(w & 0xFFFFFF);
+                                o.trueColor = 0xFFFFFFFFu;
+                            } else {
+                                o.trueColor = (uint32_t)(w & 0xFFFFFF);
+                            }
+                        }
+                    } else Skip();
+                } else Skip();
+                Ws();
+                if (Ch(',')) continue;
+                Ch('}');
+                return;
+            }
+        } else {
+            double d = 0;
+            if (Num(d)) o.colorIndex = (int)d;
+            else Skip();
+        }
+    }
+    bool Obj(DwgObj& o) {
+        Ws();
+        if (!Ch('{')) return false;
+        Ws();
+        if (Ch('}')) return true;
+        while (true) {
+            Ws();
+            std::string k;
+            if (!Str(k)) return false;
+            if (!Ch(':')) return false;
+            Ws();
+            if (k == "entity" || k == "object") {
+                if (!Str(o.kind)) return false;
+            } else if (k == "handle") {
+                if (!Handle(o.handle)) return false;
+            } else if (k == "ownerhandle") {
+                if (!Handle(o.owner)) return false;
+            } else if (k == "layer") {
+                if (!Handle(o.layer)) return false;
+            } else if (k == "block_header") {
+                if (!Handle(o.blockRef)) return false;
+            } else if (k == "block") {
+                if (!Handle(o.dimBlock)) return false;
+            } else if (k == "invisible") {
+                int v = 0;
+                if (Int(v)) o.invisible = v != 0;
+                else Skip();
+            } else if (k == "entmode") {
+                int v = 0;
+                if (Int(v)) o.entmode = v;
+                else Skip();
+            } else if (k == "color") {
+                Color(o);
+            } else if (k == "start") {
+                if (!Point(o.x1, o.y1)) return false;
+            } else if (k == "end") {
+                if (!Point(o.x2, o.y2)) return false;
+            } else if (k == "center") {
+                if (!Point(o.cx, o.cy)) return false;
+            } else if (k == "radius") {
+                if (!Num(o.radius)) return false;
+            } else if (k == "start_angle") {
+                if (!Num(o.angle0)) return false;
+            } else if (k == "end_angle") {
+                if (!Num(o.angle1)) return false;
+            } else if (k == "sm_axis") {
+                if (!Point(o.smx, o.smy)) return false;
+            } else if (k == "axis_ratio") {
+                if (!Num(o.ratio)) return false;
+            } else if (k == "points" || k == "corners") {
+                if (!Points(o.pts)) return false;
+            } else if (k == "fit_pts") {
+                if (!Points(o.fitPts)) return false;
+            } else if (k == "ctrl_pts") {
+                if (!Points(o.ctrlPts)) return false;
+            } else if (k == "bulges") {
+                if (!Doubles(o.bulges)) return false;
+            } else if (k == "ins_pt") {
+                if (!Point(o.insx, o.insy)) return false;
+            } else if (k == "height" || k == "text_height") {
+                if (!Num(o.height)) return false;
+            } else if (k == "rotation") {
+                if (!Num(o.rot)) return false;
+            } else if (k == "scale") {
+                if (!Point(o.scaleX, o.scaleY)) return false;
+            } else if (k == "text_value") {
+                if (!Str(o.text)) return false;
+            } else if (k == "text") {
+                if (!Str(o.text)) return false;
+            } else if (k == "name") {
+                if (!Str(o.name)) return false;
+            } else if (k == "base_pt") {
+                if (!Point(o.baseX, o.baseY)) return false;
+            } else if (k == "alignment_pt") {
+                if (Point(o.alignX, o.alignY)) o.hasAlignPt = true;
+                else return false;
+            } else if (k == "horiz_alignment") {
+                if (!Int(o.halign)) return false;
+            } else if (k == "vert_alignment") {
+                if (!Int(o.valign)) return false;
+            } else if (k == "attachment") {
+                if (!Int(o.attachment)) return false;
+            } else if (k == "x_axis_dir") {
+                if (!Point(o.axX, o.axY)) return false;
+            } else if (k == "entities") {
+                if (!Handles(o.refs)) return false;
+            } else if (k == "off") {
+                if (!Bool(o.off)) return false;
+            } else if (k == "frozen") {
+                if (!Bool(o.frozen)) return false;
+            } else if (k == "extrusion") {
+                o.ez = 0;
+                if (!Point(o.ex, o.ey, &o.ez)) return false;
+                o.hasExtr = true;
+            } else {
+                if (!Skip()) return false;
+            }
+            Ws();
+            if (Ch(',')) continue;
+            return Ch('}');
+        }
+    }
+};
+
+static std::string LowerAsciiStr(std::string s) {
+    for (auto& c : s)
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return s;
+}
+
+static void AddCode(Ent& e, int code, const std::string& v) { e.codes.push_back({code, v}); }
+static void AddNum(Ent& e, int code, double v) {
+    char b[64];
+    snprintf(b, sizeof(b), "%.12g", v);
+    e.codes.push_back({code, b});
+}
+static void AddInt(Ent& e, int code, int v) {
+    char b[32];
+    snprintf(b, sizeof(b), "%d", v);
+    e.codes.push_back({code, b});
+}
+
+static void ApplyObjColorAndLayer(const DwgObj& o, const std::map<uint32_t, std::string>& layerName,
+                                  Ent& e) {
+    auto lit = layerName.find(o.layer);
+    AddCode(e, 8, lit != layerName.end() ? lit->second : "0");
+    if (o.trueColor != 0xFFFFFFFFu) {
+        AddNum(e, 420, (double)o.trueColor);
+    } else {
+        AddInt(e, 62, o.colorIndex);
+    }
+    if (o.invisible) AddInt(e, 60, 1);
+}
+
+static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>& blockName,
+                          const std::map<uint32_t, std::string>& layerName, std::vector<Ent>& out) {
+    const std::string& k = o.kind;
+    if (k.empty() || k == "BLOCK" || k == "ENDBLK" || k == "SEQEND" || k == "VERTEX" ||
+        k == "POINT" || k == "ATTDEF" || k == "ATTRIB" || k == "VIEWPORT" || k == "OLE2FRAME" ||
+        k == "PROXY_ENTITY" || k == "HATCH")
+        return false;
+    OcsM ocs = OcsOf(o);
+    Ent e;
+    auto finish = [&]() {
+        if (e.codes.empty() && e.type.empty()) return;
+        out.push_back(std::move(e));
+    };
+    if (k == "LINE") {
+        e.type = "LINE";
+        double ax, ay, bx, by;
+        ocs.Apply(o.x1, o.y1, ax, ay);
+        ocs.Apply(o.x2, o.y2, bx, by);
+        AddNum(e, 10, ax); AddNum(e, 20, ay);
+        AddNum(e, 11, bx); AddNum(e, 21, by);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "LWPOLYLINE") {
+        e.type = "LWPOLYLINE";
+        for (size_t i = 0; i < o.pts.size(); ++i) {
+            double x, y;
+            ocs.Apply(o.pts[i][0], o.pts[i][1], x, y);
+            AddNum(e, 10, x); AddNum(e, 20, y);
+            double bulge = i < o.bulges.size() ? o.bulges[i] : 0.0;
+            if (ocs.det < 0) bulge = -bulge;
+            if (std::fabs(bulge) > 1e-12) AddNum(e, 42, bulge);
+        }
+        AddInt(e, 70, 0);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "CIRCLE") {
+        if (!(o.radius > 0)) return false;
+        e.type = "CIRCLE";
+        double x, y;
+        ocs.Apply(o.cx, o.cy, x, y);
+        AddNum(e, 10, x); AddNum(e, 20, y); AddNum(e, 40, o.radius);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "ARC") {
+        if (!(o.radius > 0)) return false;
+        e.type = "ARC";
+        double x, y;
+        ocs.Apply(o.cx, o.cy, x, y);
+        double a0 = o.angle0, a1 = o.angle1;
+        if (!ocs.identity) {
+            double v0x = cos(a0), v0y = sin(a0), v1x = cos(a1), v1y = sin(a1);
+            double w0x, w0y, w1x, w1y;
+            ocs.Linear(v0x, v0y, w0x, w0y);
+            ocs.Linear(v1x, v1y, w1x, w1y);
+            double n0 = atan2(w0y, w0x), n1 = atan2(w1y, w1x);
+            if (ocs.det < 0) { a0 = n1; a1 = n0; }
+            else { a0 = n0; a1 = n1; }
+            double sw = a1 - a0;
+            while (sw <= 0) sw += 2.0 * kPi;
+            a1 = a0 + sw;
+        }
+        AddNum(e, 10, x); AddNum(e, 20, y); AddNum(e, 40, o.radius);
+        AddNum(e, 50, a0 * 180.0 / kPi);
+        AddNum(e, 51, a1 * 180.0 / kPi);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "ELLIPSE") {
+        double major = std::sqrt(o.smx * o.smx + o.smy * o.smy);
+        if (!(major > 0)) return false;
+        e.type = "ELLIPSE";
+        AddNum(e, 10, o.cx); AddNum(e, 20, o.cy);
+        AddNum(e, 11, o.smx); AddNum(e, 21, o.smy);
+        AddNum(e, 40, o.ratio > 0 ? o.ratio : 1.0);
+        double a0 = o.angle0, a1 = o.angle1;
+        if (a1 <= a0 + 1e-12) a1 = a0 + 2.0 * kPi;
+        AddNum(e, 41, a0); AddNum(e, 42, a1);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "SPLINE") {
+        const auto& pts = o.fitPts.size() >= 2 ? o.fitPts : o.ctrlPts;
+        if (pts.size() < 2) return false;
+        e.type = "SPLINE";
+        for (auto& p : pts) { AddNum(e, 10, p[0]); AddNum(e, 20, p[1]); }
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "TEXT" || k == "ATTDEF") {
+        std::string txt = FixDwgJsonString(o.text);
+        if (txt.empty()) return false;
+        e.type = "TEXT";
+        double x = o.insx, y = o.insy;
+        if ((o.halign != 0 || o.valign != 0) && o.hasAlignPt) { x = o.alignX; y = o.alignY; }
+        double wx, wy;
+        ocs.Apply(x, y, wx, wy);
+        double rot = o.rot;
+        if (!ocs.identity) {
+            double vx = cos(rot), vy = sin(rot), ux, uy;
+            ocs.Linear(vx, vy, ux, uy);
+            rot = atan2(uy, ux);
+        }
+        AddCode(e, 1, txt);
+        AddNum(e, 10, wx); AddNum(e, 20, wy);
+        AddNum(e, 40, o.height > 0 ? o.height : 12.0);
+        AddNum(e, 50, rot * 180.0 / kPi);
+        if (o.halign) AddInt(e, 72, o.halign);
+        if (o.valign) AddInt(e, 73, o.valign);
+        if (o.halign || o.valign) { AddNum(e, 11, wx); AddNum(e, 21, wy); }
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "MTEXT") {
+        std::string txt = FixDwgJsonString(o.text);
+        if (txt.empty()) return false;
+        e.type = "MTEXT";
+        AddCode(e, 1, txt);
+        AddNum(e, 10, o.insx); AddNum(e, 20, o.insy);
+        AddNum(e, 40, o.height > 0 ? o.height : 12.0);
+        double rot = atan2(o.axY, o.axX);
+        AddNum(e, 50, rot * 180.0 / kPi);
+        if (o.attachment) AddInt(e, 71, o.attachment);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "INSERT") {
+        auto it = blockName.find(o.blockRef);
+        if (it == blockName.end()) return false;
+        e.type = "INSERT";
+        AddCode(e, 2, it->second);
+        double wx, wy;
+        ocs.Apply(o.insx, o.insy, wx, wy);
+        AddNum(e, 10, wx); AddNum(e, 20, wy);
+        double sx = o.scaleX, sy = o.scaleY;
+        if (std::fabs(sx) < 1e-12) sx = 1.0;
+        if (std::fabs(sy) < 1e-12) sy = 1.0;
+        double rot = o.rot;
+        if (!ocs.identity) {
+            double cr = cos(rot), sr = sin(rot);
+            double w1x, w1y, w2x, w2y;
+            ocs.Linear(cr * sx, sr * sx, w1x, w1y);
+            ocs.Linear(-sr * sy, cr * sy, w2x, w2y);
+            rot = atan2(w1y, w1x);
+            sx = std::sqrt(w1x * w1x + w1y * w1y);
+            sy = w2x * (-sin(rot)) + w2y * cos(rot);
+        }
+        AddNum(e, 41, sx); AddNum(e, 42, sy);
+        AddNum(e, 50, rot * 180.0 / kPi);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k == "SOLID" || k == "TRACE" || k == "3DFACE") {
+        if (o.pts.size() < 3) return false;
+        e.type = "SOLID";
+        auto P = [&](int idx, double& x, double& y) {
+            if (idx < (int)o.pts.size()) ocs.Apply(o.pts[idx][0], o.pts[idx][1], x, y);
+            else { x = 0; y = 0; }
+        };
+        double x0, y0, x1, y1, x2, y2, x3, y3;
+        P(0, x0, y0); P(1, x1, y1);
+        if (o.pts.size() >= 4) { P(3, x2, y2); P(2, x3, y3); }
+        else { P(2, x2, y2); x3 = x2; y3 = y2; }
+        AddNum(e, 10, x0); AddNum(e, 20, y0);
+        AddNum(e, 11, x1); AddNum(e, 21, y1);
+        AddNum(e, 12, x2); AddNum(e, 22, y2);
+        AddNum(e, 13, x3); AddNum(e, 23, y3);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    if (k.rfind("DIMENSION", 0) == 0) {
+        auto it = blockName.find(o.dimBlock);
+        if (it == blockName.end()) return false;
+        e.type = "INSERT";
+        AddCode(e, 2, it->second);
+        AddNum(e, 10, 0); AddNum(e, 20, 0);
+        AddNum(e, 41, 1); AddNum(e, 42, 1);
+        AddNum(e, 50, 0);
+        ApplyObjColorAndLayer(o, layerName, e);
+        finish();
+        return true;
+    }
+    return false;
+}
+
+static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
+                                     std::vector<Ent>& rootEnts,
+                                     std::map<std::string, Block>& blocksOut,
+                                     std::map<std::string, LayerDef>& layersOut) {
+    std::vector<DwgObj> objs;
+    JsonCur cur;
+    cur.p = jsonText.data();
+    cur.e = jsonText.data() + jsonText.size();
+    cur.Ws();
+    if (!cur.Ch('{')) return false;
+    while (true) {
+        cur.Ws();
+        if (cur.Ch('}')) break;
+        std::string key;
+        if (!cur.Str(key)) return false;
+        if (!cur.Ch(':')) return false;
+        if (key == "OBJECTS") {
+            if (!cur.Ch('[')) return false;
+            cur.Ws();
+            if (!cur.Ch(']')) {
+                while (true) {
+                    cur.Ws();
+                    if (cur.p < cur.e && *cur.p == '{') {
+                        DwgObj o;
+                        if (!cur.Obj(o)) return false;
+                        objs.push_back(std::move(o));
+                    } else if (!cur.Skip()) {
+                        return false;
+                    }
+                    cur.Ws();
+                    if (cur.Ch(',')) continue;
+                    if (!cur.Ch(']')) return false;
+                    break;
+                }
+            }
+        } else {
+            if (!cur.Skip()) return false;
+        }
+        cur.Ws();
+        if (cur.Ch(',')) continue;
+        if (!cur.Ch('}')) return false;
+        break;
+    }
+    if (objs.empty()) return false;
+
+    std::unordered_map<uint32_t, const DwgObj*> byH;
+    byH.reserve(objs.size() * 2);
+    for (auto& o : objs)
+        if (o.handle) byH[o.handle] = &o;
+
+    const DwgObj* model = nullptr;
+    for (auto& o : objs) {
+        if (o.kind == "BLOCK_HEADER" && _stricmp(FixDwgJsonString(o.name).c_str(), "*Model_Space") == 0) {
+            model = &o;
+            break;
+        }
+    }
+
+    // 图层
+    std::map<uint32_t, std::string> layerName;
+    for (auto& o : objs) {
+        if (o.kind != "LAYER") continue;
+        std::string nm = FixDwgJsonString(o.name);
+        if (nm.empty()) nm = "0";
+        layerName[o.handle] = nm;
+        LayerDef d;
+        if (o.trueColor != 0xFFFFFFFFu) {
+            d.col = Color(255, (int)((o.trueColor >> 16) & 255), (int)((o.trueColor >> 8) & 255),
+                          (int)(o.trueColor & 255));
+        } else {
+            int aci = o.colorIndex;
+            if (aci <= 0 || aci > 255) aci = 7;
+            d.col = AciColor(aci);
+        }
+        d.off = o.off || o.frozen;
+        layersOut[LowerAscii(nm)] = d;
+    }
+    if (!layersOut.count("0")) {
+        LayerDef d; d.col = AciColor(7); layersOut["0"] = d;
+    }
+
+    // 块名表 + 块内容（BLOCK_HEADER.entities；没有时按 ownerhandle 兜底）
+    std::map<uint32_t, std::string> blockName;
+    std::map<uint32_t, std::vector<uint32_t>> blockMembers;
+    for (auto& o : objs) {
+        if (o.kind != "BLOCK_HEADER") continue;
+        std::string nm = FixDwgJsonString(o.name);
+        if (nm.empty()) nm = "#" + std::to_string(o.handle);
+        blockName[o.handle] = nm;
+        if (!o.refs.empty()) blockMembers[o.handle] = o.refs;
+    }
+    auto membersOf = [&](uint32_t bh) -> std::vector<uint32_t> {
+        auto it = blockMembers.find(bh);
+        if (it != blockMembers.end()) return it->second;
+        std::vector<uint32_t> v;
+        for (auto& o : objs)
+            if (o.owner == bh) v.push_back(o.handle);
+        return v;
+    };
+
+    if (!model) {
+        // 没有 Model_Space 头时，退回 entmode==0 的实体
+        for (auto& o : objs) {
+            if (o.entmode == 0 && !o.kind.empty() && o.kind != "BLOCK_HEADER" &&
+                o.kind != "BLOCK" && o.kind != "ENDBLK")
+                ConvertDwgObj(o, blockName, layerName, rootEnts);
+        }
+        return !rootEnts.empty();
+    }
+
+    for (auto& o : objs) {
+        if (o.kind != "BLOCK_HEADER" || &o == model) continue;
+        std::string nm = blockName[o.handle];
+        if (_stricmp(nm.c_str(), "*Paper_Space") == 0) continue;
+        Block b;
+        b.bx = o.baseX;
+        b.by = o.baseY;
+        for (uint32_t h : membersOf(o.handle)) {
+            auto it = byH.find(h);
+            if (it == byH.end()) continue;
+            ConvertDwgObj(*it->second, blockName, layerName, b.ents);
+        }
+        if (b.ents.empty()) continue;
+        blocksOut[nm] = std::move(b);
+    }
+
+    auto rootHandles = membersOf(model->handle);
+    std::unordered_set<uint32_t> seen;
+    for (uint32_t h : rootHandles) {
+        if (!seen.insert(h).second) continue;
+        auto it = byH.find(h);
+        if (it == byH.end()) continue;
+        ConvertDwgObj(*it->second, blockName, layerName, rootEnts);
+    }
+    if (rootEnts.empty()) {
+        for (auto& o : objs) {
+            if (o.owner == model->handle && o.kind != "BLOCK_HEADER" && o.kind != "BLOCK" &&
+                o.kind != "ENDBLK")
+                ConvertDwgObj(o, blockName, layerName, rootEnts);
+        }
+    }
+    return !rootEnts.empty();
+}
+
 // ---------------- 公开矢量场景接口 ----------------
 
 struct CadScene {
@@ -991,26 +1841,20 @@ struct CadScene {
     int baseW = 1600, baseH = 1200;
 };
 
-static std::shared_ptr<CadScene> BuildCadScene(const std::vector<BYTE>& raw, int maxDim) {
-    if (raw.size() < 16) return nullptr;
-    std::string text((const char*)raw.data(), raw.size());
-    std::vector<Code> pairs = ParsePairs(text);
-    if (pairs.empty()) return nullptr;
-
+static std::shared_ptr<CadScene> FinalizeCadScene(std::vector<Ent>&& ents,
+                                                  std::map<std::string, Block>&& blocks,
+                                                  std::map<std::string, LayerDef>&& layers,
+                                                  int maxDim) {
     auto s = std::make_shared<CadScene>();
-    s->ents = SectionPairs(pairs, "ENTITIES");
-    s->blocks = ParseBlocks(pairs);
-    s->layers = ParseLayers(pairs);
+    s->ents = std::move(ents);
+    s->blocks = std::move(blocks);
+    s->layers = std::move(layers);
 
     Bounds rawb;
     Mat ident;
     AccBounds(s->ents, s->blocks, ident, rawb, 0);
-    if (rawb.boxes.empty()) {
-        auto it = s->blocks.find("*Model_Space");
-        if (it != s->blocks.end()) AccBounds(it->second.ents, s->blocks, ident, rawb, 0);
-    }
     if (rawb.boxes.empty()) return nullptr;
-    // 用完整包围盒，保证外框、标注、边缘图元都显示出来
+    // 完整包围盒（放宽边缘、剔除离群损坏图元）
     Bounds bb = CompleteBounds(rawb.boxes);
     if (!bb.Valid()) return nullptr;
 
@@ -1034,21 +1878,46 @@ static std::shared_ptr<CadScene> BuildCadScene(const std::vector<BYTE>& raw, int
     return s;
 }
 
+static std::shared_ptr<CadScene> BuildCadSceneFromDxf(const std::vector<BYTE>& raw, int maxDim) {
+    if (raw.size() < 16) return nullptr;
+    std::string text((const char*)raw.data(), raw.size());
+    std::vector<Code> pairs = ParsePairs(text);
+    if (pairs.empty()) return nullptr;
+    std::vector<Ent> ents = SectionPairs(pairs, "ENTITIES");
+    std::map<std::string, Block> blocks = ParseBlocks(pairs);
+    std::map<std::string, LayerDef> layers = ParseLayers(pairs);
+    auto s = FinalizeCadScene(std::move(ents), std::move(blocks), std::move(layers), maxDim);
+    if (s && s->ents.empty()) {
+        auto it = s->blocks.find("*Model_Space");
+        if (it != s->blocks.end()) {
+            auto m = FinalizeCadScene(std::move(it->second.ents), std::move(s->blocks),
+                                      std::move(s->layers), maxDim);
+            return m;
+        }
+    }
+    return s;
+}
+
 std::shared_ptr<CadScene> LoadCadSceneFromDxf(const std::wstring& dxfPath, int maxDim) {
     std::vector<BYTE> raw;
     if (!ReadWholeFile(dxfPath, raw)) return nullptr;
-    return BuildCadScene(raw, maxDim);
+    return BuildCadSceneFromDxf(raw, maxDim);
 }
 
 std::shared_ptr<CadScene> LoadCadScene(const std::wstring& path, int maxDim) {
-    std::wstring dxf = path;
     size_t dot = path.find_last_of(L'.');
     std::wstring ext = dot == std::wstring::npos ? L"" : path.substr(dot);
     if (_wcsicmp(ext.c_str(), L".dwg") == 0) {
-        dxf = ConvertDwgToDxf(path);
-        if (dxf.empty()) return nullptr;
+        std::string json;
+        std::wstring err;
+        if (!DecodeDwgToJson(path, json, &err)) return nullptr;
+        std::vector<Ent> ents;
+        std::map<std::string, Block> blocks;
+        std::map<std::string, LayerDef> layers;
+        if (!BuildCadSceneFromDwgJson(json, maxDim, ents, blocks, layers)) return nullptr;
+        return FinalizeCadScene(std::move(ents), std::move(blocks), std::move(layers), maxDim);
     }
-    return LoadCadSceneFromDxf(dxf, maxDim);
+    return LoadCadSceneFromDxf(path, maxDim);
 }
 
 void CadSceneInfo(const CadScene& scene, double* cx, double* cy, double* scale, int* w, int* h) {
@@ -1075,12 +1944,11 @@ void PaintCadScene(Gdiplus::Graphics& g, const CadScene& s, float zoom) {
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
 
     g.TranslateTransform((REAL)(s.baseW / 2.0f), (REAL)(s.baseH / 2.0f));
-    g.ScaleTransform((REAL)s.scale, (REAL)-s.scale);  // DXF 的 Y 轴朝上
+    g.ScaleTransform((REAL)s.scale, (REAL)-s.scale);  // DXF/DWG 的 Y 轴朝上
     g.TranslateTransform((REAL)(-s.cx), (REAL)(-s.cy));
 
     DrawCtx ctx;
     ctx.g = &g;
-    // 画笔宽度按“屏幕像素”恒定：基准缩放 * 当前倍率
     ctx.baseScale = s.scale * (double)zoom;
     ctx.blocks = &s.blocks;
     ctx.layers = &s.layers;
@@ -1094,9 +1962,8 @@ void PaintCadScene(Gdiplus::Graphics& g, const CadScene& s, float zoom) {
     g.Restore(gs);
 }
 
-bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim) {
+bool RenderCadSceneToDib(const std::shared_ptr<CadScene>& scene, DIB32& out) {
     out = DIB32();
-    auto scene = LoadCadSceneFromDxf(path, maxDim);
     if (!scene) return false;
     const int W = scene->baseW, H = scene->baseH;
     Bitmap bmp(W, H, PixelFormat32bppPARGB);
@@ -1127,4 +1994,9 @@ bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim) {
         ok = true;
     }
     return ok;
+}
+
+bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim) {
+    auto scene = LoadCadSceneFromDxf(path, maxDim);
+    return RenderCadSceneToDib(scene, out);
 }

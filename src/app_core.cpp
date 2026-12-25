@@ -2697,7 +2697,7 @@ void ViewerApp::Activate(int id) {
         case B_DWGPLUG:
             if (!DwgPluginInstalled()) {
                 if (MessageBoxW(hwnd_,
-                                Tr(L"打开 DWG 图纸需要「DWG 打开插件」（约 9 MB，独立下载）。\n\n现在下载并安装吗？"),
+                                Tr(L"打开 DWG 图纸需要「DWG 打开插件」（约 3 MB，独立下载）。\n\n现在下载并安装吗？"),
                                 Tr(L"DWG 打开插件"), MB_YESNO | MB_ICONQUESTION) == IDYES)
                     SpawnDwgPluginDownloader();
             } else {
@@ -3532,7 +3532,7 @@ void ViewerApp::ShowMainMenu(POINT screenPt, bool above) {
         case M_DWGPLUG:
             if (!DwgPluginInstalled()) {
                 if (MessageBoxW(hwnd_,
-                                Tr(L"打开 DWG 图纸需要「DWG 打开插件」（约 9 MB，独立下载）。\n\n现在下载并安装吗？"),
+                                Tr(L"打开 DWG 图纸需要「DWG 打开插件」（约 3 MB，独立下载）。\n\n现在下载并安装吗？"),
                                 Tr(L"DWG 打开插件"), MB_YESNO | MB_ICONQUESTION) == IDYES)
                     SpawnDwgPluginDownloader();
             } else {
@@ -3839,7 +3839,7 @@ void ViewerApp::LoadIndex(int index) {
             if (!DwgPluginInstalled()) {
                 errMsg_ = Tr(L"打开 DWG 需要先下载 DWG 打开插件");
                 if (MessageBoxW(hwnd_,
-                                Tr(L"打开 DWG 图纸需要单独下载「DWG 打开插件」（约 9 MB）。\n\n现在下载并安装吗？"),
+                                Tr(L"打开 DWG 图纸需要单独下载「DWG 打开插件」（约 3 MB）。\n\n现在下载并安装吗？"),
                                 Tr(L"DWG 打开插件"), MB_YESNO | MB_ICONQUESTION) == IDYES)
                     SpawnDwgPluginDownloader();
             } else {
@@ -5490,7 +5490,7 @@ void ViewerApp::LayoutSettings() {
         {
             bool installed = DwgPluginInstalled();
             note(installed ? Tr(L"已安装，可直接打开 .dwg 图纸。")
-                           : Tr(L"DWG 图纸需要单独下载插件（约 9 MB），不随主程序安装。"));
+                           : Tr(L"DWG 图纸需要单独下载插件（约 3 MB），不随主程序安装。"));
             add(4, OPT_ABOUT_DWG, installed ? Tr(L"打开 DWG 插件目录") : Tr(L"下载 DWG 打开插件"),
                 S(28));
         }
