@@ -9,6 +9,7 @@
 #include "dwg_dl.h"
 #include "dwg_plugin.h"
 #include "cdr_renderer.h"
+#include "dxf_renderer.h"
 
 #include <windowsx.h>
 #include <commctrl.h>
@@ -1249,6 +1250,7 @@ void ViewerApp::Layout() {
     addTitleBtn(B_MENU, IC_HAMBURGER);
     addTitleBtn(B_SKIN, IC_SKIN);   // 置顶右边：皮肤
     addTitleBtnT(B_WALLMOTION, IC_WALLMOTION, Tr(L"动态桌面"), S(108));  // 置顶与皮肤中间
+    addTitleBtnT(B_DWGPLUG, IC_FOLDER, Tr(L"DWG插件"), S(92));  // DWG 插件下载 / 管理入口
     addTitleBtn(B_TOPMOST, IC_PIN);
     // 编辑：只在当前文件是 AiPhoto 支持的类型时出现（置顶/皮肤左侧）
     if (CanEditInAiPhoto()) addTitleBtnT(B_EDIT, IC_EDIT, Tr(L"编辑"), S(76));
@@ -1355,6 +1357,24 @@ void ViewerApp::Layout() {
         if (b.id == B_DELETE) b.enabled = sel_ >= 0 && !PagesMode();
         // 连续阅读时不再旋转/裁剪单页
         if (cont_ && (b.id == B_ROTATE || b.id == B_ROTATE_CCW || b.id == B_CROP)) b.enabled = false;
+    }
+
+    // CAD 矢量工具条（画布左上角）：放大 / 缩小 / 适应 / 1:1 / 测量 / 清除
+    SetRectEmpty(&rcCadBar_);
+    for (int i = 0; i < 6; ++i) SetRectEmpty(&rcCadBtn_[i]);
+    if (cad_) {
+        static const int kw[6] = {44, 44, 56, 48, 56, 56};
+        int pad = S(6), gap = S(4);
+        int total = pad * 2;
+        for (int i = 0; i < 6; ++i) total += S(kw[i]) + (i ? gap : 0);
+        int bh = S(36);
+        int bx = rcCanvas_.left + S(14), by = rcCanvas_.top + S(14);
+        rcCadBar_ = {bx, by, bx + total, by + bh};
+        int x = bx + pad;
+        for (int i = 0; i < 6; ++i) {
+            rcCadBtn_[i] = {x, by + S(4), x + S(kw[i]), by + bh - S(4)};
+            x += S(kw[i]) + gap;
+        }
     }
 
     // EXIF 浮层区域（画布右侧）
@@ -1949,6 +1969,33 @@ void ViewerApp::OnMouseMove(int x, int y) {
         return;
     }
 
+    if (cad_) {
+        POINT pc{x, y};
+        bool onCanvas = PtInRect(&rcCanvas_, pc) != 0;
+        if (onCanvas) {
+            double wx = 0, wy = 0;
+            if (CadScreenToWorld(x, y, wx, wy)) {
+                cadCurX_ = wx;
+                cadCurY_ = wy;
+                cadHasCur_ = true;
+            }
+        }
+        int ch = CadHitTest(x, y);
+        if (ch != cadHover_) {
+            cadHover_ = ch;
+            Invalidate();
+        }
+        if (ch) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return;
+        }
+        if (cadMeasureOn_ && onCanvas) {
+            InvalidateCanvas();
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return;
+        }
+    }
+
     int hv = HitTest(x, y);
     int row = RowAt(x, y);
     POINT p{x, y};
@@ -2049,11 +2096,13 @@ void ViewerApp::OnMouseLeave() {
         Invalidate();
         return;
     }
-    if (hover_ != B_NONE || hoverRow_ != -1 || hoverSort_ || sideHover_) {
+    if (hover_ != B_NONE || hoverRow_ != -1 || hoverSort_ || sideHover_ || cadHover_) {
         hover_ = B_NONE;
         hoverRow_ = -1;
         hoverSort_ = false;
         sideHover_ = 0;
+        cadHover_ = 0;
+        cadHasCur_ = false;
         Invalidate();
     }
 }
@@ -2135,6 +2184,26 @@ void ViewerApp::OnLButtonDown(int x, int y) {
     if (sidebar_ && !fullscreen_ && sortShown && PtInRect(&rcSortBtn_, p)) {
         ShowSortMenu(p);
         return;
+    }
+    // CAD 矢量工具条与测量工具
+    if (cad_ && PtInRect(&rcCanvas_, p)) {
+        int cb = CadHitTest(x, y);
+        if (cb) {
+            CadActivate(cb);
+            return;
+        }
+        if (cadMeasureOn_) {
+            double wx = 0, wy = 0;
+            if (CadScreenToWorld(x, y, wx, wy)) {
+                if (cadMeasure_.size() >= 2) cadMeasure_.clear();
+                cadMeasure_.push_back({wx, wy});
+                cadCurX_ = wx;
+                cadCurY_ = wy;
+                cadHasCur_ = true;
+                Invalidate();
+            }
+            return;
+        }
     }
     SetCapture(hwnd_);
     // 标题栏中间的「− / +」：连续阅读的缩放
@@ -2625,6 +2694,17 @@ void ViewerApp::Activate(int id) {
             if (!SpawnWallMotionDownloader())
                 MessageBoxW(hwnd_, Tr(L"没能启动动态桌面下载窗口，请稍后重试。"),
                             Tr(L"动态桌面"), MB_OK | MB_ICONERROR);
+            return;
+        case B_DWGPLUG:
+            if (!DwgPluginInstalled()) {
+                if (MessageBoxW(hwnd_,
+                                Tr(L"打开 DWG 图纸需要「DWG 打开插件」（约 9 MB，独立下载）。\n\n现在下载并安装吗？"),
+                                Tr(L"DWG 打开插件"), MB_YESNO | MB_ICONQUESTION) == IDYES)
+                    SpawnDwgPluginDownloader();
+            } else {
+                std::wstring dir = DwgPluginDir();
+                ShellExecuteW(hwnd_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
             return;
         case B_MENU:
         case B_MORE: {
@@ -3413,6 +3493,7 @@ void ViewerApp::ShowMainMenu(POINT screenPt, bool above) {
         M_FULLSCREEN,
         M_REVEAL,
         M_THUMBS,
+        M_DWGPLUG,
         M_ABOUT
     };
     HMENU menu = CreatePopupMenu();
@@ -3429,6 +3510,8 @@ void ViewerApp::ShowMainMenu(POINT screenPt, bool above) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (ThumbProviderInstalled() ? MF_CHECKED : 0), M_THUMBS,
                 Tr(L"资源管理器显示缩略图"));
+    AppendMenuW(menu, MF_STRING, M_DWGPLUG,
+                DwgPluginInstalled() ? Tr(L"DWG 打开插件目录…") : Tr(L"下载 DWG 打开插件…"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, M_SETTINGS, Tr(L"设置…"));
     AppendMenuW(menu, MF_STRING, M_FULLSCREEN, Tr(L"全屏\tF11"));
@@ -3447,6 +3530,17 @@ void ViewerApp::ShowMainMenu(POINT screenPt, bool above) {
         case M_CROP: ToggleCrop(); break;
         case M_FIT: FitView(); Layout(); Invalidate(); break;
         case M_INFO: ToggleInfo(); break;
+        case M_DWGPLUG:
+            if (!DwgPluginInstalled()) {
+                if (MessageBoxW(hwnd_,
+                                Tr(L"打开 DWG 图纸需要「DWG 打开插件」（约 9 MB，独立下载）。\n\n现在下载并安装吗？"),
+                                Tr(L"DWG 打开插件"), MB_YESNO | MB_ICONQUESTION) == IDYES)
+                    SpawnDwgPluginDownloader();
+            } else {
+                std::wstring dir = DwgPluginDir();
+                ShellExecuteW(hwnd_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
         case M_SIDEBAR:
             sidebar_ = !sidebar_;
             Layout();
@@ -3727,6 +3821,11 @@ void ViewerApp::LoadIndex(int index) {
         hqTimer_ = 0;
     }
     ResetAnimation();
+    cad_.reset();
+    cadMeasureOn_ = false;
+    cadMeasure_.clear();
+    cadHasCur_ = false;
+    cadHover_ = 0;
     if (pageThumbPath_ != files_[index].path) {
         for (auto& kv : pageThumbs_) {
             delete kv.second->bmp;
@@ -3753,6 +3852,11 @@ void ViewerApp::LoadIndex(int index) {
             errMsg_ = Tr(L"暂不支持打开 ") + fmt + Tr(L" 文件");
         }
     } else {
+        // CAD 图纸（DXF / DWG）：加载矢量场景，画图时直接矢量渲染，放大不发虚
+        if (doc_.Valid() && (doc_.codec == Codec::Dxf || doc_.codec == Codec::Dwg)) {
+            cad_ = LoadCadScene(doc_.path, 0);
+            if (cad_) doc_.note = Tr(L"CAD 矢量模式");
+        }
         // PSD 兼容模式：优先用文件内嵌的合成预览图（对特殊混合/效果更保险）
         {
             std::wstring ext;
@@ -4045,6 +4149,88 @@ void ViewerApp::UpgradeVectorResolution() {
     // 保持屏幕上显示尺寸不变：源图变清晰了，对应显示比例等比缩小
     if (oldW > 0 && doc_.w > 0) zoom_ *= (float)oldW / (float)doc_.w;
     Invalidate();
+}
+
+void ViewerApp::ClearCad() {
+    cad_.reset();
+    cadMeasureOn_ = false;
+    cadMeasure_.clear();
+    cadHasCur_ = false;
+    cadHover_ = 0;
+    SetRectEmpty(&rcCadBar_);
+    for (int i = 0; i < 6; ++i) SetRectEmpty(&rcCadBtn_[i]);
+}
+
+bool ViewerApp::CadScreenToWorld(int x, int y, double& wx, double& wy) const {
+    if (!cad_) return false;
+    double cx = 0, cy = 0, sc = 1;
+    int bw = 0, bh = 0;
+    CadSceneInfo(*cad_, &cx, &cy, &sc, &bw, &bh);
+    Gdiplus::RectF r = ImageRect();
+    double dx = (double)x - (r.X + r.Width / 2.0);
+    double dy = (double)y - (r.Y + r.Height / 2.0);
+    if (doc_.rotation) {
+        double a = -doc_.rotation * 3.14159265358979323846 / 180.0;
+        double ca = cos(a), sa = sin(a);
+        double rx = dx * ca - dy * sa, ry = dx * sa + dy * ca;
+        dx = rx;
+        dy = ry;
+    }
+    double k = sc * zoom_;
+    if (k < 1e-12) return false;
+    wx = cx + dx / k;
+    wy = cy - dy / k;
+    return true;
+}
+
+bool ViewerApp::CadWorldToScreen(double wx, double wy, float& sx, float& sy) const {
+    if (!cad_) return false;
+    double cx = 0, cy = 0, sc = 1;
+    int bw = 0, bh = 0;
+    CadSceneInfo(*cad_, &cx, &cy, &sc, &bw, &bh);
+    Gdiplus::RectF r = ImageRect();
+    double k = sc * zoom_;
+    double dx = (wx - cx) * k;
+    double dy = -(wy - cy) * k;
+    if (doc_.rotation) {
+        double a = doc_.rotation * 3.14159265358979323846 / 180.0;
+        double ca = cos(a), sa = sin(a);
+        double rx = dx * ca - dy * sa, ry = dx * sa + dy * ca;
+        dx = rx;
+        dy = ry;
+    }
+    sx = (float)(r.X + r.Width / 2.0 + dx);
+    sy = (float)(r.Y + r.Height / 2.0 + dy);
+    return true;
+}
+
+int ViewerApp::CadHitTest(int x, int y) const {
+    if (!cad_) return 0;
+    POINT p{x, y};
+    for (int i = 0; i < 6; ++i)
+        if (PtInRect(&rcCadBtn_[i], p)) return i + 1;
+    return 0;
+}
+
+void ViewerApp::CadActivate(int idx) {
+    if (!cad_ || !doc_.Valid()) return;
+    POINT center{(rcCanvas_.left + rcCanvas_.right) / 2, (rcCanvas_.top + rcCanvas_.bottom) / 2};
+    switch (idx) {
+        case 1: SetZoom(zoom_ * 1.25f, center); break;
+        case 2: SetZoom(zoom_ / 1.25f, center); break;
+        case 3: FitView(); Invalidate(); break;
+        case 4: SetZoom(1.0f, center); break;
+        case 5:
+            cadMeasureOn_ = !cadMeasureOn_;
+            if (!cadMeasureOn_) cadMeasure_.clear();
+            Invalidate();
+            break;
+        case 6:
+            cadMeasure_.clear();
+            Invalidate();
+            break;
+        default: break;
+    }
 }
 
 void ViewerApp::ClampPan() {

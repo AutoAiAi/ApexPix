@@ -1,6 +1,7 @@
 #include "viewer_app.h"
 #include "i18n.h"
 #include "updater.h"
+#include "dxf_renderer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -421,7 +422,7 @@ void ViewerApp::PaintButton(Graphics& g, const Button& b) {
 
     const bool isTitleBtn = (b.id == B_CLOSE || b.id == B_MIN || b.id == B_MAX ||
                              b.id == B_SHARE || b.id == B_MENU || b.id == B_TOPMOST ||
-                             b.id == B_WALLMOTION || b.id == B_SKIN || b.id == B_EDIT);
+                             b.id == B_WALLMOTION || b.id == B_SKIN || b.id == B_EDIT || b.id == B_DWGPLUG);
     const bool isClose = (b.id == B_CLOSE);
 
     // 标题栏按钮：扁平，悬停浅灰底（关闭按钮悬停红底）
@@ -531,9 +532,13 @@ void ViewerApp::PaintToolbar(Graphics& g) {
     std::wstring name = doc_.Valid() ? BaseNameOf(doc_.path) : Tr(L"3A 全能看图王");
     std::wstring meta;
     if (doc_.Valid()) {
-        wchar_t mb[96];
-        swprintf(mb, 96, Tr(L" (%d×%d像素, "), doc_.w, doc_.h);
-        meta = mb + FormatSize(doc_.bytes) + Tr(L") - 3A 全能看图王");
+        if (cad_) {
+            meta = Tr(L" (CAD 矢量, ") + FormatSize(doc_.bytes) + Tr(L") - 3A 全能看图王");
+        } else {
+            wchar_t mb[96];
+            swprintf(mb, 96, Tr(L" (%d×%d像素, "), doc_.w, doc_.h);
+            meta = mb + FormatSize(doc_.bytes) + Tr(L") - 3A 全能看图王");
+        }
     }
     std::wstring tail;
     if (doc_.Valid()) {
@@ -1040,6 +1045,12 @@ void ViewerApp::PaintCanvas(Graphics& g) {
     g.FillRectangle(&bg, (REAL)rcCanvas_.left, (REAL)rcCanvas_.top,
                     (REAL)(rcCanvas_.right - rcCanvas_.left),
                     (REAL)(rcCanvas_.bottom - rcCanvas_.top));
+    if (cad_) {  // CAD 图纸：整个画布用纯黑底
+        SolidBrush cadBg(Color(255, 0, 0, 0));
+        g.FillRectangle(&cadBg, (REAL)rcCanvas_.left, (REAL)rcCanvas_.top,
+                        (REAL)(rcCanvas_.right - rcCanvas_.left),
+                        (REAL)(rcCanvas_.bottom - rcCanvas_.top));
+    }
     if (fullscreen_ && !slideOn_ && cfg_.fsBg == 0) {
         Gdiplus::Bitmap* wp = Wallpaper();
         if (wp) {
@@ -1072,29 +1083,38 @@ void ViewerApp::PaintCanvas(Graphics& g) {
 
         // 白底只给真正不透明的图（扫描稿、照片）；带 alpha 的 PNG 铺棋盘格，
         // 透明区域如实透出，不再被白底“洗”掉。
-        if (doc_.hasAlpha) {
-            FillChecker(g, r, SF(10));
-        } else {
-            SolidBrush whiteBg(Color(255, 255, 255, 255));
-            g.FillRectangle(&whiteBg, r);
+        if (!cad_) {
+            if (doc_.hasAlpha) {
+                FillChecker(g, r, SF(10));
+            } else {
+                SolidBrush whiteBg(Color(255, 255, 255, 255));
+                g.FillRectangle(&whiteBg, r);
+            }
         }
 
         g.TranslateTransform(r.X + r.Width / 2.0f, r.Y + r.Height / 2.0f);
         if (doc_.rotation) g.RotateTransform((REAL)doc_.rotation);
 
-        float dw = (float)doc_.w * zoom_;
-        float dh = (float)doc_.h * zoom_;
-        g.SetInterpolationMode((!cfg_.zoomHq || zoom_ > 2.0f) ? InterpolationModeNearestNeighbor
-                                                              : InterpolationModeHighQualityBicubic);
-        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
-        g.DrawImage(doc_.bmp, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f, (REAL)doc_.w,
-                    (REAL)doc_.h, UnitPixel);
+        if (cad_) {
+            // CAD：按矢量直接绘制，任意放大都保持清晰
+            PaintCadScene(g, *cad_, zoom_);
+        } else {
+            float dw = (float)doc_.w * zoom_;
+            float dh = (float)doc_.h * zoom_;
+            g.SetInterpolationMode((!cfg_.zoomHq || zoom_ > 2.0f) ? InterpolationModeNearestNeighbor
+                                                                  : InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+            g.DrawImage(doc_.bmp, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f, (REAL)doc_.w,
+                        (REAL)doc_.h, UnitPixel);
+        }
     }
     g.Restore(st);
 
     // 画布边框一两像素的描边，让图片与背景分界更清楚
     Pen edge(Color(26, 0, 0, 0), 1.0f);
     g.DrawRectangle(&edge, r.X, r.Y, r.Width, r.Height);
+
+    if (cad_) PaintCadOverlay(g);
 
     // 幻灯片淡入淡出：上一张压在当前张上逐渐消失
     if (slidePrev_ && slideFade_ < 100) {
@@ -1138,6 +1158,80 @@ void ViewerApp::PaintCanvas(Graphics& g) {
         bool showR = fsNearR_ || hover_ == B_NEXT;
         if (showL) arrow(rcArrowL_, true, hover_ == B_PREV);
         if (showR) arrow(rcArrowR_, false, hover_ == B_NEXT);
+    }
+}
+
+void ViewerApp::PaintCadOverlay(Graphics& g) {
+    if (!cad_) return;
+
+    // ---- 测量线与距离标注 ----
+    if (!cadMeasure_.empty()) {
+        auto P = [&](double wx, double wy) -> PointF {
+            float sx = 0, sy = 0;
+            CadWorldToScreen(wx, wy, sx, sy);
+            return PointF(sx, sy);
+        };
+        PointF a = P(cadMeasure_[0].first, cadMeasure_[0].second);
+        bool hasB = cadMeasure_.size() >= 2;
+        PointF b = hasB ? P(cadMeasure_[1].first, cadMeasure_[1].second)
+                        : (cadHasCur_ ? P(cadCurX_, cadCurY_) : a);
+        Pen mp(Color(255, 255, 86, 86), 1.6f);
+        mp.SetDashStyle(hasB ? DashStyleSolid : DashStyleDash);
+        if (hasB || cadHasCur_) g.DrawLine(&mp, a.X, a.Y, b.X, b.Y);
+        auto dot = [&](PointF p) {
+            SolidBrush br(Color(255, 255, 86, 86));
+            g.FillEllipse(&br, p.X - SF(3.5f), p.Y - SF(3.5f), SF(7), SF(7));
+        };
+        dot(a);
+        if (hasB || cadHasCur_) dot(b);
+        if (hasB) {
+            double dx = cadMeasure_[1].first - cadMeasure_[0].first;
+            double dy = cadMeasure_[1].second - cadMeasure_[0].second;
+            double dist = std::sqrt(dx * dx + dy * dy);
+            wchar_t db[96];
+            if (dist >= 1000.0)
+                swprintf(db, 96, L"距离 %.2f  (%.3f m)", dist, dist / 1000.0);
+            else
+                swprintf(db, 96, L"距离 %.2f", dist);
+            float mx = (a.X + b.X) / 2.0f, my = (a.Y + b.Y) / 2.0f;
+            SizeF ts = MeasureText(g, db, fSmall_);
+            RectF lr(mx - ts.Width / 2.0f - SF(8), my - ts.Height - SF(12),
+                     ts.Width + SF(16), ts.Height + SF(8));
+            FillRR(g, lr, SF(5), Color(230, 28, 30, 34));
+            Text(g, db, fSmall_, lr, Color(255, 255, 220, 120), 1, false);
+        }
+    }
+
+    if (rcCadBar_.right <= rcCadBar_.left) return;
+    static const wchar_t* labels[6] = {L"放大", L"缩小", L"适应", L"1:1", L"测量", L"清除"};
+    RectF bar((REAL)rcCadBar_.left, (REAL)rcCadBar_.top, (REAL)(rcCadBar_.right - rcCadBar_.left),
+              (REAL)(rcCadBar_.bottom - rcCadBar_.top));
+    FillRR(g, bar, SF(10), Color(225, 28, 30, 34));
+    StrokeRR(g, RectF(bar.X + 0.5f, bar.Y + 0.5f, bar.Width - 1.0f, bar.Height - 1.0f), SF(10),
+             Color(70, 255, 255, 255), 1.0f);
+    for (int i = 0; i < 6; ++i) {
+        if (rcCadBtn_[i].right <= rcCadBtn_[i].left) continue;
+        RectF br((REAL)rcCadBtn_[i].left, (REAL)rcCadBtn_[i].top,
+                 (REAL)(rcCadBtn_[i].right - rcCadBtn_[i].left),
+                 (REAL)(rcCadBtn_[i].bottom - rcCadBtn_[i].top));
+        bool active = (i == 4 && cadMeasureOn_);
+        bool hov = (cadHover_ == i + 1);
+        if (active)
+            FillRR(g, br, SF(6), Color(255, 64, 132, 255));
+        else if (hov)
+            FillRR(g, br, SF(6), Color(60, 255, 255, 255));
+        Color fg = active ? Color(255, 255, 255, 255) : Color(235, 235, 238, 242);
+        Text(g, labels[i], fSmall_, br, fg, 1, false);
+    }
+
+    // 坐标读数（显示在工具条右侧）
+    if (cadHasCur_) {
+        wchar_t cb[96];
+        swprintf(cb, 96, L"X %.2f  Y %.2f", cadCurX_, cadCurY_);
+        SizeF ts = MeasureText(g, cb, fSmall_);
+        RectF cr(bar.X + bar.Width + SF(8), bar.Y + SF(3), ts.Width + SF(18), bar.Height - SF(6));
+        FillRR(g, cr, SF(8), Color(205, 28, 30, 34));
+        Text(g, cb, fSmall_, cr, Color(235, 220, 224, 230), 1, false);
     }
 }
 

@@ -598,6 +598,15 @@ const Entry kEn[] = {
     {L"插件文件复制失败（可能被占用）", L"Failed to copy plugin files (may be in use)"},
     {L"插件装好了但没找到 dwg2dxf.exe", L"Plugin installed but dwg2dxf.exe was not found"},
     {L"插件安装失败", L"Plugin installation failed"},
+    // CAD 矢量显示与工具
+    {L"DWG插件", L"DWG Plugin"},
+    {L"CAD 矢量模式", L"CAD vector mode"},
+    {L"CAD 矢量", L"CAD vector"},
+    {L"适应", L"Fit"},
+    {L"测量", L"Measure"},
+    {L"清除", L"Clear"},
+    {L"DWG 打开插件目录…", L"DWG Plugin folder…"},
+    {L"下载 DWG 打开插件…", L"Download DWG Plugin…"},
 };
 
 }  // namespace

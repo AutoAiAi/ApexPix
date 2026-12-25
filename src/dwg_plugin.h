@@ -20,4 +20,6 @@ bool InstallDwgPluginZip(const std::wstring& zip, std::wstring* err);
 
 // DWG 解码入口（供 image_doc.cpp 调用）：内部调用 dwg2dxf -> DecodeDxfFile
 bool DecodeDwgFile(const std::wstring& path, DIB32& out, int maxDim);
+// 只转换为 DXF 并返回缓存路径（供矢量 CAD 场景加载复用），失败返回空串
+std::wstring ConvertDwgToDxf(const std::wstring& path);
 

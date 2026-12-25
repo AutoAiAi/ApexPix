@@ -1,6 +1,24 @@
 #pragma once
 #include <string>
+#include <memory>
 #include "image_doc.h"
 
-// DXF 简易渲染：LINE / CIRCLE / ARC / LWPOLYLINE / POLYLINE / ELLIPSE / TEXT，按 ACI 索引色上色
+namespace Gdiplus { class Graphics; }
+
+// CAD 矢量场景：解析一次，绘制时直接按当前缩放做矢量渲染（放大不发虚）
+struct CadScene;
+
+// 从 DXF / DWG（通过 DWG 插件转 DXF）加载矢量场景；maxDim=0 表示默认基准尺寸
+std::shared_ptr<CadScene> LoadCadScene(const std::wstring& path, int maxDim = 0);
+// 从已经转换好的 DXF 加载
+std::shared_ptr<CadScene> LoadCadSceneFromDxf(const std::wstring& dxfPath, int maxDim = 0);
+
+// 在 Graphics 上按矢量方式绘制场景：调用前把原点放到画面中心即可，
+// zoom 为基准像素到屏幕像素的倍率（与文档 zoom_ 一致）。
+void PaintCadScene(Gdiplus::Graphics& g, const CadScene& scene, float zoom);
+
+// 场景基准信息（用于坐标显示 / 测量）
+void CadSceneInfo(const CadScene& scene, double* cx, double* cy, double* scale, int* w, int* h);
+
+// DXF 解码入口（列表缩略图 / 非矢量查看）
 bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim);

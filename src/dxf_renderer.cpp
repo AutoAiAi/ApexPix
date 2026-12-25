@@ -1,9 +1,11 @@
 #include "dxf_renderer.h"
+#include "dwg_plugin.h"
 
 #include <windows.h>
 #include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -559,6 +561,55 @@ Bounds RobustBounds(const std::vector<EBox>& boxes) {
     return out;
 }
 
+// 完整包围盒：在主体区域基础上向外放宽 60%，把所有正常图元（外框、尺寸线、
+// 边缘标注）都纳入；只剔除跨度远超主体（>3 倍）或远离主体的损坏/离群图元。
+Bounds CompleteBounds(const std::vector<EBox>& boxes) {
+    Bounds all;
+    for (auto& b : boxes) {
+        if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1))
+            continue;
+        if (std::fabs(b.x0) > 1e9 || std::fabs(b.x1) > 1e9 || std::fabs(b.y0) > 1e9 ||
+            std::fabs(b.y1) > 1e9)
+            continue;
+        all.AddBox(b);
+    }
+    if (!all.Valid() || boxes.size() < 20) return all;
+
+    std::vector<double> xs, ys;
+    xs.reserve(boxes.size());
+    ys.reserve(boxes.size());
+    for (auto& b : boxes) {
+        if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1))
+            continue;
+        xs.push_back((b.x0 + b.x1) / 2.0);
+        ys.push_back((b.y0 + b.y1) / 2.0);
+    }
+    if (xs.size() < 20) return all;
+    std::sort(xs.begin(), xs.end());
+    std::sort(ys.begin(), ys.end());
+    double p5x = Quantile(xs, 0.05), p95x = Quantile(xs, 0.95);
+    double p5y = Quantile(ys, 0.05), p95y = Quantile(ys, 0.95);
+    double coreW = p95x - p5x, coreH = p95y - p5y;
+    if (coreW <= 0) coreW = std::max(all.x1 - all.x0, 1.0);
+    if (coreH <= 0) coreH = std::max(all.y1 - all.y0, 1.0);
+    double loX = p5x - 0.6 * coreW, hiX = p95x + 0.6 * coreW;
+    double loY = p5y - 0.6 * coreH, hiY = p95y + 0.6 * coreH;
+
+    Bounds out;
+    size_t kept = 0;
+    for (auto& b : boxes) {
+        if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1))
+            continue;
+        double cx = (b.x0 + b.x1) / 2.0, cy = (b.y0 + b.y1) / 2.0;
+        if (!(cx >= loX && cx <= hiX && cy >= loY && cy <= hiY)) continue;
+        if (b.x1 - b.x0 > coreW * 3.0 || b.y1 - b.y0 > coreH * 3.0) continue;
+        out.AddBox(b);
+        ++kept;
+    }
+    if (!out.Valid() || kept * 3 < boxes.size()) return all;
+    return out;
+}
+
 Mat InsertMatrix(const Ent& ins, const Block& b, double offX, double offY) {
     double sx = ins.Num(41, 1.0);
     double sy = ins.Num(42, 1.0);
@@ -623,7 +674,33 @@ void AccBounds(const std::vector<Ent>& ents, const std::map<std::string, Block>&
                 for (auto& c : e.codes)
                     if (c.code == 3 && !c.value.empty()) hasText = true;
             if (!hasText) continue;
-            addPt(e.Num(10), e.Num(20));
+            double tx = e.Num(10), ty = e.Num(20);
+            addPt(tx, ty);
+            // 文本实际宽度/高度也纳入包围盒，避免最右侧文字被裁掉
+            double th = e.Num(40, 12.0);
+            if (th <= 0) th = 12.0;
+            std::wstring wt = t == "MTEXT" ? MTextPlain(e.Str(1)) : DecodeDxfText(e.Str(1));
+            double tw = std::max(1.0, (double)wt.size()) * th * 0.75;
+            addPt(tx + tw, ty + th);
+            addPt(tx, ty - th * 0.35);
+        } else if (t == "HATCH") {
+            // 图案填充：边界顶点参与包围盒
+            for (auto& c : e.codes) {
+                // 顶点 10/20 成对，直接按 Add 逐点处理（粗略取所有坐标点）
+            }
+            bool haveX = false;
+            double hx = 0, hy = 0;
+            for (auto& c : e.codes) {
+                if (c.code == 10) { hx = atof(c.value.c_str()); haveX = true; }
+                else if (c.code == 20 && haveX) { hy = atof(c.value.c_str()); addPt(hx, hy); haveX = false; }
+            }
+        } else if (t == "LEADER") {
+            bool haveX = false;
+            double lx = 0;
+            for (auto& c : e.codes) {
+                if (c.code == 10) { lx = atof(c.value.c_str()); haveX = true; }
+                else if (c.code == 20 && haveX) { addPt(lx, atof(c.value.c_str())); haveX = false; }
+            }
         } else if (t == "SOLID" || t == "TRACE" || t == "3DFACE") {
             addPt(e.Num(10), e.Num(20));
             addPt(e.Num(11), e.Num(21));
@@ -658,7 +735,35 @@ struct DrawCtx {
     double maxRadius = 1e30;
     long long count = 0;
     static const long long kMaxCount = 400000;
+    bool hasClip = false;
+    double clipX0 = 0, clipY0 = 0, clipX1 = 0, clipY1 = 0;
 };
+
+bool SegTouchesBox(double x1, double y1, double x2, double y2, double x0, double y0, double x1b,
+                   double y1b) {
+    if (std::max(x1, x2) < x0 || std::min(x1, x2) > x1b || std::max(y1, y2) < y0 ||
+        std::min(y1, y2) > y1b)
+        return false;
+    // 端点之一在盒内直接保留；否则用线段与矩形边求交
+    auto inside = [&](double x, double y) { return x >= x0 && x <= x1b && y >= y0 && y <= y1b; };
+    if (inside(x1, y1) || inside(x2, y2)) return true;
+    double dx = x2 - x1, dy = y2 - y1;
+    auto hitV = [&](double x) {
+        if (std::fabs(dx) < 1e-12) return false;
+        double t = (x - x1) / dx;
+        if (t < 0 || t > 1) return false;
+        double y = y1 + t * dy;
+        return y >= y0 && y <= y1b;
+    };
+    auto hitH = [&](double y) {
+        if (std::fabs(dy) < 1e-12) return false;
+        double t = (y - y1) / dy;
+        if (t < 0 || t > 1) return false;
+        double x = x1 + t * dx;
+        return x >= x0 && x <= x1b;
+    };
+    return hitV(x0) || hitV(x1b) || hitH(y0) || hitH(y1b);
+}
 
 void DrawPoints(Graphics& g, const std::vector<Pt>& pts, bool closed, const Pen& pen, bool fill,
                 const Color& fillCol) {
@@ -745,6 +850,7 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
         const Ent& e = ents[k];
         const std::string& t = e.type;
         if (t == "VERTEX" || t == "SEQEND" || t == "ENDBLK" || t == "BLOCK") continue;
+        if (e.Int(60, 0) == 1) continue;  // 不可见图元
         static const std::map<std::string, LayerDef> kNoLayers;
         Color col;
         if (!ResolveColor(e, inherited, ctx.layers ? *ctx.layers : kNoLayers, col)) continue;
@@ -754,7 +860,11 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
         pen.SetLineJoin(LineJoinRound);
 
         if (t == "LINE") {
-            g.DrawLine(&pen, (REAL)e.Num(10), (REAL)e.Num(20), (REAL)e.Num(11), (REAL)e.Num(21));
+            double lx1 = e.Num(10), ly1 = e.Num(20), lx2 = e.Num(11), ly2 = e.Num(21);
+            if (depth == 0 && ctx.hasClip &&
+                !SegTouchesBox(lx1, ly1, lx2, ly2, ctx.clipX0, ctx.clipY0, ctx.clipX1, ctx.clipY1))
+                continue;
+            g.DrawLine(&pen, (REAL)lx1, (REAL)ly1, (REAL)lx2, (REAL)ly2);
         } else if (t == "CIRCLE" || t == "ARC") {
             double cx = e.Num(10), cy = e.Num(20), r = e.Num(40);
             if (r <= 0 || r > ctx.maxRadius) continue;
@@ -781,8 +891,9 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
             std::vector<Pt> fillPts;
             auto pts = FlattenPoly(v, closed, &fillPts);
             if (pts.size() >= 2) {
-                bool hasWidth = e.Has(43) && e.Num(43) > 0;
-                DrawPoints(g, closed ? fillPts : pts, closed, pen, hasWidth, Color(140, col.GetR(), col.GetG(), col.GetB()));
+                // 只描边，不铺色；全局宽度（43）常有脏数据（几万单位）会把画面拉花，统一按细线画
+                DrawPoints(g, closed ? fillPts : pts, closed, pen, false,
+                           Color(140, col.GetR(), col.GetG(), col.GetB()));
             }
         } else if (t == "POLYLINE") {
             size_t next = k + 1;
@@ -851,53 +962,143 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
         } else if (t == "DIMENSION") {
             std::string bn = e.Str(2);
             if (blocks.count(bn)) DrawBlock(g, bn, blocks, ctx, col, curScale, depth + 1, nullptr);
+        } else if (t == "LEADER") {
+            std::vector<Pt> pts;
+            bool haveX = false;
+            double lx = 0;
+            for (auto& c : e.codes) {
+                if (c.code == 10) { lx = atof(c.value.c_str()); haveX = true; }
+                else if (c.code == 20 && haveX) { pts.push_back({lx, atof(c.value.c_str())}); haveX = false; }
+            }
+            if (pts.size() >= 2) DrawPoints(g, pts, false, pen, false, col);
+        } else if (t == "HATCH") {
+            // 图案填充不解析内部图案线（原样连接边界点会产生跨图斜线），保持黑底线稿清晰
         }
     }
 }
 
 }  // namespace
 
-bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim) {
-    out = DIB32();
+// ---------------- 公开矢量场景接口 ----------------
 
-    std::vector<BYTE> raw;
-    if (!ReadWholeFile(path, raw)) return false;
-    if (raw.size() < 16) return false;
+struct CadScene {
+    std::vector<Ent> ents;
+    std::map<std::string, Block> blocks;
+    std::map<std::string, LayerDef> layers;
+    double cx = 0, cy = 0;      // 世界坐标中心
+    double spanX = 1, spanY = 1;
+    double scale = 1;           // 世界单位 -> 基准像素
+    int baseW = 1600, baseH = 1200;
+};
 
+static std::shared_ptr<CadScene> BuildCadScene(const std::vector<BYTE>& raw, int maxDim) {
+    if (raw.size() < 16) return nullptr;
     std::string text((const char*)raw.data(), raw.size());
     std::vector<Code> pairs = ParsePairs(text);
-    if (pairs.empty()) return false;
+    if (pairs.empty()) return nullptr;
 
-    std::vector<Ent> ents = SectionPairs(pairs, "ENTITIES");
-    std::map<std::string, Block> blocks = ParseBlocks(pairs);
-    std::map<std::string, LayerDef> layers = ParseLayers(pairs);
+    auto s = std::make_shared<CadScene>();
+    s->ents = SectionPairs(pairs, "ENTITIES");
+    s->blocks = ParseBlocks(pairs);
+    s->layers = ParseLayers(pairs);
 
-    // 稳健包围盒：自动排除离群标注和损坏的大半径图元
     Bounds rawb;
     Mat ident;
-    AccBounds(ents, blocks, ident, rawb, 0);
-    // 有些 DXF 把内容同时放在 *Model_Space 块里
+    AccBounds(s->ents, s->blocks, ident, rawb, 0);
     if (rawb.boxes.empty()) {
-        auto it = blocks.find("*Model_Space");
-        if (it != blocks.end()) AccBounds(it->second.ents, blocks, ident, rawb, 0);
+        auto it = s->blocks.find("*Model_Space");
+        if (it != s->blocks.end()) AccBounds(it->second.ents, s->blocks, ident, rawb, 0);
     }
-    if (rawb.boxes.empty()) return false;
-    Bounds bb = RobustBounds(rawb.boxes);
-    if (!bb.Valid()) return false;
+    if (rawb.boxes.empty()) return nullptr;
+    // 用完整包围盒，保证外框、标注、边缘图元都显示出来
+    Bounds bb = CompleteBounds(rawb.boxes);
+    if (!bb.Valid()) return nullptr;
 
-    double spanX = std::max(bb.x1 - bb.x0, 1e-6);
-    double spanY = std::max(bb.y1 - bb.y0, 1e-6);
-    double margin = 0.06;
+    s->spanX = std::max(bb.x1 - bb.x0, 1e-6);
+    s->spanY = std::max(bb.y1 - bb.y0, 1e-6);
+    s->cx = (bb.x0 + bb.x1) / 2.0;
+    s->cy = (bb.y0 + bb.y1) / 2.0;
+
     int maxPx = maxDim > 0 ? maxDim : 1600;
+    if (maxPx < 64) maxPx = 64;
     if (maxPx > 8000) maxPx = 8000;
-    double scale = std::min((double)maxPx * (1 - 2 * margin) / spanX,
-                            (double)maxPx * (1 - 2 * margin) / spanY);
+    const double margin = 0.06;
+    double scale = std::min((double)maxPx * (1 - 2 * margin) / s->spanX,
+                            (double)maxPx * (1 - 2 * margin) / s->spanY);
     if (scale <= 0 || !std::isfinite(scale)) scale = 1;
-    int W = (int)std::max(64.0, ceil(spanX * scale / (1 - 2 * margin)));
-    int H = (int)std::max(64.0, ceil(spanY * scale / (1 - 2 * margin)));
-    if (W > 8000) W = 8000;
-    if (H > 8000) H = 8000;
+    s->scale = scale;
+    s->baseW = (int)std::max(64.0, ceil(s->spanX * scale / (1 - 2 * margin)));
+    s->baseH = (int)std::max(64.0, ceil(s->spanY * scale / (1 - 2 * margin)));
+    if (s->baseW > 8000) s->baseW = 8000;
+    if (s->baseH > 8000) s->baseH = 8000;
+    return s;
+}
 
+std::shared_ptr<CadScene> LoadCadSceneFromDxf(const std::wstring& dxfPath, int maxDim) {
+    std::vector<BYTE> raw;
+    if (!ReadWholeFile(dxfPath, raw)) return nullptr;
+    return BuildCadScene(raw, maxDim);
+}
+
+std::shared_ptr<CadScene> LoadCadScene(const std::wstring& path, int maxDim) {
+    std::wstring dxf = path;
+    size_t dot = path.find_last_of(L'.');
+    std::wstring ext = dot == std::wstring::npos ? L"" : path.substr(dot);
+    if (_wcsicmp(ext.c_str(), L".dwg") == 0) {
+        dxf = ConvertDwgToDxf(path);
+        if (dxf.empty()) return nullptr;
+    }
+    return LoadCadSceneFromDxf(dxf, maxDim);
+}
+
+void CadSceneInfo(const CadScene& scene, double* cx, double* cy, double* scale, int* w, int* h) {
+    if (cx) *cx = scene.cx;
+    if (cy) *cy = scene.cy;
+    if (scale) *scale = scene.scale;
+    if (w) *w = scene.baseW;
+    if (h) *h = scene.baseH;
+}
+
+void PaintCadScene(Gdiplus::Graphics& g, const CadScene& s, float zoom) {
+    if (zoom <= 0) zoom = 1.0f;
+    GraphicsState gs = g.Save();
+    g.ScaleTransform(zoom, zoom);
+    g.TranslateTransform((REAL)(-s.baseW / 2.0f), (REAL)(-s.baseH / 2.0f));
+
+    // CAD 黑色底
+    SolidBrush bg(Color(255, 0, 0, 0));
+    g.FillRectangle(&bg, 0.0f, 0.0f, (REAL)s.baseW, (REAL)s.baseH);
+
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+
+    g.TranslateTransform((REAL)(s.baseW / 2.0f), (REAL)(s.baseH / 2.0f));
+    g.ScaleTransform((REAL)s.scale, (REAL)-s.scale);  // DXF 的 Y 轴朝上
+    g.TranslateTransform((REAL)(-s.cx), (REAL)(-s.cy));
+
+    DrawCtx ctx;
+    ctx.g = &g;
+    // 画笔宽度按“屏幕像素”恒定：基准缩放 * 当前倍率
+    ctx.baseScale = s.scale * (double)zoom;
+    ctx.blocks = &s.blocks;
+    ctx.layers = &s.layers;
+    ctx.maxRadius = std::max(s.spanX, s.spanY) * 3.0;
+    ctx.hasClip = true;
+    ctx.clipX0 = s.cx - s.spanX * 0.52;
+    ctx.clipX1 = s.cx + s.spanX * 0.52;
+    ctx.clipY0 = s.cy - s.spanY * 0.52;
+    ctx.clipY1 = s.cy + s.spanY * 0.52;
+    DrawEntities(g, s.ents, s.blocks, ctx, AciColor(7), 1.0, 0);
+    g.Restore(gs);
+}
+
+bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim) {
+    out = DIB32();
+    auto scene = LoadCadSceneFromDxf(path, maxDim);
+    if (!scene) return false;
+    const int W = scene->baseW, H = scene->baseH;
     Bitmap bmp(W, H, PixelFormat32bppPARGB);
     if (bmp.GetLastStatus() != Ok) return false;
     {
@@ -906,27 +1107,14 @@ bool DecodeDxfFile(const std::wstring& path, DIB32& out, int maxDim) {
         g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
         g.SetTextRenderingHint(TextRenderingHintAntiAlias);
         g.Clear(Color(255, 0, 0, 0));
-
-        double cxWorld = (bb.x0 + bb.x1) / 2.0;
-        double cyWorld = (bb.y0 + bb.y1) / 2.0;
-        g.TranslateTransform((REAL)(W / 2.0), (REAL)(H / 2.0));
-        g.ScaleTransform((REAL)scale, (REAL)-scale);  // DXF 的 Y 轴朝上
-        g.TranslateTransform((REAL)(-cxWorld), (REAL)(-cyWorld));
-
-        DrawCtx ctx;
-        ctx.g = &g;
-        ctx.baseScale = scale;
-        ctx.blocks = &blocks;
-        ctx.layers = &layers;
-        ctx.maxRadius = std::max(spanX, spanY) * 2.0;
-        DrawEntities(g, ents, blocks, ctx, AciColor(7), 1.0, 0);
+        g.TranslateTransform((REAL)(W / 2.0f), (REAL)(H / 2.0f));
+        PaintCadScene(g, *scene, 1.0f);
     }
 
     out.w = W;
     out.h = H;
     out.stride = W * 4;
     out.bits.assign((size_t)out.stride * H, 0);
-
     Rect lock(0, 0, W, H);
     BitmapData bd;
     bool ok = false;

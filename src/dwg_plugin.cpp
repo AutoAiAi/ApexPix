@@ -162,10 +162,9 @@ bool InstallDwgPluginZip(const std::wstring& zip, std::wstring* err) {
     return true;
 }
 
-bool DecodeDwgFile(const std::wstring& path, DIB32& out, int maxDim) {
-    out = DIB32();
+std::wstring ConvertDwgToDxf(const std::wstring& path) {
     std::wstring conv = FindDwgConverter();
-    if (conv.empty()) return false;
+    if (conv.empty()) return L"";
 
     std::wstring cacheDir = Upd::PackagesDir() + L"\\cache\\dwg";
     CreateDirectoryW((Upd::PackagesDir() + L"\\cache").c_str(), nullptr);
@@ -186,7 +185,7 @@ bool DecodeDwgFile(const std::wstring& path, DIB32& out, int maxDim) {
         if (!CreateProcessW(conv.c_str(), buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                             nullptr, nullptr, &si, &pi)) {
             Upd::Log(L"dwg2dxf: CreateProcess failed err=%lu", GetLastError());
-            return false;
+            return L"";
         }
         DWORD wr = WaitForSingleObject(pi.hProcess, 180000);
         DWORD ec = 1;
@@ -203,13 +202,20 @@ bool DecodeDwgFile(const std::wstring& path, DIB32& out, int maxDim) {
         if (!produced) {
             DeleteFileW(tmp.c_str());
             Upd::Log(L"dwg2dxf: convert failed exit=%lu in=%ls", ec, path.c_str());
-            return false;
+            return L"";
         }
         if (!MoveFileExW(tmp.c_str(), dxf.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             // 缓存写不进去也直接用临时文件渲染
-            dxf = tmp;
+            return tmp;
         }
     }
+    return dxf;
+}
+
+bool DecodeDwgFile(const std::wstring& path, DIB32& out, int maxDim) {
+    out = DIB32();
+    std::wstring dxf = ConvertDwgToDxf(path);
+    if (dxf.empty()) return false;
     bool ok = DecodeDxfFile(dxf, out, maxDim);
     if (!ok) Upd::Log(L"dwg2dxf: render failed dxf=%ls", dxf.c_str());
     return ok;

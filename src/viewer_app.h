@@ -13,11 +13,14 @@
 #include <vector>
 #include <deque>
 #include <unordered_map>
+#include <memory>
 
 #include "anim_decoder.h"
 #include "exif_reader.h"
 #include "image_doc.h"
 #include "pdf_renderer.h"
+
+struct CadScene;
 
 #define WM_APP_THUMB (WM_APP + 11)
 
@@ -44,6 +47,7 @@ enum BtnId {
     B_FULLSCREEN,
     B_TOPMOST,   // 标题栏图钉（置顶）
     B_WALLMOTION, // 标题栏动态桌面（置顶和皮肤中间）
+    B_DWGPLUG,   // 标题栏 DWG 插件入口
     B_SKIN,      // 标题栏皮肤（动态桌面右边）
     B_EDIT,      // 标题栏编辑（用 AiPhoto 打开，仅在支持的类型下出现）
     B_MENU,      // 标题栏菜单
@@ -315,6 +319,12 @@ private:
     void PaintButton(Gdiplus::Graphics& g, const Button& b);
     void PaintSidebar(Gdiplus::Graphics& g);
     void PaintCanvas(Gdiplus::Graphics& g);
+    void PaintCadOverlay(Gdiplus::Graphics& g);
+    int CadHitTest(int x, int y) const;
+    void CadActivate(int idx);
+    bool CadScreenToWorld(int x, int y, double& wx, double& wy) const;
+    bool CadWorldToScreen(double wx, double wy, float& sx, float& sy) const;
+    void ClearCad();
     void PaintEmptyState(Gdiplus::Graphics& g);
     void PaintStatus(Gdiplus::Graphics& g);
     void PaintInfoPanel(Gdiplus::Graphics& g);
@@ -599,6 +609,15 @@ private:
     int hoverPdf_ = 0;                   // 1 减号 / 2 加号
     RECT rcPdfPill_{}, rcPdfMinus_{}, rcPdfPlus_{};  // 标题栏中间「− 1/17 +」
     std::wstring pageThumbPath_;
+
+    // ---- CAD 矢量显示与简单工具（DXF/DWG）----
+    std::shared_ptr<CadScene> cad_;      // 非空表示当前以 CAD 矢量方式显示
+    bool cadMeasureOn_ = false;          // 测量工具
+    int cadHover_ = 0;                   // 悬浮按钮 1..6
+    std::vector<std::pair<double, double>> cadMeasure_;  // 测量点（世界坐标，最多 2 个）
+    bool cadHasCur_ = false;
+    double cadCurX_ = 0, cadCurY_ = 0;   // 鼠标当前位置（世界坐标）
+    RECT rcCadBar_{}, rcCadBtn_[6]{};
 
     std::wstring errMsg_;
 
