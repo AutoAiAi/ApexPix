@@ -587,13 +587,13 @@ private:
     float cadCacheZoom_ = 0.0f;
     float zoom_ = 1.0f;
     bool fit_ = true;
-    float panX_ = 0.0f;
-    float panY_ = 0.0f;
+    double panX_ = 0.0;
+    double panY_ = 0.0;
 
     bool dragging_ = false;
     POINT dragOrigin_{};
-    float dragPanX_ = 0.0f;
-    float dragPanY_ = 0.0f;
+    double dragPanX_ = 0.0;
+    double dragPanY_ = 0.0;
 
     bool fullscreen_ = false;
     WINDOWPLACEMENT place_{};

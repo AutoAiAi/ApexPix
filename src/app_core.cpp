@@ -4155,7 +4155,9 @@ void ViewerApp::FitView() {
 void ViewerApp::SetZoom(float z, POINT anchor) {
     if (!doc_.Valid()) return;
     if (z < 0.02f) z = 0.02f;
-    if (z > 32.0f) z = 32.0f;
+    // CAD 矢量放大不设 32 倍上限：可一直放大查看细节（内部用 2 万倍做浮点安全上限）
+    const float kMaxZoom = cad_ ? 20000.0f : 32.0f;
+    if (z > kMaxZoom) z = kMaxZoom;
 
     if (cont_) {
         float cur = (doc_.w > 0) ? ContPageW() / (float)doc_.w : 1.0f;
@@ -4165,26 +4167,25 @@ void ViewerApp::SetZoom(float z, POINT anchor) {
         return;
     }
 
-    Gdiplus::RectF r0 = ImageRect();
-    float nx = r0.Width > 0.0f ? ((float)anchor.x - r0.X) / r0.Width : 0.5f;
-    float ny = r0.Height > 0.0f ? ((float)anchor.y - r0.Y) / r0.Height : 0.5f;
+    // 用双精度计算缩放锚点，深度放大时平移不丢精度、不跳动
+    double iw = (double)doc_.w, ih = (double)doc_.h;
+    if (doc_.rotation % 180 != 0) std::swap(iw, ih);
+    double oldDW = iw * (double)zoom_;
+    double oldDH = ih * (double)zoom_;
+    double ccx = (double)rcCanvas_.left + (double)(rcCanvas_.right - rcCanvas_.left) / 2.0;
+    double ccy = (double)rcCanvas_.top + (double)(rcCanvas_.bottom - rcCanvas_.top) / 2.0;
+    double oldCX = ccx + panX_;
+    double oldCY = ccy + panY_;
+    double nx = oldDW > 0.0 ? ((double)anchor.x - (oldCX - oldDW / 2.0)) / oldDW : 0.5;
+    double ny = oldDH > 0.0 ? ((double)anchor.y - (oldCY - oldDH / 2.0)) / oldDH : 0.5;
 
     zoom_ = z;
     fit_ = false;
 
-    float iw = (float)doc_.w;
-    float ih = (float)doc_.h;
-    if (doc_.rotation % 180 != 0) std::swap(iw, ih);
-    float dw = iw * zoom_;
-    float dh = ih * zoom_;
-
-    float cw = (float)(rcCanvas_.right - rcCanvas_.left);
-    float ch = (float)(rcCanvas_.bottom - rcCanvas_.top);
-    float cx = (float)rcCanvas_.left + cw / 2.0f;
-    float cy = (float)rcCanvas_.top + ch / 2.0f;
-
-    panX_ = ((float)anchor.x - nx * dw + dw / 2.0f) - cx;
-    panY_ = ((float)anchor.y - ny * dh + dh / 2.0f) - cy;
+    double dw = iw * (double)zoom_;
+    double dh = ih * (double)zoom_;
+    panX_ = ((double)anchor.x - nx * dw + dw / 2.0) - ccx;
+    panY_ = ((double)anchor.y - ny * dh + dh / 2.0) - ccy;
     ClampPan();
     ScheduleVectorUpgrade();
     ScheduleDisplayCache();
@@ -4400,9 +4401,10 @@ bool ViewerApp::CadScreenToWorld(int x, int y, double& wx, double& wy) const {
     double cx = 0, cy = 0, sc = 1;
     int bw = 0, bh = 0;
     CadSceneInfo(*cad_, &cx, &cy, &sc, &bw, &bh);
-    Gdiplus::RectF r = ImageRect();
-    double dx = (double)x - (r.X + r.Width / 2.0);
-    double dy = (double)y - (r.Y + r.Height / 2.0);
+    double ccx = (double)rcCanvas_.left + (double)(rcCanvas_.right - rcCanvas_.left) / 2.0 + panX_;
+    double ccy = (double)rcCanvas_.top + (double)(rcCanvas_.bottom - rcCanvas_.top) / 2.0 + panY_;
+    double dx = (double)x - ccx;
+    double dy = (double)y - ccy;
     if (doc_.rotation) {
         double a = -doc_.rotation * 3.14159265358979323846 / 180.0;
         double ca = cos(a), sa = sin(a);
@@ -4422,7 +4424,8 @@ bool ViewerApp::CadWorldToScreen(double wx, double wy, float& sx, float& sy) con
     double cx = 0, cy = 0, sc = 1;
     int bw = 0, bh = 0;
     CadSceneInfo(*cad_, &cx, &cy, &sc, &bw, &bh);
-    Gdiplus::RectF r = ImageRect();
+    double ccx = (double)rcCanvas_.left + (double)(rcCanvas_.right - rcCanvas_.left) / 2.0 + panX_;
+    double ccy = (double)rcCanvas_.top + (double)(rcCanvas_.bottom - rcCanvas_.top) / 2.0 + panY_;
     double k = sc * zoom_;
     double dx = (wx - cx) * k;
     double dy = -(wy - cy) * k;
@@ -4433,8 +4436,8 @@ bool ViewerApp::CadWorldToScreen(double wx, double wy, float& sx, float& sy) con
         dx = rx;
         dy = ry;
     }
-    sx = (float)(r.X + r.Width / 2.0 + dx);
-    sy = (float)(r.Y + r.Height / 2.0 + dy);
+    sx = (float)(ccx + dx);
+    sy = (float)(ccy + dy);
     return true;
 }
 
@@ -4473,15 +4476,15 @@ void ViewerApp::ClampPan() {
         ContClampScroll();
         return;
     }
-    float iw = (float)doc_.w;
-    float ih = (float)doc_.h;
+    double iw = (double)doc_.w;
+    double ih = (double)doc_.h;
     if (doc_.rotation % 180 != 0) std::swap(iw, ih);
-    float dw = iw * zoom_;
-    float dh = ih * zoom_;
-    float cw = (float)(rcCanvas_.right - rcCanvas_.left);
-    float ch = (float)(rcCanvas_.bottom - rcCanvas_.top);
-    float mx = (dw - cw) / 2.0f;
-    float my = (dh - ch) / 2.0f;
+    double dw = iw * (double)zoom_;
+    double dh = ih * (double)zoom_;
+    double cw = (double)(rcCanvas_.right - rcCanvas_.left);
+    double ch = (double)(rcCanvas_.bottom - rcCanvas_.top);
+    double mx = (dw - cw) / 2.0;
+    double my = (dh - ch) / 2.0;
     if (mx < 0) mx = 0;
     if (my < 0) my = 0;
     if (panX_ > mx) panX_ = mx;

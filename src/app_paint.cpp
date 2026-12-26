@@ -1092,7 +1092,14 @@ void ViewerApp::PaintCanvas(Graphics& g) {
             }
         }
 
-        g.TranslateTransform(r.X + r.Width / 2.0f, r.Y + r.Height / 2.0f);
+        if (cad_) {
+            // CAD 用双精度计算视图中心，深度放大/平移时不因大数相减丢精度
+            double ccx = (double)rcCanvas_.left + (double)(rcCanvas_.right - rcCanvas_.left) / 2.0 + panX_;
+            double ccy = (double)rcCanvas_.top + (double)(rcCanvas_.bottom - rcCanvas_.top) / 2.0 + panY_;
+            g.TranslateTransform((REAL)ccx, (REAL)ccy);
+        } else {
+            g.TranslateTransform(r.X + r.Width / 2.0f, r.Y + r.Height / 2.0f);
+        }
         if (doc_.rotation) g.RotateTransform((REAL)doc_.rotation);
 
         if (cad_) {
