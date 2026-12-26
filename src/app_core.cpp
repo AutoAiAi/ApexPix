@@ -4645,12 +4645,29 @@ void ViewerApp::BuildCadCache() {
     {
         Gdiplus::Graphics gg(nb);
         gg.Clear(Gdiplus::Color(255, 0, 0, 0));
-        if (viewMode)
+        if (viewMode) {
+            // 首次打开（还没有缓存）时也和后台 worker 走同一套视口渲染：
+            // 按当前 pan 定位场景并只画视口内图元，避免首次打开全量绘制卡顿，
+            // 且与后台重建出的视口快照保持完全一致。
             gg.TranslateTransform((Gdiplus::REAL)(bw / 2.0f + panCacheX),
                                   (Gdiplus::REAL)(bh / 2.0f + panCacheY));
-        else
+            double scx = 0, scy = 0, ssc = 1.0;
+            CadSceneInfo(*cad_, &scx, &scy, &ssc, nullptr, nullptr);
+            const double k = ssc * (double)cacheZoom;
+            if (k > 1e-12) {
+                const double pad = 6.0 / k;
+                const double wx0 = scx + (0.0 - (bw / 2.0 + (double)panCacheX)) / k - pad;
+                const double wx1 = scx + ((double)bw - (bw / 2.0 + (double)panCacheX)) / k + pad;
+                const double wyTop = scy - (0.0 - (bh / 2.0 + (double)panCacheY)) / k + pad;
+                const double wyBot = scy - ((double)bh - (bh / 2.0 + (double)panCacheY)) / k - pad;
+                PaintCadSceneView(gg, *cad_, cacheZoom, wx0, wyBot, wx1, wyTop, nullptr);
+            } else {
+                PaintCadScene(gg, *cad_, cacheZoom);
+            }
+        } else {
             gg.TranslateTransform((Gdiplus::REAL)(bw / 2.0f), (Gdiplus::REAL)(bh / 2.0f));
-        PaintCadScene(gg, *cad_, cacheZoom);
+            PaintCadScene(gg, *cad_, cacheZoom);
+        }
     }
     ReleaseCadCache();
     cadCache_ = nb;
@@ -4773,8 +4790,16 @@ void ViewerApp::ClampPan() {
     double ch = (double)(rcCanvas_.bottom - rcCanvas_.top);
     double mx = (dw - cw) / 2.0;
     double my = (dh - ch) / 2.0;
-    if (mx < 0) mx = 0;
-    if (my < 0) my = 0;
+    if (cad_) {
+        // CAD 会按文件保存的视口（VPORT）停在非居中位置，且深倍率下需要在画布外留白查看；
+        // 允许平移量放宽到“至少保留约 1/4 画面可见”，否则打开后第一次缩放/拖动会被
+        // 强制拉回居中，出现视图跳变、放大后目标区域跑出屏幕（显示不完整/黑屏）。
+        mx = std::max(mx, (cw + dw) * 0.5 - dw * 0.25);
+        my = std::max(my, (ch + dh) * 0.5 - dh * 0.25);
+    } else {
+        if (mx < 0) mx = 0;
+        if (my < 0) my = 0;
+    }
     if (panX_ > mx) panX_ = mx;
     if (panX_ < -mx) panX_ = -mx;
     if (panY_ > my) panY_ = my;
