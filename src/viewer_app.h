@@ -441,7 +441,7 @@ private:
     void ReleaseDisplayCache();
     void BuildCadCache();
     void ReleaseCadCache();
-    void RequestCadCache(float cacheZoom, int bw, int bh);
+    void RequestCadCache(float cacheZoom, int bw, int bh, bool viewMode, float panX, float panY);
     void CadCacheWorkerMain();
     void ApplyCadCacheResult();
     void CancelCadRender();
@@ -596,8 +596,14 @@ private:
     const CadScene* cadCacheScene_ = nullptr;
     int cadCacheW_ = 0, cadCacheH_ = 0;
     float cadCacheZoom_ = 0.0f;
+    // 超高倍缩放时不再缓存整张超大图，而是按当前视口+留边以矢量分辨率渲染快照（位图与屏幕 1:1）
+    bool cadCacheView_ = false;
+    float cadCachePanX_ = 0.0f, cadCachePanY_ = 0.0f;
     // 后台线程按最新缩放重建 CAD 离屏缓存；交互期间先拉伸旧缓存，停止操作后再替换为清晰版本
     float cadCacheWantZoom_ = 0.0f;
+    bool cadCacheWantView_ = false;
+    float cadCacheWantPanX_ = 0.0f, cadCacheWantPanY_ = 0.0f;
+    int cadCacheWantW_ = 0, cadCacheWantH_ = 0;
     bool cadCachePending_ = false;
     std::thread cadRenderThread_;
     std::mutex cadRenderMu_;
@@ -608,11 +614,15 @@ private:
     std::shared_ptr<CadScene> cadRenderScene_;
     float cadRenderZoom_ = 1.0f;
     int cadRenderBaseW_ = 0, cadRenderBaseH_ = 0;
+    bool cadRenderView_ = false;
+    float cadRenderPanX_ = 0.0f, cadRenderPanY_ = 0.0f;
     struct CadRenderResult {
         Gdiplus::Bitmap* bmp = nullptr;
         std::shared_ptr<CadScene> scene;
         float zoom = 1.0f;
         int w = 0, h = 0;
+        bool view = false;
+        float panX = 0.0f, panY = 0.0f;
     };
     std::mutex cadResultMu_;
     CadRenderResult cadRenderResult_;

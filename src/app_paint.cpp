@@ -1110,13 +1110,25 @@ void ViewerApp::PaintCanvas(Graphics& g) {
             if (hasCache) {
                 bool exact = std::fabs((double)cadCacheZoom_ - (double)zoom_) <=
                              1e-6 * std::max(1.0, (double)zoom_);
-                float dw = (float)doc_.w * zoom_;
-                float dh = (float)doc_.h * zoom_;
                 g.SetInterpolationMode(exact ? InterpolationModeNearestNeighbor
                                              : InterpolationModeBilinear);
                 g.SetPixelOffsetMode(PixelOffsetModeHalf);
-                g.DrawImage(cadCache_, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f,
-                            (REAL)cadCacheW_, (REAL)cadCacheH_, UnitPixel);
+                if (cadCacheView_) {
+                    // 高倍视口快照：与屏幕 1:1，按缓存时的 pan 锚定场景原点；
+                    // 缩放已变化（等待后台重建）时才临时按比例拉伸
+                    float k = exact ? 1.0f : (float)(zoom_ / cadCacheZoom_);
+                    float ox = -((float)cadCacheW_ / 2.0f + cadCachePanX_);
+                    float oy = -((float)cadCacheH_ / 2.0f + cadCachePanY_);
+                    g.DrawImage(cadCache_,
+                                RectF(ox * k, oy * k, (float)cadCacheW_ * k,
+                                      (float)cadCacheH_ * k),
+                                0.0f, 0.0f, (REAL)cadCacheW_, (REAL)cadCacheH_, UnitPixel);
+                } else {
+                    float dw = (float)doc_.w * zoom_;
+                    float dh = (float)doc_.h * zoom_;
+                    g.DrawImage(cadCache_, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f,
+                                (REAL)cadCacheW_, (REAL)cadCacheH_, UnitPixel);
+                }
             } else {
                 // 首次打开尚无缓存时才走矢量直接绘制
                 PaintCadScene(g, *cad_, zoom_);

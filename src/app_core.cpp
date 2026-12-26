@@ -1484,6 +1484,7 @@ void ViewerApp::OnSize(int w, int h) {
     (void)h;
     Layout();
     if (fit_) FitView();
+    else if (cad_) ScheduleDisplayCache();
     Invalidate();
 }
 
@@ -2352,6 +2353,7 @@ void ViewerApp::OnLButtonUp(int x, int y) {
     }
     if (dragging_) {
         dragging_ = false;
+        if (cad_) ScheduleDisplayCache();
         return;
     }
     int id = HitTest(x, y);
@@ -2452,6 +2454,7 @@ void ViewerApp::OnWheel(int x, int y, int delta) {
         if (cfg_.wheelMode == 2) {  // 上下移动图片
             panY_ += (float)(delta / WHEEL_DELTA) * SF(80);
             ClampPan();
+            if (cad_) ScheduleDisplayCache();
             Invalidate();
             return;
         }
@@ -2511,6 +2514,7 @@ void ViewerApp::OnKeyDown(WPARAM vk, bool ctrl) {
             } else if (doc_.Valid()) {
                 panY_ += SF(80);
                 ClampPan();
+                if (cad_) ScheduleDisplayCache();
                 Invalidate();
             }
             break;
@@ -2520,6 +2524,7 @@ void ViewerApp::OnKeyDown(WPARAM vk, bool ctrl) {
             } else if (doc_.Valid()) {
                 panY_ -= SF(80);
                 ClampPan();
+                if (cad_) ScheduleDisplayCache();
                 Invalidate();
             }
             break;
@@ -4378,6 +4383,8 @@ void ViewerApp::ReleaseCadCache() {
     cadCacheScene_ = nullptr;
     cadCacheW_ = cadCacheH_ = 0;
     cadCacheZoom_ = 0.0f;
+    cadCacheView_ = false;
+    cadCachePanX_ = cadCachePanY_ = 0.0f;
 }
 
 void ViewerApp::CancelCadRender() {
@@ -4389,6 +4396,9 @@ void ViewerApp::CancelCadRender() {
     }
     cadCachePending_ = false;
     cadCacheWantZoom_ = 0.0f;
+    cadCacheWantView_ = false;
+    cadCacheWantPanX_ = cadCacheWantPanY_ = 0.0f;
+    cadCacheWantW_ = cadCacheWantH_ = 0;
     {
         std::lock_guard<std::mutex> lk(cadResultMu_);
         if (cadRenderResult_.bmp) delete cadRenderResult_.bmp;
@@ -4407,7 +4417,8 @@ void ViewerApp::StopCadRender() {
     CancelCadRender();
 }
 
-void ViewerApp::RequestCadCache(float cacheZoom, int bw, int bh) {
+void ViewerApp::RequestCadCache(float cacheZoom, int bw, int bh, bool viewMode, float panX,
+                                float panY) {
     if (!cad_ || !hwnd_) return;
     {
         std::lock_guard<std::mutex> lk(cadRenderMu_);
@@ -4416,12 +4427,21 @@ void ViewerApp::RequestCadCache(float cacheZoom, int bw, int bh) {
         }
         cadRenderScene_ = cad_;
         cadRenderZoom_ = cacheZoom;
+        // bw/bh 是目标位图的最终像素尺寸（整图缓存：base*zoom；视口缓存：画布+留边）
         cadRenderBaseW_ = bw;
         cadRenderBaseH_ = bh;
+        cadRenderView_ = viewMode;
+        cadRenderPanX_ = panX;
+        cadRenderPanY_ = panY;
         ++cadRenderJobGen_;
         cadRenderJob_ = true;
     }
     cadCacheWantZoom_ = cacheZoom;
+    cadCacheWantView_ = viewMode;
+    cadCacheWantPanX_ = panX;
+    cadCacheWantPanY_ = panY;
+    cadCacheWantW_ = bw;
+    cadCacheWantH_ = bh;
     cadCachePending_ = true;
     cadRenderCv_.notify_one();
 }
@@ -4431,6 +4451,8 @@ void ViewerApp::CadCacheWorkerMain() {
         std::shared_ptr<CadScene> scene;
         float cz = 1.0f;
         int bw = 0, bh = 0;
+        bool viewMode = false;
+        float panX = 0.0f, panY = 0.0f;
         uint64_t gen = 0;
         {
             std::unique_lock<std::mutex> lk(cadRenderMu_);
@@ -4441,11 +4463,13 @@ void ViewerApp::CadCacheWorkerMain() {
             cz = cadRenderZoom_;
             bw = cadRenderBaseW_;
             bh = cadRenderBaseH_;
+            viewMode = cadRenderView_;
+            panX = cadRenderPanX_;
+            panY = cadRenderPanY_;
             gen = cadRenderJobGen_;
         }
         if (!scene || bw <= 0 || bh <= 0 || !(cz > 0.0f)) continue;
-        int cw = (int)llround((double)bw * (double)cz);
-        int ch = (int)llround((double)bh * (double)cz);
+        const int cw = bw, ch = bh;
         if (cw < 8 || ch < 8) continue;
         Gdiplus::Bitmap* nb = new Gdiplus::Bitmap(cw, ch, PixelFormat32bppPARGB);
         if (!nb || nb->GetLastStatus() != Gdiplus::Ok) {
@@ -4454,7 +4478,13 @@ void ViewerApp::CadCacheWorkerMain() {
         } else {
             Gdiplus::Graphics gg(nb);
             gg.Clear(Gdiplus::Color(255, 0, 0, 0));
-            gg.TranslateTransform((Gdiplus::REAL)(cw / 2.0f), (Gdiplus::REAL)(ch / 2.0f));
+            if (viewMode) {
+                // 视口快照：场景原点落在位图内的位置由当时 pan 决定，整张位图按当前缩放 1:1 呈现
+                gg.TranslateTransform((Gdiplus::REAL)(cw / 2.0f + panX),
+                                      (Gdiplus::REAL)(ch / 2.0f + panY));
+            } else {
+                gg.TranslateTransform((Gdiplus::REAL)(cw / 2.0f), (Gdiplus::REAL)(ch / 2.0f));
+            }
             PaintCadScene(gg, *scene, cz);
         }
         bool stale = false;
@@ -4478,6 +4508,9 @@ void ViewerApp::CadCacheWorkerMain() {
             cadRenderResult_.zoom = cz;
             cadRenderResult_.w = cw;
             cadRenderResult_.h = ch;
+            cadRenderResult_.view = viewMode;
+            cadRenderResult_.panX = panX;
+            cadRenderResult_.panY = panY;
         }
         if (hwnd_) PostMessageW(hwnd_, WM_APP + 51, 0, 0);
     }
@@ -4491,7 +4524,13 @@ void ViewerApp::ApplyCadCacheResult() {
         cadRenderResult_ = {};
     }
     if (!res.bmp) return;
-    bool match = cad_ && res.scene == cad_ && doc_.Valid() && !cont_ &&
+    bool sameView = res.view == cadCacheWantView_ && res.w == cadCacheWantW_ &&
+                    res.h == cadCacheWantH_;
+    if (res.view) {
+        sameView = sameView && std::fabs((double)res.panX - (double)cadCacheWantPanX_) <= 0.5 &&
+                   std::fabs((double)res.panY - (double)cadCacheWantPanY_) <= 0.5;
+    }
+    bool match = cad_ && res.scene == cad_ && doc_.Valid() && !cont_ && sameView &&
                  std::fabs((double)res.zoom - (double)cadCacheWantZoom_) <=
                      1e-5 * std::max(1.0, (double)cadCacheWantZoom_);
     if (!match) {
@@ -4504,6 +4543,9 @@ void ViewerApp::ApplyCadCacheResult() {
     cadCacheW_ = res.w;
     cadCacheH_ = res.h;
     cadCacheZoom_ = res.zoom;
+    cadCacheView_ = res.view;
+    cadCachePanX_ = res.panX;
+    cadCachePanY_ = res.panY;
     cadCachePending_ = false;
     InvalidateCanvas();
 }
@@ -4518,33 +4560,56 @@ void ViewerApp::BuildCadCache() {
         if (cadCache_) ReleaseCadCache();
         return;
     }
-    // 缓存分辨率封顶（约 6MP、最长边 4096）：超过后按封顶倍率缓存再拉伸显示，
-    // 这样任意放大都始终有缓存可用，不会在交互时退回逐图元矢量重绘而卡死
+    // 常规缩放缓存整张场景（上限约 6MP、最长边 4096）。
+    // 放大到整图缓存放不下时，改为按“当前视口 + 留边”以当前缩放的矢量分辨率渲染快照：
+    // 位图与屏幕像素 1:1，不做上采样，因此再大的缩放倍率放大后依然清晰。
     const long long kMaxPx = 6LL * 1000 * 1000;
     const int kMaxLong = 4096;
     const double dz = (double)zoom_;
     const double dispW = (double)baseW * dz;
     const double dispH = (double)baseH * dz;
-    double scale = 1.0;
-    if (dispW > kMaxLong) scale = std::min(scale, (double)kMaxLong / dispW);
-    if (dispH > kMaxLong) scale = std::min(scale, (double)kMaxLong / dispH);
-    if (dispW * dispH * scale * scale > (double)kMaxPx)
-        scale = std::min(scale, std::sqrt((double)kMaxPx / (dispW * dispH)));
-    float cacheZoom = (float)(dz * scale);
-    int bw = (int)llround((double)baseW * (double)cacheZoom);
-    int bh = (int)llround((double)baseH * (double)cacheZoom);
+    bool viewMode = false;
+    float cacheZoom = (float)dz;
+    int bw = 0, bh = 0;
+    float panCacheX = 0.0f, panCacheY = 0.0f;
+    if (dispW > (double)kMaxLong || dispH > (double)kMaxLong ||
+        dispW * dispH > (double)kMaxPx) {
+        int cw = rcCanvas_.right - rcCanvas_.left;
+        int ch = rcCanvas_.bottom - rcCanvas_.top;
+        if (cw < 8 || ch < 8) return;
+        // 四周多渲染一屏边距（上限 512px），小幅平移/拖动时仍完全覆盖，不露黑边
+        const int margin = std::min(512, std::max(cw, ch) / 2);
+        viewMode = true;
+        bw = cw + 2 * margin;
+        bh = ch + 2 * margin;
+        cacheZoom = (float)dz;
+        panCacheX = (float)panX_;
+        panCacheY = (float)panY_;
+    } else {
+        bw = (int)llround((double)baseW * (double)cacheZoom);
+        bh = (int)llround((double)baseH * (double)cacheZoom);
+    }
     if (bw < 8 || bh < 8) {
         if (cadCache_) ReleaseCadCache();
         return;
     }
-    if (cadCache_ && cadCacheScene_ == cad_.get() && cadCacheW_ == bw && cadCacheH_ == bh &&
-        std::fabs(cadCacheZoom_ - cacheZoom) < 1e-5f)
-        return;
+    const bool sameCache =
+        cadCache_ && cadCacheScene_ == cad_.get() && cadCacheView_ == viewMode &&
+        cadCacheW_ == bw && cadCacheH_ == bh &&
+        std::fabs(cadCacheZoom_ - cacheZoom) <= 1e-5f * std::max(1.0f, cacheZoom) &&
+        (!viewMode || (std::fabs(cadCachePanX_ - panCacheX) <= 0.05f &&
+                       std::fabs(cadCachePanY_ - panCacheY) <= 0.05f));
+    if (sameCache) return;
 
     // 已有缓存时异步按新缩放重建：交互期间先拉伸旧缓存保持流畅，停手后再替换清晰版本
     if (cadCache_ && cadCacheScene_ == cad_.get() && hwnd_) {
-        if (cadCachePending_ && std::fabs(cadCacheWantZoom_ - cacheZoom) < 1e-5f) return;
-        RequestCadCache(cacheZoom, bw, bh);
+        if (cadCachePending_ && cadCacheWantView_ == viewMode && cadCacheWantW_ == bw &&
+            cadCacheWantH_ == bh &&
+            std::fabs(cadCacheWantZoom_ - cacheZoom) <= 1e-5f * std::max(1.0f, cacheZoom) &&
+            (!viewMode || (std::fabs(cadCacheWantPanX_ - panCacheX) <= 0.05f &&
+                           std::fabs(cadCacheWantPanY_ - panCacheY) <= 0.05f)))
+            return;
+        RequestCadCache(cacheZoom, bw, bh, viewMode, panCacheX, panCacheY);
         return;
     }
 
@@ -4556,7 +4621,11 @@ void ViewerApp::BuildCadCache() {
     {
         Gdiplus::Graphics gg(nb);
         gg.Clear(Gdiplus::Color(255, 0, 0, 0));
-        gg.TranslateTransform((Gdiplus::REAL)(bw / 2.0f), (Gdiplus::REAL)(bh / 2.0f));
+        if (viewMode)
+            gg.TranslateTransform((Gdiplus::REAL)(bw / 2.0f + panCacheX),
+                                  (Gdiplus::REAL)(bh / 2.0f + panCacheY));
+        else
+            gg.TranslateTransform((Gdiplus::REAL)(bw / 2.0f), (Gdiplus::REAL)(bh / 2.0f));
         PaintCadScene(gg, *cad_, cacheZoom);
     }
     ReleaseCadCache();
@@ -4565,7 +4634,15 @@ void ViewerApp::BuildCadCache() {
     cadCacheW_ = bw;
     cadCacheH_ = bh;
     cadCacheZoom_ = cacheZoom;
+    cadCacheView_ = viewMode;
+    cadCachePanX_ = panCacheX;
+    cadCachePanY_ = panCacheY;
     cadCacheWantZoom_ = cacheZoom;
+    cadCacheWantView_ = viewMode;
+    cadCacheWantPanX_ = panCacheX;
+    cadCacheWantPanY_ = panCacheY;
+    cadCacheWantW_ = bw;
+    cadCacheWantH_ = bh;
     cadCachePending_ = false;
     InvalidateCanvas();
 }
