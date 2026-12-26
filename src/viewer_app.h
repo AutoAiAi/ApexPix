@@ -610,6 +610,8 @@ private:
     std::condition_variable cadRenderCv_;
     bool cadRenderStop_ = false;
     bool cadRenderJob_ = false;
+    // 新缩放/平移到来时置位，后台正在渲染的旧帧会在循环中尽快中止
+    std::atomic<bool> cadRenderCancel_{false};
     uint64_t cadRenderJobGen_ = 0;
     std::shared_ptr<CadScene> cadRenderScene_;
     float cadRenderZoom_ = 1.0f;

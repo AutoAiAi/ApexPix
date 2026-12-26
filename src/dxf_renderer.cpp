@@ -79,6 +79,9 @@ struct PolyV {
 struct Block {
     double bx = 0, by = 0;
     std::vector<Ent> ents;
+    // 块定义坐标系下的包围盒（用于视口裁剪：不在视野内的块引用直接跳过）
+    bool hasBnd = false;
+    double bndX0 = 0, bndY0 = 0, bndX1 = 0, bndY1 = 0;
 };
 
 struct Mat {
@@ -475,7 +478,13 @@ std::wstring MTextPlain(const std::string& raw) {
         if (c == L'{' || c == L'}') continue;
         if (c == L'\\' && i + 1 < w.size()) {
             wchar_t n = w[i + 1];
-            if (n == L'P' || n == L'p') { out.push_back(L'\n'); i++; continue; }
+            if (n == L'P') { out.push_back(L'\n'); i++; continue; }
+            if (n == L'p') {
+                // 小写 \p...; 是段落/制表位等格式控制码（如 \pt550;），不是换行
+                size_t j = i + 2;
+                while (j < w.size() && w[j] != L';') ++j;
+                if (j < w.size()) { i = j; continue; }
+            }
             if (n == L'~') { out.push_back(L' '); i++; continue; }
             if (n == L'\\' || n == L'{' || n == L'}') { out.push_back(n); i++; continue; }
             // 跳过 \f...; \H...; \C...; 等格式控制码
@@ -777,6 +786,13 @@ struct DrawCtx {
     static const long long kMaxCount = 400000;
     bool hasClip = false;
     double clipX0 = 0, clipY0 = 0, clipX1 = 0, clipY1 = 0;
+    // 高倍视口渲染时的世界坐标裁剪框（当前 DrawEntities 坐标系），只画框内图元
+    bool hasCull = false;
+    double cullX0 = 0, cullY0 = 0, cullX1 = 0, cullY1 = 0;
+    // 后台重绘已被新缩放/平移取代时置位，长循环定期检查并尽早退出
+    const std::atomic<bool>* cancel = nullptr;
+    bool cancelled = false;
+    unsigned int cancelTick = 0;
 };
 
 bool SegTouchesBox(double x1, double y1, double x2, double y2, double x0, double y0, double x1b,
@@ -853,14 +869,257 @@ void DrawTextEnt(Graphics& g, const Ent& e, const Color& col, bool mtext) {
     if (hgt <= 0) hgt = 12.0;
     double x = e.Num(10), y = e.Num(20);
     double rot = e.Num(50, 0.0);
-    Font font(L"Microsoft YaHei UI", (REAL)hgt, FontStyleRegular, UnitPixel);
+    FontFamily ff(L"Microsoft YaHei UI");
+    Font font(&ff, (REAL)hgt, FontStyleRegular, UnitPixel);
     SolidBrush br(col);
+
+    // 对齐方式：TEXT/ATTRIB 看 72/73，MTEXT 看 71（1..9 九宫格）
+    // alignH: 0=左 1=中 2=右；alignV: 0=上 1=中 2=下 3=基线（仅 TEXT 基线对齐）
+    int alignH = 0, alignV = 0;
+    double wrapW = 0;
+    if (mtext) {
+        int att = e.Int(71, 1);
+        if (att < 1 || att > 9) att = 1;
+        alignH = (att - 1) % 3;
+        alignV = (att - 1) / 3;
+        wrapW = e.Num(41, 0.0);
+        if (!(wrapW > 1e-9)) wrapW = 0;
+    } else {
+        int ha = e.Int(72, 0), va = e.Int(73, 0);
+        alignH = (ha == 1 || ha == 4) ? 1 : (ha == 2 ? 2 : 0);
+        if (ha == 4) alignV = 1;  // Middle 对齐：水平垂直都居中
+        else alignV = (va == 1) ? 2 : (va == 2 ? 1 : (va == 3 ? 0 : 3));
+    }
+
+    StringFormat fmt;
+    UINT fmtFlags = StringFormatFlagsNoClip | StringFormatFlagsMeasureTrailingSpaces;
+    if (!(wrapW > 0)) fmtFlags |= StringFormatFlagsNoWrap;
+    fmt.SetFormatFlags(fmtFlags);
+    fmt.SetTrimming(StringTrimmingNone);
+
+    float blockW = 0, blockH = 0, rw = (float)wrapW;
+    if (wrapW > 0) {
+        fmt.SetAlignment(alignH == 1 ? StringAlignmentCenter
+                                     : (alignH == 2 ? StringAlignmentFar : StringAlignmentNear));
+        RectF layout(0, 0, rw, 1000000.0f), bnd;
+        g.MeasureString(wt.c_str(), -1, &font, layout, &fmt, &bnd);
+        blockW = rw;
+        blockH = bnd.Height;
+    } else {
+        RectF bnd;
+        g.MeasureString(wt.c_str(), -1, &font, PointF(0, 0), &fmt, &bnd);
+        blockW = bnd.Width;
+        blockH = bnd.Height;
+    }
+    double ox = 0, oy = 0;
+    // GDI+ 的 DrawString 原点在行框顶部，基线位于 cellAscent 处（雅黑约 1.016em），
+    // 而 CAD 的基线对齐/默认文字锚点在基线上，所以要把行框整体上移一个 ascent，
+    // 否则所有左/右基线文字都会比 CAD 参考图低约 0.2 倍字高。
+    double ascentPx = hgt * 0.8;
+    {
+        UINT em = ff.GetEmHeight(FontStyleRegular);
+        UINT asc = ff.GetCellAscent(FontStyleRegular);
+        if (em > 0 && asc > 0) ascentPx = hgt * (double)asc / (double)em;
+    }
+    if (alignH == 1) ox = -blockW * 0.5;
+    else if (alignH == 2) ox = -blockW;
+    if (alignV == 0) oy = 0;          // 顶对齐
+    else if (alignV == 1) oy = -blockH * 0.5;  // 垂直居中
+    else if (alignV == 2) oy = -blockH;        // 底对齐
+    else oy = -ascentPx;              // TEXT 默认左/右基线对齐
+
     GraphicsState gs = g.Save();
     g.TranslateTransform((REAL)x, (REAL)y);
     g.ScaleTransform(1.0f, -1.0f);
     if (std::fabs(rot) > 1e-6) g.RotateTransform((REAL)(-rot));
-    g.DrawString(wt.c_str(), -1, &font, PointF(0.0f, (REAL)(-hgt * 0.8f)), &br);
+    if (wrapW > 0) {
+        RectF drawRect((REAL)ox, (REAL)oy, rw, (REAL)(blockH + hgt));
+        g.DrawString(wt.c_str(), -1, &font, drawRect, &fmt, &br);
+    } else {
+        g.DrawString(wt.c_str(), -1, &font, PointF((REAL)ox, (REAL)oy), &fmt, &br);
+    }
     g.Restore(gs);
+}
+
+struct CullRect {
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+};
+
+bool OverlapRect(const CullRect& a, const CullRect& b) {
+    return a.x1 >= b.x0 && a.x0 <= b.x1 && a.y1 >= b.y0 && a.y0 <= b.y1;
+}
+
+// 把父坐标系里的视口裁剪框映射到子块定义坐标系（旋转/缩放块用逆矩阵后取 AABB）
+bool CullToLocal(const Mat& m, const CullRect& parent, CullRect& out) {
+    double det = m.a * m.d - m.b * m.c;
+    if (std::fabs(det) < 1e-18) return false;
+    Mat inv;
+    inv.a = m.d / det;
+    inv.b = -m.b / det;
+    inv.c = -m.c / det;
+    inv.d = m.a / det;
+    inv.tx = -(inv.a * m.tx + inv.c * m.ty);
+    inv.ty = -(inv.b * m.tx + inv.d * m.ty);
+    double xs[4] = {parent.x0, parent.x1, parent.x1, parent.x0};
+    double ys[4] = {parent.y0, parent.y0, parent.y1, parent.y1};
+    double lx0 = 1e300, ly0 = 1e300, lx1 = -1e300, ly1 = -1e300;
+    for (int i = 0; i < 4; ++i) {
+        auto p = Apply(inv, xs[i], ys[i]);
+        lx0 = std::min(lx0, p.first);
+        lx1 = std::max(lx1, p.first);
+        ly0 = std::min(ly0, p.second);
+        ly1 = std::max(ly1, p.second);
+    }
+    out = {lx0, ly0, lx1, ly1};
+    return true;
+}
+
+bool BlockRectVisible(const Block& b, const Mat& m, const CullRect& cull) {
+    if (!b.hasBnd) return true;
+    double xs[4] = {b.bndX0, b.bndX1, b.bndX1, b.bndX0};
+    double ys[4] = {b.bndY0, b.bndY0, b.bndY1, b.bndY1};
+    CullRect r{1e300, 1e300, -1e300, -1e300};
+    for (int i = 0; i < 4; ++i) {
+        auto p = Apply(m, xs[i], ys[i]);
+        r.x0 = std::min(r.x0, p.first);
+        r.x1 = std::max(r.x1, p.first);
+        r.y0 = std::min(r.y0, p.second);
+        r.y1 = std::max(r.y1, p.second);
+    }
+    return OverlapRect(r, cull);
+}
+
+bool PointNearRect(double x, double y, double radius, const CullRect& cull) {
+    double dx = x < cull.x0 ? cull.x0 - x : (x > cull.x1 ? x - cull.x1 : 0.0);
+    double dy = y < cull.y0 ? cull.y0 - y : (y > cull.y1 ? y - cull.y1 : 0.0);
+    return dx * dx + dy * dy <= radius * radius;
+}
+
+// 当前坐标系下粗判图元是否可能出现在视口内（用于高倍缩放的视口裁剪）
+bool EntMayBeVisible(const Ent& e, const DrawCtx& ctx) {
+    if (!ctx.hasCull) return true;
+    const CullRect cull{ctx.cullX0, ctx.cullY0, ctx.cullX1, ctx.cullY1};
+    const std::string& t = e.type;
+    if (t == "HATCH" || t == "POINT") return false;
+    if (t == "LINE") {
+        CullRect r;
+        r.x0 = std::min(e.Num(10), e.Num(11));
+        r.x1 = std::max(e.Num(10), e.Num(11));
+        r.y0 = std::min(e.Num(20), e.Num(21));
+        r.y1 = std::max(e.Num(20), e.Num(21));
+        return OverlapRect(r, cull);
+    }
+    if (t == "CIRCLE" || t == "ARC") {
+        double cx = e.Num(10), cy = e.Num(20), rr = std::fabs(e.Num(40));
+        CullRect r{cx - rr, cy - rr, cx + rr, cy + rr};
+        return OverlapRect(r, cull);
+    }
+    if (t == "ELLIPSE") {
+        double cx = e.Num(10), cy = e.Num(20);
+        double mx = e.Num(11), my = e.Num(21);
+        double major = sqrt(mx * mx + my * my);
+        double ratio = std::fabs(e.Num(40, 1.0));
+        double rr = major * std::max(1.0, ratio) * 1.02;
+        CullRect r{cx - rr, cy - rr, cx + rr, cy + rr};
+        return OverlapRect(r, cull);
+    }
+    if (t == "LWPOLYLINE") {
+        // 含凸度的多段线圆弧可能鼓出顶点包围盒，保守地不做裁剪
+        for (auto& c : e.codes)
+            if (c.code == 42 && std::fabs(atof(c.value.c_str())) > 1e-9) return true;
+        CullRect r{1e300, 1e300, -1e300, -1e300};
+        double x = 0;
+        bool haveX = false, any = false;
+        for (auto& c : e.codes) {
+            if (c.code == 10) { x = atof(c.value.c_str()); haveX = true; }
+            else if (c.code == 20 && haveX) {
+                double y = atof(c.value.c_str());
+                r.x0 = std::min(r.x0, x); r.x1 = std::max(r.x1, x);
+                r.y0 = std::min(r.y0, y); r.y1 = std::max(r.y1, y);
+                haveX = false; any = true;
+            }
+        }
+        return !any || OverlapRect(r, cull);
+    }
+    if (t == "SPLINE") {
+        // 样条曲线位于控制点凸包内，用控制点包围盒粗判是安全的
+        CullRect r{1e300, 1e300, -1e300, -1e300};
+        double x = 0;
+        bool haveX = false, any = false;
+        for (auto& c : e.codes) {
+            if (c.code == 10) { x = atof(c.value.c_str()); haveX = true; }
+            else if (c.code == 20 && haveX) {
+                double y = atof(c.value.c_str());
+                r.x0 = std::min(r.x0, x); r.x1 = std::max(r.x1, x);
+                r.y0 = std::min(r.y0, y); r.y1 = std::max(r.y1, y);
+                haveX = false; any = true;
+            }
+        }
+        return !any || OverlapRect(r, cull);
+    }
+    if (t == "SOLID" || t == "TRACE" || t == "3DFACE") {
+        double xs[4] = {e.Num(10), e.Num(11), e.Num(12), e.Num(13)};
+        double ys[4] = {e.Num(20), e.Num(21), e.Num(22), e.Num(23)};
+        CullRect r{xs[0], ys[0], xs[0], ys[0]};
+        for (int i = 1; i < 4; ++i) {
+            r.x0 = std::min(r.x0, xs[i]); r.x1 = std::max(r.x1, xs[i]);
+            r.y0 = std::min(r.y0, ys[i]); r.y1 = std::max(r.y1, ys[i]);
+        }
+        return OverlapRect(r, cull);
+    }
+    if (t == "TEXT" || t == "ATTRIB" || t == "MTEXT") {
+        double hgt = std::fabs(e.Num(40, 12.0));
+        if (!(hgt > 1e-9)) hgt = 12.0;
+        double span = 0;
+        if (t == "MTEXT") {
+            for (auto& c : e.codes)
+                if (c.code == 3) span += (double)c.value.size();
+            span += (double)e.Str(1).size();
+            double rw = e.Num(41, 0.0);
+            if (rw > 0) span = std::max(span, rw / std::max(1e-9, hgt) * 0.6);
+        } else {
+            span = (double)e.Str(1).size();
+        }
+        double radius = std::max(hgt * 1.5, span * hgt * 1.1) + hgt * 2.0;
+        return PointNearRect(e.Num(10), e.Num(20), radius, cull);
+    }
+    if (t == "LEADER") {
+        CullRect r{1e300, 1e300, -1e300, -1e300};
+        double x = 0; bool haveX = false, any = false;
+        for (auto& c : e.codes) {
+            if (c.code == 10) { x = atof(c.value.c_str()); haveX = true; }
+            else if (c.code == 20 && haveX) {
+                double y = atof(c.value.c_str());
+                r.x0 = std::min(r.x0, x); r.x1 = std::max(r.x1, x);
+                r.y0 = std::min(r.y0, y); r.y1 = std::max(r.y1, y);
+                haveX = false; any = true;
+            }
+        }
+        return !any || OverlapRect(r, cull);
+    }
+    if (t == "INSERT") {
+        auto it = ctx.blocks ? ctx.blocks->find(e.Str(2)) : std::map<std::string, Block>::const_iterator();
+        if (ctx.blocks && it != ctx.blocks->end()) {
+            int cols = std::max(1, std::min(64, e.Int(70, 1)));
+            int rows = std::max(1, std::min(64, e.Int(71, 1)));
+            double cs = e.Num(44), rs = e.Num(45);
+            for (int r = 0; r < rows; ++r)
+                for (int c = 0; c < cols; ++c)
+                    if (BlockRectVisible(it->second, InsertMatrix(e, it->second, c * cs, r * rs), cull))
+                        return true;
+            return false;
+        }
+        return true;
+    }
+    if (t == "DIMENSION") {
+        auto it = ctx.blocks ? ctx.blocks->find(e.Str(2)) : std::map<std::string, Block>::const_iterator();
+        if (ctx.blocks && it != ctx.blocks->end()) {
+            Mat ident;
+            return BlockRectVisible(it->second, ident, cull);
+        }
+        return true;
+    }
+    return true;
 }
 
 void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std::string, Block>& blocks,
@@ -870,7 +1129,19 @@ void DrawBlock(Graphics& g, const std::string& name, const std::map<std::string,
                DrawCtx& ctx, Color inherited, double curScale, int depth, Mat* extra = nullptr,
                const std::vector<std::pair<double, double>>* clip = nullptr) {
     auto it = blocks.find(name);
-    if (it == blocks.end() || depth > 16) return;
+    if (it == blocks.end() || depth > 16 || ctx.cancelled) return;
+    const Block& blk = it->second;
+    bool savedCull = ctx.hasCull;
+    CullRect savedRect{ctx.cullX0, ctx.cullY0, ctx.cullX1, ctx.cullY1};
+    if (ctx.hasCull) {
+        CullRect parentRect = savedRect;
+        Mat localToParent = extra ? *extra : Mat();
+        if (!BlockRectVisible(blk, localToParent, parentRect)) return;
+        CullRect localRect;
+        if (!CullToLocal(localToParent, parentRect, localRect)) return;
+        ctx.cullX0 = localRect.x0; ctx.cullY0 = localRect.y0;
+        ctx.cullX1 = localRect.x1; ctx.cullY1 = localRect.y1;
+    }
     if (extra) {
         GraphicsState gs = g.Save();
         Matrix gm((REAL)extra->a, (REAL)extra->b, (REAL)extra->c, (REAL)extra->d,
@@ -886,10 +1157,15 @@ void DrawBlock(Graphics& g, const std::string& name, const std::map<std::string,
             clipPath.AddPolygon(cp.data(), (INT)cp.size());
             g.SetClip(&clipPath, CombineModeIntersect);
         }
-        DrawEntities(g, it->second.ents, blocks, ctx, inherited, curScale * MatScale(*extra), depth + 1);
+        DrawEntities(g, blk.ents, blocks, ctx, inherited, curScale * MatScale(*extra), depth + 1);
         g.Restore(gs);
     } else {
-        DrawEntities(g, it->second.ents, blocks, ctx, inherited, curScale, depth + 1);
+        DrawEntities(g, blk.ents, blocks, ctx, inherited, curScale, depth + 1);
+    }
+    if (ctx.hasCull) {
+        ctx.hasCull = savedCull;
+        ctx.cullX0 = savedRect.x0; ctx.cullY0 = savedRect.y0;
+        ctx.cullX1 = savedRect.x1; ctx.cullY1 = savedRect.y1;
     }
 }
 
@@ -910,11 +1186,19 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
         }
     };
     for (size_t k = 0; k < ents.size(); ++k) {
+        if (ctx.cancelled) { flushLines(); return; }
+        if (ctx.cancel && ((++ctx.cancelTick & 511) == 0) &&
+            ctx.cancel->load(std::memory_order_relaxed)) {
+            ctx.cancelled = true;
+            flushLines();
+            return;
+        }
         if (++ctx.count > DrawCtx::kMaxCount) { flushLines(); return; }
         const Ent& e = ents[k];
         const std::string& t = e.type;
         if (t == "VERTEX" || t == "SEQEND" || t == "ENDBLK" || t == "BLOCK") continue;
         if (e.Int(60, 0) == 1) continue;  // 不可见图元
+        if (!EntMayBeVisible(e, ctx)) continue;
         static const std::map<std::string, LayerDef> kNoLayers;
         Color col;
         if (!ResolveColor(e, inherited, ctx.layers ? *ctx.layers : kNoLayers, col)) continue;
@@ -1074,6 +1358,7 @@ struct DwgObj {
     double smx = 0, smy = 0, ratio = 1;
     double insx = 0, insy = 0, height = 12, rot = 0;
     double scaleX = 1, scaleY = 1;
+    double rectW = 0;
     double alignX = 0, alignY = 0, axX = 1, axY = 0;
     int halign = 0, valign = 0, attachment = 1;
     bool hasAlignPt = false;
@@ -1521,6 +1806,8 @@ struct JsonCur {
                 if (!Point(o.insx, o.insy)) return false;
             } else if (k == "height" || k == "text_height") {
                 if (!Num(o.height)) return false;
+            } else if (k == "rect_width") {
+                if (!Num(o.rectW)) return false;
             } else if (k == "rotation") {
                 if (!Num(o.rot)) return false;
             } else if (k == "scale") {
@@ -1756,6 +2043,7 @@ static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>
         double rot = atan2(o.axY, o.axX);
         AddNum(e, 50, rot * 180.0 / kPi);
         if (o.attachment) AddInt(e, 71, o.attachment);
+        if (o.rectW > 0) AddNum(e, 41, o.rectW);
         ApplyObjColorAndLayer(o, layerName, e);
         finish();
         return true;
@@ -2099,6 +2387,19 @@ static std::shared_ptr<CadScene> FinalizeCadScene(std::vector<Ent>&& ents,
     s->ents = std::move(ents);
     s->blocks = std::move(blocks);
     s->layers = std::move(layers);
+    // 预计算每个块定义（含其嵌套块）的局部包围盒，供高倍视口裁剪跳过画面外的块引用
+    for (auto& kv : s->blocks) {
+        Bounds bb;
+        Mat ident;
+        AccBounds(kv.second.ents, s->blocks, ident, bb, 0, &s->layers);
+        if (bb.Valid()) {
+            kv.second.hasBnd = true;
+            kv.second.bndX0 = bb.x0;
+            kv.second.bndY0 = bb.y0;
+            kv.second.bndX1 = bb.x1;
+            kv.second.bndY1 = bb.y1;
+        }
+    }
     if (savedView && savedView->valid) {
         s->hasSavedView = true;
         s->viewCx = savedView->cx;
@@ -2195,7 +2496,8 @@ bool CadSceneSavedView(const CadScene& scene, double* cx, double* cy, double* w,
     return true;
 }
 
-void PaintCadScene(Gdiplus::Graphics& g, const CadScene& s, float zoom) {
+static void PaintCadSceneImpl(Gdiplus::Graphics& g, const CadScene& s, float zoom,
+                              const CullRect* cull, const std::atomic<bool>* cancel) {
     if (zoom <= 0) zoom = 1.0f;
     GraphicsState gs = g.Save();
     g.ScaleTransform(zoom, zoom);
@@ -2225,8 +2527,30 @@ void PaintCadScene(Gdiplus::Graphics& g, const CadScene& s, float zoom) {
     ctx.clipX1 = s.cx + s.spanX * 0.52;
     ctx.clipY0 = s.cy - s.spanY * 0.52;
     ctx.clipY1 = s.cy + s.spanY * 0.52;
+    if (cull) {
+        ctx.hasCull = true;
+        ctx.cullX0 = cull->x0;
+        ctx.cullY0 = cull->y0;
+        ctx.cullX1 = cull->x1;
+        ctx.cullY1 = cull->y1;
+    }
+    ctx.cancel = cancel;
     DrawEntities(g, s.ents, s.blocks, ctx, AciColor(7), 1.0, 0);
     g.Restore(gs);
+}
+
+void PaintCadScene(Gdiplus::Graphics& g, const CadScene& s, float zoom) {
+    PaintCadSceneImpl(g, s, zoom, nullptr, nullptr);
+}
+
+void PaintCadSceneView(Gdiplus::Graphics& g, const CadScene& s, float zoom, double wx0, double wy0,
+                       double wx1, double wy1, const std::atomic<bool>* cancel) {
+    CullRect cull;
+    cull.x0 = std::min(wx0, wx1);
+    cull.x1 = std::max(wx0, wx1);
+    cull.y0 = std::min(wy0, wy1);
+    cull.y1 = std::max(wy0, wy1);
+    PaintCadSceneImpl(g, s, zoom, &cull, cancel);
 }
 
 // ---------------- 测量吸附（边 / 端点 / 圆弧最近点） ----------------

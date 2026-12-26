@@ -4283,9 +4283,10 @@ void ViewerApp::ReleaseDisplayCache() {
 void ViewerApp::ScheduleDisplayCache() {
     if (!doc_.Valid() || cont_) return;
     if (cad_) {
-        // CAD 缩放后去抖：连续滚轮期间不重画几十万图元，停手后再后台重建清晰缓存
+        // CAD 缩放后去抖：连续滚轮期间不重画几十万图元，停手后立即后台重建清晰缓存；
+        // 去抖窗口缩短到 60ms，配合后台可中断重绘，放大/缩小后清晰画面出现更快
         if (hqTimer_) KillTimer(hwnd_, 4);
-        hqTimer_ = SetTimer(hwnd_, 4, 180, nullptr);
+        hqTimer_ = SetTimer(hwnd_, 4, 60, nullptr);
         return;
     }
     if (!cfg_.zoomHq) return;
@@ -4392,6 +4393,7 @@ void ViewerApp::CancelCadRender() {
         std::lock_guard<std::mutex> lk(cadRenderMu_);
         cadRenderJob_ = false;
         cadRenderScene_.reset();
+        cadRenderCancel_.store(true, std::memory_order_relaxed);
         ++cadRenderJobGen_;
     }
     cadCachePending_ = false;
@@ -4411,6 +4413,7 @@ void ViewerApp::StopCadRender() {
         std::lock_guard<std::mutex> lk(cadRenderMu_);
         cadRenderStop_ = true;
         cadRenderJob_ = false;
+        cadRenderCancel_.store(true, std::memory_order_relaxed);
     }
     cadRenderCv_.notify_all();
     if (cadRenderThread_.joinable()) cadRenderThread_.join();
@@ -4433,6 +4436,8 @@ void ViewerApp::RequestCadCache(float cacheZoom, int bw, int bh, bool viewMode, 
         cadRenderView_ = viewMode;
         cadRenderPanX_ = panX;
         cadRenderPanY_ = panY;
+        // 通知后台：正在渲染的旧缩放/旧平移结果已过期，尽快退出
+        cadRenderCancel_.store(true, std::memory_order_relaxed);
         ++cadRenderJobGen_;
         cadRenderJob_ = true;
     }
@@ -4467,6 +4472,8 @@ void ViewerApp::CadCacheWorkerMain() {
             panX = cadRenderPanX_;
             panY = cadRenderPanY_;
             gen = cadRenderJobGen_;
+            // 已取出当前最新任务，开始渲染前清掉取消标记；渲染途中有新请求会再次置位
+            cadRenderCancel_.store(false, std::memory_order_relaxed);
         }
         if (!scene || bw <= 0 || bh <= 0 || !(cz > 0.0f)) continue;
         const int cw = bw, ch = bh;
@@ -4482,10 +4489,25 @@ void ViewerApp::CadCacheWorkerMain() {
                 // 视口快照：场景原点落在位图内的位置由当时 pan 决定，整张位图按当前缩放 1:1 呈现
                 gg.TranslateTransform((Gdiplus::REAL)(cw / 2.0f + panX),
                                       (Gdiplus::REAL)(ch / 2.0f + panY));
+                // 高倍视口渲染：把屏幕范围换算成世界坐标裁剪框，只画视口内的图元/块，
+                // 避免每次缩放都遍历整张图纸的几十万图元；并支持被新缩放中断。
+                double scx = 0, scy = 0, ssc = 1.0;
+                CadSceneInfo(*scene, &scx, &scy, &ssc, nullptr, nullptr);
+                const double k = ssc * (double)cz;
+                if (k > 1e-12) {
+                    const double pad = 6.0 / k;  // 6px 留边，避免边缘粗线/文字被裁
+                    const double wx0 = scx + (0.0 - (cw / 2.0 + (double)panX)) / k - pad;
+                    const double wx1 = scx + ((double)cw - (cw / 2.0 + (double)panX)) / k + pad;
+                    const double wyTop = scy - (0.0 - (ch / 2.0 + (double)panY)) / k + pad;
+                    const double wyBot = scy - ((double)ch - (ch / 2.0 + (double)panY)) / k - pad;
+                    PaintCadSceneView(gg, *scene, cz, wx0, wyBot, wx1, wyTop, &cadRenderCancel_);
+                } else {
+                    PaintCadScene(gg, *scene, cz);
+                }
             } else {
                 gg.TranslateTransform((Gdiplus::REAL)(cw / 2.0f), (Gdiplus::REAL)(ch / 2.0f));
+                PaintCadScene(gg, *scene, cz);
             }
-            PaintCadScene(gg, *scene, cz);
         }
         bool stale = false;
         {
@@ -4494,7 +4516,9 @@ void ViewerApp::CadCacheWorkerMain() {
                 delete nb;
                 break;
             }
-            if (!nb || cadRenderJob_ || cadRenderJobGen_ != gen) stale = true;
+            if (cadRenderCancel_.load(std::memory_order_relaxed) || !nb || cadRenderJob_ ||
+                cadRenderJobGen_ != gen)
+                stale = true;
         }
         if (stale) {
             delete nb;
