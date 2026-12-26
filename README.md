@@ -104,6 +104,14 @@ CorelDRAW CDR、Illustrator AI、PDF、EPS 全部在本机渲染，不用安装 
 
 系统要求：Windows 10 / 11（64 位）。安装包约 4.4 MB，单文件绿色运行，无需账号。
 
+## 开源协议
+
+本项目自有代码采用 **GNU Affero General Public License v3.0（AGPLv3）** 开源，许可证全文见 [LICENSE](LICENSE)。
+
+- 你可以自由使用、修改和分发本软件；分发修改版本，或通过网络向用户提供服务时，须按 AGPLv3 同样开源对应的完整源代码。
+- 本软件按“现状”提供，不附带任何明示或暗示的担保。
+- `third_party/` 中的第三方组件仍遵循各自的许可协议。
+
 ## 官网
 
 了解更多信息与最新动态：  

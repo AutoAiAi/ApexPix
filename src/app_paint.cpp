@@ -1576,6 +1576,8 @@ void ViewerApp::PaintAbout(Graphics& g) {
     button(rcAboutSite_, Tr(L"访问官网"), 3);
     button(rcAboutGroup_, Tr(L"加入交流群"), 4);
     button(rcAboutClose_, Tr(L"关闭"), 1);
+    Text(g, Tr(L"AGPLv3 开源 · 无担保 · 许可协议见 LICENSE"), &fSmall,
+         RectF(x, y + SF(444), (REAL)rcAboutClose_.left - x - SF(12), SF(18)), kDim, 0, false);
 }
 
 // ---------------- 设置面板（模态，参照 2345 看图王的设置窗口） ----------------
