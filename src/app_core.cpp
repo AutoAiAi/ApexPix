@@ -3994,6 +3994,7 @@ void ViewerApp::LoadIndex(int index) {
     UpdateSidebarAuto();
     Layout();
     FitView();
+    if (cad_) ApplyCadSavedView();
     BuildDisplayCache();
     BuildCadCache();
     EnsureVisible(PagesMode() ? doc_.pageIndex : index);
@@ -4150,6 +4151,27 @@ void ViewerApp::FitView() {
     zoom_ = z;
     ScheduleVectorUpgrade();
     ScheduleDisplayCache();
+}
+
+// DWG 打开时按文件保存的 VPORT *Active 初始视口显示，和 CAD 打开后的视野一致；
+// 按“适应窗口”时才回到全图。
+void ViewerApp::ApplyCadSavedView() {
+    if (!cad_ || !doc_.Valid() || cont_) return;
+    double vx = 0, vy = 0, vw = 0, vh = 0;
+    if (!CadSceneSavedView(*cad_, &vx, &vy, &vw, &vh) || !(vw > 0) || !(vh > 0)) return;
+    double sc = 1, sceneCx = 0, sceneCy = 0;
+    CadSceneInfo(*cad_, &sceneCx, &sceneCy, &sc, nullptr, nullptr);
+    double cw = (double)(rcCanvas_.right - rcCanvas_.left);
+    double ch = (double)(rcCanvas_.bottom - rcCanvas_.top);
+    if (cw < 8 || ch < 8 || !(sc > 0)) return;
+    double z = std::min(cw / (vw * sc), ch / (vh * sc));
+    if (!std::isfinite(z) || z <= 0) return;
+    if (z > 20000.0) z = 20000.0;
+    if (z < 0.02) z = 0.02;
+    zoom_ = (float)z;
+    panX_ = -(vx - sceneCx) * sc * z;
+    panY_ = (vy - sceneCy) * sc * z;
+    fit_ = false;
 }
 
 void ViewerApp::SetZoom(float z, POINT anchor) {
@@ -4357,7 +4379,10 @@ void ViewerApp::BuildCadCache() {
     // 超过缓存上限（放大很深）时不用缓存，直接走带裁剪的矢量绘制，保证线条锐利
     const long long kMaxPx = 12LL * 1000 * 1000;
     if ((long long)bw * bh > kMaxPx || std::max(bw, bh) > 5000) {
-        if (cadCache_) ReleaseCadCache();
+        if (cadCache_) {
+            ReleaseCadCache();
+            InvalidateCanvas();
+        }
         return;
     }
     if (cadCache_ && cadCacheScene_ == cad_.get() && cadCacheW_ == bw && cadCacheH_ == bh &&

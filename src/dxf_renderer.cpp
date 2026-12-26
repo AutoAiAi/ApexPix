@@ -637,12 +637,18 @@ Mat InsertMatrix(const Ent& ins, const Block& b, double offX, double offY) {
 }
 
 void AccBounds(const std::vector<Ent>& ents, const std::map<std::string, Block>& blocks,
-               const Mat& m, Bounds& bb, int depth) {
+               const Mat& m, Bounds& bb, int depth,
+               const std::map<std::string, LayerDef>* layers = nullptr) {
     if (depth > 16) return;
     double ms = MatScale(m);
     for (size_t k = 0; k < ents.size(); ++k) {
         const Ent& e = ents[k];
         const std::string& t = e.type;
+        if (e.Int(60, 0) == 1) continue;  // 不可见图元不参与包围盒
+        if (layers && !e.Str(8).empty()) {
+            auto li = layers->find(LowerAscii(e.Str(8, "0")));
+            if (li != layers->end() && li->second.off) continue;  // 关闭/冻结图层不参与包围盒
+        }
         EBox lb;
         auto addPt = [&](double x, double y) {
             auto p = Apply(m, x, y);
@@ -651,17 +657,43 @@ void AccBounds(const std::vector<Ent>& ents, const std::map<std::string, Block>&
         if (t == "LINE") {
             addPt(e.Num(10), e.Num(20));
             addPt(e.Num(11), e.Num(21));
-        } else if (t == "CIRCLE" || t == "ARC") {
+        } else if (t == "CIRCLE") {
             auto c = Apply(m, e.Num(10), e.Num(20));
             double r = e.Num(40) * ms;
             lb.Add(c.first - r, c.second - r);
             lb.Add(c.first + r, c.second + r);
+        } else if (t == "ARC") {
+            // 大半径小角度圆弧：只能按真实角度采样，不能按 center±radius 画框
+            double cx = e.Num(10), cy = e.Num(20), r = e.Num(40);
+            if (r <= 0 || !std::isfinite(r)) continue;
+            double a0 = e.Num(50, 0.0), a1 = e.Num(51, 360.0);
+            double sweep = a1 - a0;
+            while (sweep <= 0) sweep += 360.0;
+            if (sweep > 360.0) sweep = 360.0;
+            int n = std::max(4, std::min(180, (int)ceil(sweep / 5.0)));
+            for (int i = 0; i <= n; ++i) {
+                double a = (a0 + sweep * i / n) * kPi / 180.0;
+                addPt(cx + r * cos(a), cy + r * sin(a));
+            }
         } else if (t == "ELLIPSE") {
-            auto c = Apply(m, e.Num(10), e.Num(20));
+            // 椭圆形小弧同样按参数采样，避免 center±major 把包围盒撑到几百万
+            double cx = e.Num(10), cy = e.Num(20);
             double mx = e.Num(11), my = e.Num(21);
-            double r = sqrt(mx * mx + my * my) * ms;
-            lb.Add(c.first - r, c.second - r);
-            lb.Add(c.first + r, c.second + r);
+            double ratio = e.Num(40, 1.0);
+            double major = sqrt(mx * mx + my * my);
+            if (!(major > 1e-9) || !std::isfinite(major)) continue;
+            double minor = major * ratio;
+            double ang = atan2(my, mx);
+            double p0 = e.Num(41, 0.0), p1 = e.Num(42, 2.0 * kPi);
+            double sweep = p1 - p0;
+            if (sweep <= 0) sweep += 2.0 * kPi;
+            if (sweep > 2.0 * kPi) sweep = 2.0 * kPi;
+            int n = std::max(4, std::min(180, (int)ceil(sweep / (kPi / 36.0))));
+            for (int i = 0; i <= n; ++i) {
+                double a = p0 + sweep * i / n;
+                double lx = major * cos(a), ly = minor * sin(a);
+                addPt(cx + lx * cos(ang) - ly * sin(ang), cy + lx * sin(ang) + ly * cos(ang));
+            }
         } else if (t == "LWPOLYLINE") {
             auto v = PolyVertices(e);
             auto pts = FlattenPoly(v, (e.Int(70) & 1) != 0, nullptr);
@@ -720,13 +752,13 @@ void AccBounds(const std::vector<Ent>& ents, const std::map<std::string, Block>&
                 for (int r = 0; r < rows; ++r)
                     for (int c = 0; c < cols; ++c) {
                         Mat m2 = Mul(m, InsertMatrix(e, it->second, c * cs, r * rs));
-                        AccBounds(it->second.ents, blocks, m2, bb, depth + 1);
+                        AccBounds(it->second.ents, blocks, m2, bb, depth + 1, layers);
                     }
             }
         } else if (t == "DIMENSION") {
             std::string bn = e.Str(2);
             auto it = blocks.find(bn);
-            if (it != blocks.end()) AccBounds(it->second.ents, blocks, m, bb, depth + 1);
+            if (it != blocks.end()) AccBounds(it->second.ents, blocks, m, bb, depth + 1, layers);
         }
         if (lb.Valid()) bb.boxes.push_back(lb);
     }
@@ -880,6 +912,10 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
         if (t != "LINE" && lineCount > 0) flushLines();
         if (t == "LINE") {
             double lx1 = e.Num(10), ly1 = e.Num(20), lx2 = e.Num(11), ly2 = e.Num(21);
+            double segLen = sqrt((lx2 - lx1) * (lx2 - lx1) + (ly2 - ly1) * (ly2 - ly1));
+            // 极短到不足 0.05 像素的线段（典型是 1:1 的微型填充块被微小缩放插入）不可见，
+            // 但配合超粗画笔交给 GDI+ 描边会出现横跨整张图的异常长直线，直接跳过
+            if (segLen * curScale * ctx.baseScale < 0.05) continue;
             if (depth == 0 && ctx.hasClip &&
                 !SegTouchesBox(lx1, ly1, lx2, ly2, ctx.clipX0, ctx.clipY0, ctx.clipX1, ctx.clipY1))
                 continue;
@@ -969,10 +1005,8 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
                 pts.push_back({cx + lx * cos(ang) - ly * sin(ang), cy + lx * sin(ang) + ly * cos(ang)});
             }
             DrawPoints(g, pts, false, pen, false, col);
-        } else if (t == "TEXT" || t == "ATTRIB") {
-            DrawTextEnt(g, e, col, false);
-        } else if (t == "MTEXT") {
-            DrawTextEnt(g, e, col, true);
+        } else if (t == "TEXT" || t == "ATTRIB" || t == "MTEXT") {
+            DrawTextEnt(g, e, col, t == "MTEXT");
         } else if (t == "INSERT") {
             std::string bn = e.Str(2);
             auto it = blocks.find(bn);
@@ -1043,6 +1077,8 @@ struct DwgObj {
     bool hasPoint = false;
     // ATTRIB
     int attrFlags = 0;
+    // VPORT（保存视图）
+    double viewCtrX = 0, viewCtrY = 0, viewSize = 0, viewWidth = 0;
 };
 
 static void AppendUtf8(std::string& out, unsigned int cp) {
@@ -1487,6 +1523,12 @@ struct JsonCur {
                 if (!Num(o.endW)) return false;
             } else if (k == "attr_flags") {
                 if (!Int(o.attrFlags)) return false;
+            } else if (k == "VIEWSIZE") {
+                if (!Num(o.viewSize)) return false;
+            } else if (k == "view_width") {
+                if (!Num(o.viewWidth)) return false;
+            } else if (k == "VIEWCTR") {
+                if (!Point(o.viewCtrX, o.viewCtrY)) return false;
             } else if (k == "extrusion") {
                 o.ez = 0;
                 if (!Point(o.ex, o.ey, &o.ez)) return false;
@@ -1765,10 +1807,16 @@ static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>
     return false;
 }
 
+struct CadSavedView {
+    bool valid = false;
+    double cx = 0, cy = 0, w = 0, h = 0;
+};
+
 static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
                                      std::vector<Ent>& rootEnts,
                                      std::map<std::string, Block>& blocksOut,
-                                     std::map<std::string, LayerDef>& layersOut) {
+                                     std::map<std::string, LayerDef>& layersOut,
+                                     CadSavedView* savedView = nullptr) {
     std::vector<DwgObj> objs;
     JsonCur cur;
     cur.p = jsonText.data();
@@ -1846,6 +1894,24 @@ static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
         LayerDef d; d.col = AciColor(7); layersOut["0"] = d;
     }
 
+    // 保存视图：优先 *Active VPORT，CAD 打开 DWG 时按它决定初始窗口
+    if (savedView) {
+        for (auto& o : objs) {
+            if (o.kind != "VPORT" || !(o.viewSize > 0) || !(o.viewWidth > 0)) continue;
+            if (!std::isfinite(o.viewSize) || !std::isfinite(o.viewWidth) ||
+                !std::isfinite(o.viewCtrX) || !std::isfinite(o.viewCtrY))
+                continue;
+            bool active = _stricmp(o.name.c_str(), "*Active") == 0;
+            if (!active && savedView->valid) continue;
+            savedView->valid = true;
+            savedView->cx = o.viewCtrX;
+            savedView->cy = o.viewCtrY;
+            savedView->w = o.viewWidth;
+            savedView->h = o.viewSize;
+            if (active) break;
+        }
+    }
+
     // 块名表 + 块内容（BLOCK_HEADER.entities；没有时按 ownerhandle 兜底）
     std::map<uint32_t, std::string> blockName;
     std::map<uint32_t, std::vector<uint32_t>> blockMembers;
@@ -1921,20 +1987,30 @@ struct CadScene {
     double spanX = 1, spanY = 1;
     double scale = 1;           // 世界单位 -> 基准像素
     int baseW = 1600, baseH = 1200;
+    // DWG 保存的初始视口（VPORT *Active）；仅在主程序打开时作为初始视图，缩略图仍用全图
+    bool hasSavedView = false;
+    double viewCx = 0, viewCy = 0, viewW = 0, viewH = 0;
 };
 
 static std::shared_ptr<CadScene> FinalizeCadScene(std::vector<Ent>&& ents,
                                                   std::map<std::string, Block>&& blocks,
                                                   std::map<std::string, LayerDef>&& layers,
-                                                  int maxDim) {
+                                                  int maxDim, const CadSavedView* savedView = nullptr) {
     auto s = std::make_shared<CadScene>();
     s->ents = std::move(ents);
     s->blocks = std::move(blocks);
     s->layers = std::move(layers);
+    if (savedView && savedView->valid) {
+        s->hasSavedView = true;
+        s->viewCx = savedView->cx;
+        s->viewCy = savedView->cy;
+        s->viewW = savedView->w;
+        s->viewH = savedView->h;
+    }
 
     Bounds rawb;
     Mat ident;
-    AccBounds(s->ents, s->blocks, ident, rawb, 0);
+    AccBounds(s->ents, s->blocks, ident, rawb, 0, &s->layers);
     if (rawb.boxes.empty()) return nullptr;
     // 完整包围盒（放宽边缘、剔除离群损坏图元）
     Bounds bb = CompleteBounds(rawb.boxes);
@@ -1996,8 +2072,9 @@ std::shared_ptr<CadScene> LoadCadScene(const std::wstring& path, int maxDim) {
         std::vector<Ent> ents;
         std::map<std::string, Block> blocks;
         std::map<std::string, LayerDef> layers;
-        if (!BuildCadSceneFromDwgJson(json, maxDim, ents, blocks, layers)) return nullptr;
-        return FinalizeCadScene(std::move(ents), std::move(blocks), std::move(layers), maxDim);
+        CadSavedView sv;
+        if (!BuildCadSceneFromDwgJson(json, maxDim, ents, blocks, layers, &sv)) return nullptr;
+        return FinalizeCadScene(std::move(ents), std::move(blocks), std::move(layers), maxDim, &sv);
     }
     return LoadCadSceneFromDxf(path, maxDim);
 }
@@ -2008,6 +2085,15 @@ void CadSceneInfo(const CadScene& scene, double* cx, double* cy, double* scale, 
     if (scale) *scale = scene.scale;
     if (w) *w = scene.baseW;
     if (h) *h = scene.baseH;
+}
+
+bool CadSceneSavedView(const CadScene& scene, double* cx, double* cy, double* w, double* h) {
+    if (!scene.hasSavedView) return false;
+    if (cx) *cx = scene.viewCx;
+    if (cy) *cy = scene.viewCy;
+    if (w) *w = scene.viewW;
+    if (h) *h = scene.viewH;
+    return true;
 }
 
 void PaintCadScene(Gdiplus::Graphics& g, const CadScene& s, float zoom) {

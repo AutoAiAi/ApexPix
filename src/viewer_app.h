@@ -427,6 +427,7 @@ private:
     void ClearThumbs();
 
     void FitView();
+    void ApplyCadSavedView();
     void SetZoom(float z, POINT anchor);
     void ScheduleVectorUpgrade();
     void UpgradeVectorResolution();

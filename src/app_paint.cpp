@@ -1104,8 +1104,11 @@ void ViewerApp::PaintCanvas(Graphics& g) {
 
         if (cad_) {
             // CAD 大图重绘/悬停时直接贴当前缩放的离屏位图；放大到缓存上限外再矢量直绘
+            // 缓存必须与当前缩放一致；缩放变化后立即走矢量直绘，避免旧缓存被拉伸成模糊/错乱
             bool useCadCache = cadCache_ && cadCacheScene_ == cad_.get() && cadCacheW_ > 0 &&
-                               cadCacheH_ > 0;
+                               cadCacheH_ > 0 &&
+                               std::fabs((double)cadCacheZoom_ - (double)zoom_) <=
+                                   1e-6 * std::max(1.0, (double)zoom_);
             if (useCadCache) {
                 float dw = (float)doc_.w * zoom_;
                 float dh = (float)doc_.h * zoom_;
