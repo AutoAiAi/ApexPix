@@ -14,6 +14,10 @@
 #include <deque>
 #include <unordered_map>
 #include <memory>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <condition_variable>
 
 #include "anim_decoder.h"
 #include "exif_reader.h"
@@ -301,6 +305,7 @@ public:
     static ViewerApp& Get();
 
     int Run(HINSTANCE hInst, const wchar_t* cmdLine);
+    ~ViewerApp();
     LRESULT OnMessage(HWND h, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK StaticWndProc(HWND h, UINT m, WPARAM w, LPARAM l);
     static LRESULT CALLBACK RenameEditProc(HWND h, UINT m, WPARAM w, LPARAM l);
@@ -436,6 +441,11 @@ private:
     void ReleaseDisplayCache();
     void BuildCadCache();
     void ReleaseCadCache();
+    void RequestCadCache(float cacheZoom, int bw, int bh);
+    void CadCacheWorkerMain();
+    void ApplyCadCacheResult();
+    void CancelCadRender();
+    void StopCadRender();
     void ClampPan();
     void DownscaleDoc(int maxDim);
     Gdiplus::RectF ImageRect() const;
@@ -586,6 +596,26 @@ private:
     const CadScene* cadCacheScene_ = nullptr;
     int cadCacheW_ = 0, cadCacheH_ = 0;
     float cadCacheZoom_ = 0.0f;
+    // 后台线程按最新缩放重建 CAD 离屏缓存；交互期间先拉伸旧缓存，停止操作后再替换为清晰版本
+    float cadCacheWantZoom_ = 0.0f;
+    bool cadCachePending_ = false;
+    std::thread cadRenderThread_;
+    std::mutex cadRenderMu_;
+    std::condition_variable cadRenderCv_;
+    bool cadRenderStop_ = false;
+    bool cadRenderJob_ = false;
+    uint64_t cadRenderJobGen_ = 0;
+    std::shared_ptr<CadScene> cadRenderScene_;
+    float cadRenderZoom_ = 1.0f;
+    int cadRenderBaseW_ = 0, cadRenderBaseH_ = 0;
+    struct CadRenderResult {
+        Gdiplus::Bitmap* bmp = nullptr;
+        std::shared_ptr<CadScene> scene;
+        float zoom = 1.0f;
+        int w = 0, h = 0;
+    };
+    std::mutex cadResultMu_;
+    CadRenderResult cadRenderResult_;
     float zoom_ = 1.0f;
     bool fit_ = true;
     double panX_ = 0.0;

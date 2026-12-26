@@ -1103,21 +1103,22 @@ void ViewerApp::PaintCanvas(Graphics& g) {
         if (doc_.rotation) g.RotateTransform((REAL)doc_.rotation);
 
         if (cad_) {
-            // CAD 大图重绘/悬停时直接贴当前缩放的离屏位图；放大到缓存上限外再矢量直绘
-            // 缓存必须与当前缩放一致；缩放变化后立即走矢量直绘，避免旧缓存被拉伸成模糊/错乱
-            bool useCadCache = cadCache_ && cadCacheScene_ == cad_.get() && cadCacheW_ > 0 &&
-                               cadCacheH_ > 0 &&
-                               std::fabs((double)cadCacheZoom_ - (double)zoom_) <=
-                                   1e-6 * std::max(1.0, (double)zoom_);
-            if (useCadCache) {
+            // CAD 大图重绘/平移/悬停时始终贴离屏缓存；缩放变化时先拉伸旧缓存保证跟手，
+            // 停止操作后由后台线程按新缩放重建清晰缓存再替换
+            bool hasCache = cadCache_ && cadCacheScene_ == cad_.get() && cadCacheW_ > 0 &&
+                            cadCacheH_ > 0;
+            if (hasCache) {
+                bool exact = std::fabs((double)cadCacheZoom_ - (double)zoom_) <=
+                             1e-6 * std::max(1.0, (double)zoom_);
                 float dw = (float)doc_.w * zoom_;
                 float dh = (float)doc_.h * zoom_;
-                g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-                g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+                g.SetInterpolationMode(exact ? InterpolationModeNearestNeighbor
+                                             : InterpolationModeBilinear);
+                g.SetPixelOffsetMode(PixelOffsetModeHalf);
                 g.DrawImage(cadCache_, RectF(-dw / 2.0f, -dh / 2.0f, dw, dh), 0.0f, 0.0f,
                             (REAL)cadCacheW_, (REAL)cadCacheH_, UnitPixel);
             } else {
-                // CAD：按矢量直接绘制，任意放大都保持清晰
+                // 首次打开尚无缓存时才走矢量直接绘制
                 PaintCadScene(g, *cad_, zoom_);
             }
         } else {
