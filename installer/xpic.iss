@@ -43,8 +43,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 chinesesimplified.TaskAssocGroup=文件关联：
 english.TaskAssocGroup=File association:
-chinesesimplified.TaskAssocDesc=将「3A 全能看图王」关联为图片/设计稿文档的默认打开程序（安装完成后会再次确认）
-english.TaskAssocDesc=Associate "3A 全能看图王" as the default app for images and design documents (you can confirm after setup)
+chinesesimplified.TaskAssocDesc=将「3A 全能看图王」关联为图片等格式的默认打开程序，不含 PDF 与 CAD 文件（安装完成后会再次确认）
+english.TaskAssocDesc=Associate "3A 全能看图王" as the default app for images and similar formats, excluding PDF and CAD files (you can confirm after setup)
 chinesesimplified.TaskThumbsGroup=资源管理器缩略图：
 english.TaskThumbsGroup=Explorer thumbnails:
 chinesesimplified.TaskThumbsDesc=启用资源管理器缩略图（PSD / PDF / CDR / AI 等格式）
@@ -59,8 +59,8 @@ chinesesimplified.LaunchApp=运行 3A 全能看图王
 english.LaunchApp=Launch 3A 全能看图王
 chinesesimplified.UninstallShortcut=卸载 3A 全能看图王
 english.UninstallShortcut=Uninstall 3A 全能看图王
-chinesesimplified.AssocPrompt=安装已完成。%n%n是否现在将「3A 全能看图王」设为图片与设计稿文档（JPG / PNG / PSD / PDF / AI / CDR / DWG 等 37 种格式）的默认打开程序？%n%n选择“否”不影响软件使用；之后可在软件设置中随时开启文件关联。
-english.AssocPrompt=Setup is complete.%n%nDo you want to set "3A 全能看图王" as the default app for 37 image and design document formats (JPG / PNG / PSD / PDF / AI / CDR / DWG, etc.)?%n%nChoosing No does not affect the app. You can enable file associations later in Settings.
+chinesesimplified.AssocPrompt=安装已完成。%n%n是否现在将「3A 全能看图王」设为图片等格式（JPG / PNG / PSD / AI / CDR 等 34 种格式，不含 PDF 与 CAD 文件）的默认打开程序？%n%n选择“否”不影响软件使用；PDF 与 DXF/DWG 等格式之后可在软件设置中单独勾选开启。
+english.AssocPrompt=Setup is complete.%n%nDo you want to set "3A 全能看图王" as the default app for 34 image and similar formats (JPG / PNG / PSD / AI / CDR, etc., excluding PDF and CAD files)?%n%nChoosing No does not affect the app. PDF and DXF/DWG can be enabled separately later in Settings.
 
 [Tasks]
 Name: "assoc"; Description: "{cm:TaskAssocDesc}"; GroupDescription: "{cm:TaskAssocGroup}"; Flags: checkedonce
@@ -135,20 +135,21 @@ end;
 
 procedure InitAssocExts();
 begin
-  SetArrayLength(AssocExts, 37);
+  // 安装时默认只关联图片等格式，不含 PDF 和 CAD（DXF/DWG）；
+  // 需要关联这些格式可在软件「设置 → 格式关联」里手动勾选。
+  SetArrayLength(AssocExts, 34);
   AssocExts[0]  := '.jpg';  AssocExts[1]  := '.jpeg'; AssocExts[2]  := '.png';
   AssocExts[3]  := '.bmp';  AssocExts[4]  := '.gif';  AssocExts[5]  := '.webp';
   AssocExts[6]  := '.tif';  AssocExts[7]  := '.tiff'; AssocExts[8]  := '.ico';
   AssocExts[9]  := '.cur';  AssocExts[10] := '.heic'; AssocExts[11] := '.heif';
   AssocExts[12] := '.avif'; AssocExts[13] := '.jxr';  AssocExts[14] := '.qoi';
-  AssocExts[15] := '.psd';  AssocExts[16] := '.psb';  AssocExts[17] := '.pdf';
-  AssocExts[18] := '.ai';   AssocExts[19] := '.eps';  AssocExts[20] := '.ps';
-  AssocExts[21] := '.svg';  AssocExts[22] := '.cdr';  AssocExts[23] := '.dxf';
-  AssocExts[24] := '.emf';  AssocExts[25] := '.wmf';  AssocExts[26] := '.exr';
-  AssocExts[27] := '.dds';  AssocExts[28] := '.cr2';  AssocExts[29] := '.cr3';
-  AssocExts[30] := '.nef';  AssocExts[31] := '.arw';  AssocExts[32] := '.dng';
-  AssocExts[33] := '.raf';  AssocExts[34] := '.orf';  AssocExts[35] := '.rw2';
-  AssocExts[36] := '.dwg';
+  AssocExts[15] := '.psd';  AssocExts[16] := '.psb';
+  AssocExts[17] := '.ai';   AssocExts[18] := '.eps';  AssocExts[19] := '.ps';
+  AssocExts[20] := '.svg';  AssocExts[21] := '.cdr';
+  AssocExts[22] := '.emf';  AssocExts[23] := '.wmf';  AssocExts[24] := '.exr';
+  AssocExts[25] := '.dds';  AssocExts[26] := '.cr2';  AssocExts[27] := '.cr3';
+  AssocExts[28] := '.nef';  AssocExts[29] := '.arw';  AssocExts[30] := '.dng';
+  AssocExts[31] := '.raf';  AssocExts[32] := '.orf';  AssocExts[33] := '.rw2';
 end;
 
 procedure RegisterAssociations();
