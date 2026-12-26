@@ -32,6 +32,9 @@ struct Code {
 struct Ent {
     std::string type;
     std::vector<Code> codes;
+    // DWG XCLIP：块引用自身的裁剪边界（块定义坐标系，逆时针/任意多边形）
+    bool hasClip = false;
+    std::vector<std::pair<double, double>> clipPoly;
     double Num(int c, double def = 0.0) const {
         for (auto& x : codes)
             if (x.code == c) return atof(x.value.c_str());
@@ -864,7 +867,8 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
                   DrawCtx& ctx, Color inherited, double curScale, int depth);
 
 void DrawBlock(Graphics& g, const std::string& name, const std::map<std::string, Block>& blocks,
-               DrawCtx& ctx, Color inherited, double curScale, int depth, Mat* extra = nullptr) {
+               DrawCtx& ctx, Color inherited, double curScale, int depth, Mat* extra = nullptr,
+               const std::vector<std::pair<double, double>>* clip = nullptr) {
     auto it = blocks.find(name);
     if (it == blocks.end() || depth > 16) return;
     if (extra) {
@@ -872,6 +876,16 @@ void DrawBlock(Graphics& g, const std::string& name, const std::map<std::string,
         Matrix gm((REAL)extra->a, (REAL)extra->b, (REAL)extra->c, (REAL)extra->d,
                   (REAL)extra->tx, (REAL)extra->ty);
         g.MultiplyTransform(&gm, MatrixOrderPrepend);
+        if (clip && clip->size() >= 3) {
+            // 块引用的 XCLIP 裁剪边界：只显示边界内的块内容（边界坐标为块定义坐标系，
+            // 此时 Graphics 已叠加本次 INSERT 变换，GDI+ 会按当前世界变换映射裁剪区）
+            std::vector<PointF> cp;
+            cp.reserve(clip->size());
+            for (auto& p : *clip) cp.push_back(PointF((REAL)p.first, (REAL)p.second));
+            GraphicsPath clipPath;
+            clipPath.AddPolygon(cp.data(), (INT)cp.size());
+            g.SetClip(&clipPath, CombineModeIntersect);
+        }
         DrawEntities(g, it->second.ents, blocks, ctx, inherited, curScale * MatScale(*extra), depth + 1);
         g.Restore(gs);
     } else {
@@ -1017,7 +1031,8 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
                 for (int r = 0; r < rows; ++r)
                     for (int c = 0; c < cols; ++c) {
                         Mat m = InsertMatrix(e, it->second, c * cs, r * rs);
-                        DrawBlock(g, bn, blocks, ctx, col, curScale * MatScale(m), depth + 1, &m);
+                        DrawBlock(g, bn, blocks, ctx, col, curScale * MatScale(m), depth + 1, &m,
+                                  e.hasClip ? &e.clipPoly : nullptr);
                     }
             }
         } else if (t == "DIMENSION") {
@@ -1079,6 +1094,9 @@ struct DwgObj {
     int attrFlags = 0;
     // VPORT（保存视图）
     double viewCtrX = 0, viewCtrY = 0, viewSize = 0, viewWidth = 0;
+    // XCLIP（DICTIONARY / ACAD_FILTER / SPATIAL_FILTER）
+    std::vector<std::pair<std::string, uint32_t>> dictItems;
+    std::vector<double> clipVerts, invXform;
 };
 
 static void AppendUtf8(std::string& out, unsigned int cp) {
@@ -1366,6 +1384,28 @@ struct JsonCur {
         h = (uint32_t)d;
         return true;
     }
+    bool DictItems(std::vector<std::pair<std::string, uint32_t>>& out) {
+        Ws();
+        if (!Ch('[')) return false;
+        Ws();
+        if (Ch(']')) return true;
+        while (true) {
+            Ws();
+            if (!Ch('[')) return false;
+            std::string nm;
+            if (!Str(nm)) return false;
+            Ws();
+            if (!Ch(',')) return false;
+            uint32_t h = 0;
+            if (!Handle(h)) return false;
+            Ws();
+            if (!Ch(']')) return false;
+            out.push_back({nm, h});
+            Ws();
+            if (Ch(',')) continue;
+            return Ch(']');
+        }
+    }
     bool Handles(std::vector<uint32_t>& out) {
         Ws();
         if (!Ch('[')) return false;
@@ -1506,6 +1546,12 @@ struct JsonCur {
                 if (!Point(o.axX, o.axY)) return false;
             } else if (k == "entities") {
                 if (!Handles(o.refs)) return false;
+            } else if (k == "items") {
+                if (!DictItems(o.dictItems)) return false;
+            } else if (k == "clip_verts") {
+                if (!Doubles(o.clipVerts)) return false;
+            } else if (k == "inverse_transform") {
+                if (!Doubles(o.invXform)) return false;
             } else if (k == "off") {
                 if (!Bool(o.off)) return false;
             } else if (k == "frozen") {
@@ -1575,7 +1621,9 @@ static void ApplyObjColorAndLayer(const DwgObj& o, const std::map<uint32_t, std:
 
 static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>& blockName,
                           const std::map<uint32_t, std::string>& layerName, std::vector<Ent>& out,
-                          const std::vector<DwgObj>* all = nullptr) {
+                          const std::vector<DwgObj>* all = nullptr,
+                          const std::unordered_map<uint32_t, std::vector<std::pair<double, double>>>* xclips =
+                              nullptr) {
     const std::string& k = o.kind;
     if (k.empty() || k == "BLOCK" || k == "ENDBLK" || k == "SEQEND" || k == "VERTEX" ||
         k == "VERTEX_2D" || k == "VERTEX_3D" || k == "VERTEX_MESH" || k == "VERTEX_PFACE" ||
@@ -1736,6 +1784,13 @@ static bool ConvertDwgObj(const DwgObj& o, const std::map<uint32_t, std::string>
         AddNum(e, 41, sx); AddNum(e, 42, sy);
         AddNum(e, 50, rot * 180.0 / kPi);
         ApplyObjColorAndLayer(o, layerName, e);
+        if (xclips) {
+            auto ci = xclips->find(o.handle);
+            if (ci != xclips->end() && ci->second.size() >= 3) {
+                e.hasClip = true;
+                e.clipPoly = ci->second;
+            }
+        }
         finish();
         return true;
     }
@@ -1863,6 +1918,50 @@ static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
     for (auto& o : objs)
         if (o.handle) byH[o.handle] = &o;
 
+    // 解析块引用裁剪：INSERT -> 扩展字典(ACAD_FILTER) -> DICTIONARY(SPATIAL) -> SPATIAL_FILTER
+    // SPATIAL_FILTER.clip_verts 位于裁剪空间，需用 inverse_transform(3x4 行主序) 转回块定义坐标
+    std::unordered_map<uint32_t, std::vector<std::pair<double, double>>> xclips;
+    auto dictItem = [&](const DwgObj* d, const char* nm) -> uint32_t {
+        if (!d) return 0;
+        for (auto& kv : d->dictItems)
+            if (_stricmp(kv.first.c_str(), nm) == 0) return kv.second;
+        return 0;
+    };
+    for (auto& od : objs) {
+        if (od.kind != "DICTIONARY" || od.owner == 0 || od.dictItems.empty()) continue;
+        uint32_t fh = dictItem(&od, "ACAD_FILTER");
+        if (!fh) continue;
+        auto fit = byH.find(fh);
+        if (fit == byH.end() || fit->second->kind != "DICTIONARY") continue;
+        uint32_t sfh = dictItem(fit->second, "SPATIAL");
+        if (!sfh) continue;
+        auto sit = byH.find(sfh);
+        if (sit == byH.end() || sit->second->kind != "SPATIAL_FILTER") continue;
+        const DwgObj& sf = *sit->second;
+        if (sf.clipVerts.size() < 4) continue;
+        std::vector<std::pair<double, double>> pts;
+        bool hasInv = sf.invXform.size() >= 12;
+        for (size_t i = 0; i + 1 < sf.clipVerts.size(); i += 2) {
+            double x = sf.clipVerts[i], y = sf.clipVerts[i + 1];
+            double lx = x, ly = y;
+            if (hasInv) {
+                const auto& iv = sf.invXform;
+                lx = iv[0] * x + iv[1] * y + iv[3];
+                ly = iv[4] * x + iv[5] * y + iv[7];
+            }
+            if (std::isfinite(lx) && std::isfinite(ly)) pts.push_back({lx, ly});
+        }
+        if (pts.size() == 2) {
+            double x0 = std::min(pts[0].first, pts[1].first);
+            double x1 = std::max(pts[0].first, pts[1].first);
+            double y0 = std::min(pts[0].second, pts[1].second);
+            double y1 = std::max(pts[0].second, pts[1].second);
+            if (x1 - x0 < 1e-9 || y1 - y0 < 1e-9) continue;
+            pts = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+        }
+        if (pts.size() >= 3) xclips[od.owner] = std::move(pts);
+    }
+
     const DwgObj* model = nullptr;
     for (auto& o : objs) {
         if (o.kind == "BLOCK_HEADER" && _stricmp(FixDwgJsonString(o.name).c_str(), "*Model_Space") == 0) {
@@ -1938,7 +2037,7 @@ static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
         for (auto& o : objs) {
             if (o.entmode == 0 && !o.kind.empty() && o.kind != "BLOCK_HEADER" &&
                 o.kind != "BLOCK" && o.kind != "ENDBLK")
-                ConvertDwgObj(o, blockName, layerName, rootEnts, &objs);
+                ConvertDwgObj(o, blockName, layerName, rootEnts, &objs, &xclips);
         }
         return !rootEnts.empty();
     }
@@ -1953,7 +2052,7 @@ static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
         for (uint32_t h : membersOf(o.handle)) {
             auto it = byH.find(h);
             if (it == byH.end()) continue;
-            ConvertDwgObj(*it->second, blockName, layerName, b.ents, &objs);
+            ConvertDwgObj(*it->second, blockName, layerName, b.ents, &objs, &xclips);
         }
         if (b.ents.empty()) continue;
         blocksOut[nm] = std::move(b);
@@ -1965,13 +2064,13 @@ static bool BuildCadSceneFromDwgJson(const std::string& jsonText, int maxDim,
         if (!seen.insert(h).second) continue;
         auto it = byH.find(h);
         if (it == byH.end()) continue;
-        ConvertDwgObj(*it->second, blockName, layerName, rootEnts, &objs);
+        ConvertDwgObj(*it->second, blockName, layerName, rootEnts, &objs, &xclips);
     }
     if (rootEnts.empty()) {
         for (auto& o : objs) {
             if (o.owner == model->handle && o.kind != "BLOCK_HEADER" && o.kind != "BLOCK" &&
                 o.kind != "ENDBLK")
-                ConvertDwgObj(o, blockName, layerName, rootEnts, &objs);
+                ConvertDwgObj(o, blockName, layerName, rootEnts, &objs, &xclips);
         }
     }
     return !rootEnts.empty();
