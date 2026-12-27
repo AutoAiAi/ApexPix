@@ -10,7 +10,7 @@
 
 // 插件包（单独发布）：内含 ApexPixDwg.dll（dwg-kernel 静态链接）
 const wchar_t* const kDwgPluginUrl =
-    L"https://github.com/AutoAiAi/ApexPix/releases/download/v1.3.4/ApexPix-DWG-Plugin-2.1.0.zip";
+    L"https://github.com/AutoAiAi/ApexPix/releases/download/v1.0.9/ApexPix-DWG-Plugin-2.1.0.zip";
 const wchar_t* const kDwgPluginFileName = L"ApexPix-DWG-Plugin-2.1.0.zip";
 const long long kDwgPluginSize = 2506189;
 
