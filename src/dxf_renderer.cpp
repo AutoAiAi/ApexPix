@@ -604,13 +604,16 @@ Bounds CompleteBounds(const std::vector<EBox>& boxes) {
     if (xs.size() < 20) return all;
     std::sort(xs.begin(), xs.end());
     std::sort(ys.begin(), ys.end());
-    double p5x = Quantile(xs, 0.05), p95x = Quantile(xs, 0.95);
-    double p5y = Quantile(ys, 0.05), p95y = Quantile(ys, 0.95);
-    double coreW = p95x - p5x, coreH = p95y - p5y;
+    // 1%–99% 分位确定主体区域：分位太窄（如 5%–95%）时，图里数量很少的附图/边角小图
+    // （一整张图纸可能只占不到 5% 的图元数）会被误当离群点裁掉，表现为下半部分/边角被切断；
+    // 这里用 1%–99% + 外扩继续剔除真正极远的损坏/离群图元。
+    double p1x = Quantile(xs, 0.01), p99x = Quantile(xs, 0.99);
+    double p1y = Quantile(ys, 0.01), p99y = Quantile(ys, 0.99);
+    double coreW = p99x - p1x, coreH = p99y - p1y;
     if (coreW <= 0) coreW = std::max(all.x1 - all.x0, 1.0);
     if (coreH <= 0) coreH = std::max(all.y1 - all.y0, 1.0);
-    double loX = p5x - 0.6 * coreW, hiX = p95x + 0.6 * coreW;
-    double loY = p5y - 0.6 * coreH, hiY = p95y + 0.6 * coreH;
+    double loX = p1x - 0.6 * coreW, hiX = p99x + 0.6 * coreW;
+    double loY = p1y - 0.6 * coreH, hiY = p99y + 0.6 * coreH;
 
     Bounds out;
     size_t kept = 0;
