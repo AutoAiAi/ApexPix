@@ -106,9 +106,10 @@ CorelDRAW CDR、Illustrator AI、PDF、EPS 全部在本机渲染，不用安装 
 
 ## 开源协议
 
-本项目自有代码采用 **GNU Affero General Public License v3.0（AGPLv3）** 开源，许可证全文见 [LICENSE](LICENSE)。
+本项目主程序自有代码采用 **GNU Affero General Public License v3.0（AGPLv3）** 开源，许可证全文见 [LICENSE](LICENSE)。
 
 - 你可以自由使用、修改和分发本软件；分发修改版本，或通过网络向用户提供服务时，须按 AGPLv3 同样开源对应的完整源代码。
+- **闭源组件（不在 AGPLv3 开源范围）**：DWG 解码内核（dwg-kernel）及其编译产物 DWG 打开插件（`ApexPixDwg.dll`）为独立闭源组件，源码不公开，仅以预编译二进制插件形式在 Releases 单独提供；主程序仅在运行时动态加载该插件并调用其公开 C 接口。详见 [NOTICE.md](NOTICE.md)。
 - 本软件按“现状”提供，不附带任何明示或暗示的担保。
 - `third_party/` 中的第三方组件仍遵循各自的许可协议。
 

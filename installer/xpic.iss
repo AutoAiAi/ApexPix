@@ -2,7 +2,7 @@
 ; 使用 Inno Setup 7 编译：ISCC.exe installer\xpic.iss
 
 #define MyAppName "3A 全能看图王"
-#define MyAppVersion "1.0.8"
+#define MyAppVersion "1.3.4"
 #define MyAppPublisher "ApexPix"
 #define MyAppURL "https://autoaiai.com/apexpix/"
 #define MyAppSupportURL "https://github.com/AutoAiAi/ApexPix/issues"
@@ -71,6 +71,7 @@ Name: "desktopicon"; Description: "{cm:TaskDesktopDesc}"; GroupDescription: "{cm
 Source: "..\bin\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bin\thumbprov.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

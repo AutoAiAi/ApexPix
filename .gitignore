@@ -19,3 +19,6 @@ samples/
 
 # 助手工作区记忆
 .workbuddy/
+
+# DWG 闭源内核/插件构建源码只保留在私有仓库，不进入公开仓库
+tools/dwg_kernel_dll/
