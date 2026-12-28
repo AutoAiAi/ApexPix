@@ -2,9 +2,29 @@
 #include <string>
 #include <memory>
 #include <atomic>
+#include <set>
+#include <vector>
 #include "image_doc.h"
 
 namespace Gdiplus { class Graphics; }
+
+// 打印/预览用矢量渲染选项：白纸配色、黑白、线宽缩放、图层隐藏、当前视口裁剪
+struct CadPrintOptions {
+    bool whitePaper = true;
+    bool monochrome = false;
+    bool useLineWeight = true;
+    float lineWeightScale = 1.0f;
+    float baseLinePx = 1.35f;
+    const std::set<std::string>* hiddenLayers = nullptr;
+    bool hasCull = false;
+    double cullX0 = 0, cullY0 = 0, cullX1 = 0, cullY1 = 0;
+};
+
+struct CadLayerInfo {
+    std::string key;       // 小写图层名（用于隐藏集合）
+    std::wstring name;     // 显示名
+    bool visible = true;
+};
 
 // CAD 矢量场景：解析一次，绘制时直接按当前缩放做矢量渲染（放大不发虚）
 struct CadScene;
@@ -26,6 +46,13 @@ void PaintCadSceneView(Gdiplus::Graphics& g, const CadScene& scene, float zoom, 
 
 // 场景基准信息（用于坐标显示 / 测量）
 void CadSceneInfo(const CadScene& scene, double* cx, double* cy, double* scale, int* w, int* h);
+// 场景内容包围盒（世界坐标）
+void CadSceneBounds(const CadScene& scene, double* x0, double* y0, double* x1, double* y1);
+// 打印：白纸背景矢量渲染（不铺黑底；调用前把 Graphics 原点/变换设为页面绘制原点）
+void PaintCadScenePrint(Gdiplus::Graphics& g, const CadScene& scene, float zoom,
+                        const CadPrintOptions& opt);
+// 打印图层面板：列出可见图层（已关闭图层不在列表中）
+void CadSceneLayers(const CadScene& scene, std::vector<CadLayerInfo>& out);
 // DWG 保存的初始视口（VPORT *Active）；没有时返回 false
 bool CadSceneSavedView(const CadScene& scene, double* cx, double* cy, double* w, double* h);
 

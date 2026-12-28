@@ -8,6 +8,7 @@
 #endif
 
 #include <windows.h>
+#include <commdlg.h>
 #include <gdiplus.h>
 #include <string>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "exif_reader.h"
 #include "image_doc.h"
 #include "pdf_renderer.h"
+#include "dxf_renderer.h"
 
 struct CadScene;
 
@@ -391,6 +393,23 @@ private:
     void DrawPrintSheet(Gdiplus::Graphics& g, int sheetIndex, float sw, float sh);
     void PrintNow();                     // 真正出纸
     void PaintPrintPreview(Gdiplus::Graphics& g);
+    // ---- CAD 打印图纸（参考 CAD 打印设置：打印/份数/页面/批量/确认 + 平移/缩放/框选/全图/图层/线宽/黑白彩色）----
+    void CadPrintOpen();
+    void CadPrintClose();
+    void CadPrintLayout();
+    void CadPrintRebuildLayers();
+    void PaintCadPrint(Gdiplus::Graphics& g);
+    int CadPrintHitTest(int x, int y);
+    void CadPrintClick(int id);
+    bool CadPrintGetPrinterDC(PRINTDLGW& pd, HDC& hdc, bool& fromPd);
+    void CadPrintChoosePrinter();
+    void CadPrintConfirm();
+    void CadPrintBatch();
+    bool CadPrintRegion(double* x0, double* y0, double* x1, double* y1) const;
+    void CadPrintScreenToWorld(int x, int y, double& wx, double& wy) const;
+    void CadPrintDrawSheet(Gdiplus::Graphics& g, const CadScene& scene, float pageW, float pageH,
+                           const std::set<std::string>& hidden, bool useClip);
+    void CadPrintZoomAt(int x, int y, float factor);
     int PrintHitTest(int x, int y) const;  // 1 打印 2 关闭 3 上一页 4 下一页 10~16 设置项
     Gdiplus::Bitmap* PrintSourcePage(int pageIndex, bool* owned);
     bool IsFavorite(const std::wstring& path) const;
@@ -679,6 +698,36 @@ private:
     bool cadSnapActive_ = false;         // 测量吸附到边/端点
     double cadSnapX_ = 0, cadSnapY_ = 0;
     RECT rcCadBar_{}, rcCadBtn_[6]{};
+
+    // ---- CAD「打印图纸」窗口状态 ----
+    bool cadPrintOpen_ = false;
+    int cadPrintTool_ = 0;              // 0 平移 1 缩放 2 框选
+    int cadPrintPop_ = -1;              // -1 无 / 0 打印设置 / 1 份数 / 2 页面设置 / 3 批量 / 4 图层
+    bool cadPrintLwPanel_ = true;
+    bool cadPrintLwOn_ = true;
+    bool cadPrintMono_ = false;
+    float cadPrintLwScale_ = 1.0f;
+    bool cadPrintClipValid_ = false;
+    double cadPrintClipX0_ = 0, cadPrintClipY0_ = 0, cadPrintClipX1_ = 0, cadPrintClipY1_ = 0;
+    float cadPrintViewZoom_ = 1.0f;
+    float cadPrintPanX_ = 0.0f, cadPrintPanY_ = 0.0f;
+    bool cadPrintDragging_ = false;
+    int cadPrintDragMode_ = 0;          // 1 平移 / 2 缩放 / 3 框选
+    POINT cadPrintDragStart_{}, cadPrintDragLast_{}, cadPrintBoxEnd_{};
+    float cadPrintDragZoom0_ = 1.0f;
+    int cadPrintHover_ = 0, cadPrintPress_ = 0;
+    RECT cadPrintBtnRc_[16]{};
+    RECT cadPrintLwRc_{}, cadPrintLwMinusRc_{}, cadPrintLwPlusRc_{}, cadPrintLwCloseRc_{};
+    RECT cadPrintPopRc_{};
+    RECT cadPrintPopItemRc_[16]{};
+    int cadPrintPopItemCount_ = 0;
+    RECT cadPrintPaperRc_{}, cadPrintPrintableRc_{};
+    int cadPrintHeaderH_ = 0, cadPrintToolbarH_ = 0, cadPrintWsTop_ = 0;
+    std::vector<CadLayerInfo> cadPrintLayers_;
+    int cadPrintLayerScroll_ = 0;
+    std::wstring cadPrintPrinter_;
+    std::vector<BYTE> cadPrintDevMode_;
+    int printCopies_ = 1;
 
     std::wstring errMsg_;
 

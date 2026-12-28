@@ -1327,6 +1327,7 @@ void ViewerApp::PaintFrame(Graphics& g, int w, int h) {
     PaintSettings(g);
     PaintUpdateCard(g);
     PaintPrintPreview(g);
+    PaintCadPrint(g);
     PaintAbout(g);
 }
 
@@ -2284,4 +2285,474 @@ void ViewerApp::PaintPrintPreview(Graphics& g) {
                      Color(255, 96, 156, 255), 1, false);
         }
     }
+}
+
+namespace {
+
+// CAD「打印图纸」工具条小图标（16px 线性风格）
+void DrawCadPrintIcon(Graphics& g, int id, const RectF& r, const Color& c) {
+    float s = r.Width;
+    if (s <= 1.0f) return;
+    Pen p(c, std::max(1.0f, s * 0.085f));
+    p.SetLineJoin(LineJoinRound);
+    p.SetStartCap(LineCapRound);
+    p.SetEndCap(LineCapRound);
+    auto L = [&](float x1, float y1, float x2, float y2) {
+        g.DrawLine(&p, r.X + x1 * s, r.Y + y1 * s, r.X + x2 * s, r.Y + y2 * s);
+    };
+    auto R = [&](float x, float y, float w, float h) {
+        g.DrawRectangle(&p, r.X + x * s, r.Y + y * s, w * s, h * s);
+    };
+    auto Printer = [&]() {
+        R(0.15f, 0.36f, 0.70f, 0.40f);
+        R(0.30f, 0.14f, 0.40f, 0.22f);
+        R(0.28f, 0.62f, 0.44f, 0.22f);
+        SolidBrush dot(c);
+        g.FillEllipse(&dot, r.X + 0.68f * s, r.Y + 0.46f * s, 0.08f * s, 0.08f * s);
+    };
+    switch (id) {
+        case 1:  // 打印设置
+            Printer();
+            g.DrawEllipse(&p, r.X + 0.58f * s, r.Y + 0.10f * s, 0.32f * s, 0.32f * s);
+            L(0.74f, 0.17f, 0.74f, 0.35f);
+            L(0.65f, 0.26f, 0.83f, 0.26f);
+            break;
+        case 2:  // 份数设置
+            R(0.18f, 0.26f, 0.46f, 0.58f);
+            R(0.36f, 0.14f, 0.46f, 0.58f);
+            L(0.46f, 0.36f, 0.68f, 0.36f);
+            L(0.46f, 0.48f, 0.68f, 0.48f);
+            break;
+        case 3:  // 页面设置
+            R(0.24f, 0.14f, 0.52f, 0.72f);
+            L(0.36f, 0.34f, 0.64f, 0.34f);
+            L(0.36f, 0.50f, 0.64f, 0.50f);
+            L(0.36f, 0.66f, 0.54f, 0.66f);
+            break;
+        case 4:  // 批量打印
+            R(0.12f, 0.40f, 0.58f, 0.34f);
+            R(0.22f, 0.22f, 0.32f, 0.18f);
+            R(0.22f, 0.64f, 0.36f, 0.18f);
+            R(0.68f, 0.18f, 0.22f, 0.42f);
+            break;
+        case 5:  // 确认打印
+            Printer();
+            L(0.54f, 0.56f, 0.68f, 0.70f);
+            L(0.68f, 0.70f, 0.94f, 0.42f);
+            break;
+        case 6:  // 平移
+            L(0.50f, 0.12f, 0.50f, 0.88f);
+            L(0.12f, 0.50f, 0.88f, 0.50f);
+            L(0.50f, 0.12f, 0.38f, 0.24f); L(0.50f, 0.12f, 0.62f, 0.24f);
+            L(0.50f, 0.88f, 0.38f, 0.76f); L(0.50f, 0.88f, 0.62f, 0.76f);
+            L(0.12f, 0.50f, 0.24f, 0.38f); L(0.12f, 0.50f, 0.24f, 0.62f);
+            L(0.88f, 0.50f, 0.76f, 0.38f); L(0.88f, 0.50f, 0.76f, 0.62f);
+            break;
+        case 7:  // 缩放 / 放大镜
+            g.DrawEllipse(&p, r.X + 0.14f * s, r.Y + 0.12f * s, 0.48f * s, 0.48f * s);
+            L(0.58f, 0.58f, 0.88f, 0.88f);
+            L(0.28f, 0.36f, 0.48f, 0.36f);
+            L(0.38f, 0.26f, 0.38f, 0.46f);
+            break;
+        case 8: {  // 框选
+            Pen dp(c, std::max(1.0f, s * 0.075f));
+            dp.SetDashStyle(DashStyleDash);
+            g.DrawRectangle(&dp, r.X + 0.14f * s, r.Y + 0.16f * s, 0.58f * s, 0.52f * s);
+            L(0.64f, 0.64f, 0.88f, 0.88f);
+            L(0.64f, 0.52f, 0.64f, 0.64f);
+            L(0.52f, 0.64f, 0.64f, 0.64f);
+            break;
+        }
+        case 9:  // 全图（四角展开）
+            L(0.14f, 0.34f, 0.14f, 0.14f); L(0.14f, 0.14f, 0.34f, 0.14f);
+            L(0.66f, 0.14f, 0.86f, 0.14f); L(0.86f, 0.14f, 0.86f, 0.34f);
+            L(0.86f, 0.66f, 0.86f, 0.86f); L(0.86f, 0.86f, 0.66f, 0.86f);
+            L(0.34f, 0.86f, 0.14f, 0.86f); L(0.14f, 0.86f, 0.14f, 0.66f);
+            break;
+        case 10: {  // 图层
+            auto Dia = [&](float cy) {
+                L(0.50f, cy - 0.15f, 0.86f, cy);
+                L(0.86f, cy, 0.50f, cy + 0.15f);
+                L(0.50f, cy + 0.15f, 0.14f, cy);
+                L(0.14f, cy, 0.50f, cy - 0.15f);
+            };
+            Dia(0.32f); Dia(0.55f); Dia(0.78f);
+            break;
+        }
+        case 11: {  // 线宽
+            Pen p1(c, std::max(1.0f, s * 0.055f));
+            Pen p2(c, std::max(1.5f, s * 0.11f));
+            Pen p3(c, std::max(2.0f, s * 0.17f));
+            g.DrawLine(&p1, r.X + 0.14f * s, r.Y + 0.26f * s, r.X + 0.86f * s, r.Y + 0.26f * s);
+            g.DrawLine(&p2, r.X + 0.14f * s, r.Y + 0.52f * s, r.X + 0.86f * s, r.Y + 0.52f * s);
+            g.DrawLine(&p3, r.X + 0.14f * s, r.Y + 0.78f * s, r.X + 0.86f * s, r.Y + 0.78f * s);
+            break;
+        }
+        case 12:  // 线宽设置
+            L(0.14f, 0.28f, 0.66f, 0.28f);
+            L(0.14f, 0.50f, 0.56f, 0.50f);
+            L(0.14f, 0.72f, 0.46f, 0.72f);
+            g.DrawEllipse(&p, r.X + 0.58f * s, r.Y + 0.52f * s, 0.30f * s, 0.30f * s);
+            L(0.73f, 0.46f, 0.73f, 0.56f);
+            L(0.73f, 0.78f, 0.73f, 0.88f);
+            break;
+        case 13: {  // 黑白
+            g.DrawEllipse(&p, r.X + 0.14f * s, r.Y + 0.14f * s, 0.72f * s, 0.72f * s);
+            SolidBrush b(c);
+            g.FillPie(&b, r.X + 0.14f * s, r.Y + 0.14f * s, 0.72f * s, 0.72f * s, 90.0f, 180.0f);
+            break;
+        }
+        case 14: {  // 彩色
+            SolidBrush r1(Color(255, 224, 72, 72));
+            SolidBrush r2(Color(255, 62, 176, 104));
+            SolidBrush r3(Color(255, 62, 124, 224));
+            g.FillEllipse(&r1, r.X + 0.14f * s, r.Y + 0.18f * s, 0.34f * s, 0.34f * s);
+            g.FillEllipse(&r2, r.X + 0.50f, r.Y + 0.24f * s, 0.34f * s, 0.34f * s);
+            g.FillEllipse(&r3, r.X + 0.32f * s, r.Y + 0.50f * s, 0.34f * s, 0.34f * s);
+            break;
+        }
+        default:
+            L(0.26f, 0.26f, 0.74f, 0.74f);
+            L(0.74f, 0.26f, 0.26f, 0.74f);
+            break;
+    }
+}
+
+}  // namespace
+
+void ViewerApp::PaintCadPrint(Graphics& g) {
+    if (!cadPrintOpen_ || !cad_) return;
+    CadPrintLayout();
+
+    const Color cBg(255, 241, 243, 247);
+    const Color cWhite(255, 255, 255, 255);
+    const Color cBorder(255, 219, 224, 232);
+    const Color cText(255, 38, 54, 70);
+    const Color cMuted(255, 122, 133, 148);
+    const Color cAccent(255, 42, 122, 196);
+    const Color cAccentBg(255, 226, 240, 252);
+    const Color cHover(255, 235, 243, 250);
+    const Color cPressed(255, 216, 234, 249);
+
+    Font fTitle(family_, SF(17.0f), FontStyleBold, UnitPixel);
+    Font fBody(family_, SF(12.8f), FontStyleRegular, UnitPixel);
+    Font fBodyBold(family_, SF(12.8f), FontStyleBold, UnitPixel);
+    Font fSmall(family_, SF(11.2f), FontStyleRegular, UnitPixel);
+
+    // 整窗浅色背景（覆盖主界面）
+    SolidBrush bg(cBg);
+    g.FillRectangle(&bg, 0.0f, 0.0f, (REAL)W_, (REAL)H_);
+
+    // 标题栏
+    SolidBrush headerBg(cWhite);
+    g.FillRectangle(&headerBg, 0.0f, 0.0f, (REAL)W_, (REAL)cadPrintHeaderH_);
+    Text(g, Tr(L"打印图纸"), &fTitle,
+         RectF(SF(18), 0.0f, SF(140), (REAL)cadPrintHeaderH_), cText, 0);
+    if (!doc_.path.empty()) {
+        std::wstring fname = BaseNameOf(doc_.path);
+        Text(g, fname, &fSmall,
+             RectF(SF(112), 0.0f, (REAL)W_ - SF(170), (REAL)cadPrintHeaderH_), cMuted, 0);
+    }
+    {
+        RECT cr = cadPrintBtnRc_[15];
+        RectF crf((REAL)cr.left, (REAL)cr.top, (REAL)(cr.right - cr.left), (REAL)(cr.bottom - cr.top));
+        if (cadPrintHover_ == 15 || cadPrintPress_ == 15)
+            FillRR(g, crf, SF(5), cadPrintPress_ == 15 ? cPressed : cHover);
+        DrawCadPrintIcon(g, 15, RectF(crf.X + crf.Width * 0.25f, crf.Y + crf.Height * 0.25f,
+                                      crf.Width * 0.5f, crf.Height * 0.5f), cMuted);
+    }
+
+    // 工具条
+    g.FillRectangle(&headerBg, 0.0f, (REAL)cadPrintHeaderH_, (REAL)W_, (REAL)cadPrintToolbarH_);
+    Pen linePen(cBorder, 1.0f);
+    g.DrawLine(&linePen, 0.0f, (REAL)(cadPrintHeaderH_ - 1), (REAL)W_, (REAL)(cadPrintHeaderH_ - 1));
+    g.DrawLine(&linePen, 0.0f, (REAL)(cadPrintWsTop_ - 1), (REAL)W_, (REAL)(cadPrintWsTop_ - 1));
+
+    static const wchar_t* kLabels[16] = {
+        L"", L"打印设置", L"份数设置", L"页面设置", L"批量打印", L"确认打印",
+        L"平移", L"缩放", L"框选", L"全图", L"图层", L"线宽", L"线宽设置", L"黑白", L"彩色", L""};
+    for (int id = 1; id <= 14; ++id) {
+        RECT rc = cadPrintBtnRc_[id];
+        if (rc.right <= rc.left) continue;
+        RectF r((REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left), (REAL)(rc.bottom - rc.top));
+        bool active = false;
+        if (id >= 1 && id <= 4) active = (cadPrintPop_ == id - 1);
+        else if (id == 6) active = (cadPrintTool_ == 0);
+        else if (id == 7) active = (cadPrintTool_ == 1);
+        else if (id == 8) active = (cadPrintTool_ == 2);
+        else if (id == 10) active = (cadPrintPop_ == 4);
+        else if (id == 11) active = cadPrintLwOn_;
+        else if (id == 12) active = cadPrintLwPanel_;
+        else if (id == 13) active = cadPrintMono_;
+        else if (id == 14) active = !cadPrintMono_;
+        bool hot = (cadPrintHover_ == id || cadPrintPress_ == id);
+        if (active) {
+            FillRR(g, r, SF(5), cAccentBg);
+            StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(5),
+                     Color(255, 168, 210, 245), 1.0f);
+        } else if (hot) {
+            FillRR(g, r, SF(5), cadPrintPress_ == id ? cPressed : cHover);
+        }
+        Color fg = active ? cAccent : cText;
+        float iconS = SF(17.0f);
+        float iconY = r.Y + (r.Height - iconS) * 0.5f;
+        // 图标 + 文字整体居中
+        const wchar_t* label = Tr(kLabels[id]);
+        SizeF ts = MeasureText(g, label, &fBody);
+        float total = iconS + SF(4.0f) + ts.Width;
+        float startX = r.X + std::max(SF(4.0f), (r.Width - total) * 0.5f);
+        DrawCadPrintIcon(g, id, RectF(startX, iconY, iconS, iconS), fg);
+        Text(g, label, &fBody,
+             RectF(startX + iconS + SF(4.0f), r.Y, r.Width - (startX - r.X) - iconS - SF(6.0f), r.Height),
+             fg, 0, false);
+    }
+
+    // ---- 工作区：白纸预览 ----
+    int wsY = cadPrintWsTop_;
+    int wsH = H_ - cadPrintWsTop_;
+    g.SetClip(RectF(0.0f, (REAL)wsY, (REAL)W_, (REAL)wsH));
+
+    RectF pr((REAL)cadPrintPaperRc_.left, (REAL)cadPrintPaperRc_.top,
+             (REAL)(cadPrintPaperRc_.right - cadPrintPaperRc_.left),
+             (REAL)(cadPrintPaperRc_.bottom - cadPrintPaperRc_.top));
+    if (pr.Width > 2.0f && pr.Height > 2.0f) {
+        // 纸张投影
+        for (int i = 4; i >= 1; --i) {
+            SolidBrush sh(Color((BYTE)(8 + i * 4), 20, 30, 45));
+            g.FillRectangle(&sh, pr.X - i * 1.5f, pr.Y - i * 1.0f + SF(3), pr.Width + i * 3.0f,
+                            pr.Height + i * 3.0f);
+        }
+        SolidBrush paperBg(cWhite);
+        g.FillRectangle(&paperBg, pr);
+        // 纸面内容（矢量；裁在页面内）
+        GraphicsState pageState = g.Save();
+        g.SetClip(pr, CombineModeIntersect);
+        g.TranslateTransform(pr.X, pr.Y);
+        std::set<std::string> hidden;
+        for (const auto& li : cadPrintLayers_)
+            if (!li.visible) hidden.insert(li.key);
+        CadPrintDrawSheet(g, *cad_, pr.Width, pr.Height, hidden, true);
+        g.Restore(pageState);
+
+        // 可打印区域虚线框
+        RectF ar((REAL)cadPrintPrintableRc_.left, (REAL)cadPrintPrintableRc_.top,
+                 (REAL)(cadPrintPrintableRc_.right - cadPrintPrintableRc_.left),
+                 (REAL)(cadPrintPrintableRc_.bottom - cadPrintPrintableRc_.top));
+        Pen dash(Color(255, 148, 157, 170), std::max(1.0f, SF(1.0f)));
+        dash.SetDashStyle(DashStyleDash);
+        if (ar.Width > 4.0f && ar.Height > 4.0f) g.DrawRectangle(&dash, ar);
+        // 页面边框
+        Pen pageBorder(Color(255, 198, 205, 215), 1.0f);
+        g.DrawRectangle(&pageBorder, pr);
+        // 已框选区域提示
+        if (cadPrintClipValid_ && ar.Width > 4.0f && ar.Height > 4.0f) {
+            Pen sPen(cAccent, std::max(1.0f, SF(1.2f)));
+            sPen.SetDashStyle(DashStyleDash);
+            g.DrawRectangle(&sPen, ar);
+            std::wstring tip = Tr(L"已框选打印区域（点击「全图」恢复整图）");
+            SizeF tsz = MeasureText(g, tip, &fSmall);
+            RectF tag(pr.X + SF(8), pr.Y - SF(24), tsz.Width + SF(14), SF(20));
+            if (cadPrintLwPanel_ && cadPrintLwRc_.right > tag.X && tag.Y < cadPrintLwRc_.bottom + SF(6))
+                tag.X = (REAL)cadPrintLwRc_.right + SF(8);
+            if (tag.Y > wsY) {
+                FillRR(g, tag, SF(4), Color(235, 42, 122, 196));
+                Text(g, tip, &fSmall, tag, cWhite, 1, false);
+            }
+        }
+    }
+
+    // 框选中的蓝色选框
+    if (cadPrintDragging_ && cadPrintDragMode_ == 3) {
+        int bx0 = std::min(cadPrintDragStart_.x, cadPrintBoxEnd_.x);
+        int bx1 = std::max(cadPrintDragStart_.x, cadPrintBoxEnd_.x);
+        int by0 = std::min(cadPrintDragStart_.y, cadPrintBoxEnd_.y);
+        int by1 = std::max(cadPrintDragStart_.y, cadPrintBoxEnd_.y);
+        if (bx1 > bx0 && by1 > by0) {
+            SolidBrush sb(Color(40, 42, 122, 196));
+            g.FillRectangle(&sb, (REAL)bx0, (REAL)by0, (REAL)(bx1 - bx0), (REAL)(by1 - by0));
+            Pen bp(cAccent, std::max(1.0f, SF(1.2f)));
+            bp.SetDashStyle(DashStyleDash);
+            g.DrawRectangle(&bp, (REAL)bx0, (REAL)by0, (REAL)(bx1 - bx0), (REAL)(by1 - by0));
+        }
+    }
+
+    // 底部状态提示
+    {
+        static const wchar_t* kPaper[4] = {L"A4", L"A3", L"A5", L"Letter"};
+        int pi = (printPaper_ >= 0 && printPaper_ < 4) ? printPaper_ : 0;
+        wchar_t status[160]{};
+        swprintf_s(status, L"%s %s · %d 份 · %s · 线宽 %.1f× · %s", kPaper[pi],
+                   printOrient_ ? L"横向" : L"纵向", printCopies_, cadPrintMono_ ? L"黑白" : L"彩色",
+                   cadPrintLwScale_, cadPrintClipValid_ ? L"框选区域" : L"全图");
+        Text(g, status, &fSmall,
+             RectF(SF(14), (REAL)(H_ - S(26)), (REAL)(W_ - S(28)), SF(20)), cMuted, 2, false);
+    }
+
+    // 线宽设置浮动面板
+    if (cadPrintLwPanel_ && cadPrintLwRc_.right > cadPrintLwRc_.left) {
+        RectF r((REAL)cadPrintLwRc_.left, (REAL)cadPrintLwRc_.top,
+                (REAL)(cadPrintLwRc_.right - cadPrintLwRc_.left),
+                (REAL)(cadPrintLwRc_.bottom - cadPrintLwRc_.top));
+        for (int i = 3; i >= 1; --i) {
+            Color sc((BYTE)(10 + i * 6), 20, 30, 45);
+            SolidBrush sh(sc);
+            FillRR(g, RectF(r.X - i * 1.2f, r.Y - i * 1.2f + SF(3), r.Width + i * 2.4f,
+                            r.Height + i * 2.4f), SF(7), sc);
+        }
+        FillRR(g, r, SF(7), cWhite);
+        StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(7),
+                 Color(255, 192, 201, 214), 1.0f);
+        Text(g, Tr(L"线宽设置"), &fBodyBold,
+             RectF(r.X + SF(12), r.Y + SF(6), r.Width - SF(44), SF(24)), cText, 0);
+        {
+            RECT cr = cadPrintLwCloseRc_;
+            RectF crf((REAL)cr.left, (REAL)cr.top, (REAL)(cr.right - cr.left), (REAL)(cr.bottom - cr.top));
+            if (cadPrintHover_ == 23) FillRR(g, crf, SF(4), cHover);
+            DrawCadPrintIcon(g, 0, RectF(crf.X + crf.Width * 0.27f, crf.Y + crf.Height * 0.27f,
+                                         crf.Width * 0.46f, crf.Height * 0.46f), cMuted);
+        }
+        Text(g, Tr(L"当前宽度:"), &fBody,
+             RectF(r.X + SF(14), r.Y + SF(43), SF(68), SF(30)), cText, 0, false);
+        auto drawStepBtn = [&](const RECT& brc, const wchar_t* sym, int hid) {
+            RectF b((REAL)brc.left, (REAL)brc.top, (REAL)(brc.right - brc.left), (REAL)(brc.bottom - brc.top));
+            FillRR(g, b, SF(4), cadPrintHover_ == hid ? cAccentBg : Color(255, 245, 247, 250));
+            StrokeRR(g, RectF(b.X + 0.5f, b.Y + 0.5f, b.Width - 1.0f, b.Height - 1.0f), SF(4),
+                     Color(255, 198, 207, 220), 1.0f);
+            Text(g, sym, &fBodyBold, b, cadPrintHover_ == hid ? cAccent : cText, 1, false);
+        };
+        drawStepBtn(cadPrintLwMinusRc_, L"−", 21);
+        drawStepBtn(cadPrintLwPlusRc_, L"+", 22);
+        wchar_t val[32]{};
+        swprintf_s(val, L"%.1f 倍", cadPrintLwScale_);
+        Text(g, val, &fBody,
+             RectF(r.X + SF(54), r.Y + SF(43), r.Width - SF(108), SF(30)), cText, 1, false);
+        Text(g, Tr(L"注：宽度可缩放范围 0.1~4 倍"), &fSmall,
+             RectF(r.X + SF(12), r.Y + SF(86), r.Width - SF(24), SF(20)), cMuted, 0, false);
+    }
+
+    // ---- 弹出设置面板 ----
+    if (cadPrintPop_ >= 0 && cadPrintPopRc_.right > cadPrintPopRc_.left) {
+        RectF r((REAL)cadPrintPopRc_.left, (REAL)cadPrintPopRc_.top,
+                (REAL)(cadPrintPopRc_.right - cadPrintPopRc_.left),
+                (REAL)(cadPrintPopRc_.bottom - cadPrintPopRc_.top));
+        for (int i = 4; i >= 1; --i) {
+            Color sc((BYTE)(8 + i * 4), 20, 30, 45);
+            SolidBrush sh(sc);
+            FillRR(g, RectF(r.X - i * 1.4f, r.Y - i * 1.2f + SF(4), r.Width + i * 2.8f,
+                            r.Height + i * 2.8f), SF(8), sc);
+        }
+        FillRR(g, r, SF(8), cWhite);
+        StrokeRR(g, RectF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.0f, r.Height - 1.0f), SF(8),
+                 Color(255, 196, 205, 218), 1.0f);
+
+        auto drawItemBtn = [&](int idx, const wchar_t* label, bool selected, bool bold) {
+            RECT rc = cadPrintPopItemRc_[idx];
+            if (rc.right <= rc.left) return;
+            RectF br((REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left), (REAL)(rc.bottom - rc.top));
+            bool hot = (cadPrintHover_ == 30 + idx);
+            if (selected) {
+                FillRR(g, br, SF(4), cAccentBg);
+                StrokeRR(g, RectF(br.X + 0.5f, br.Y + 0.5f, br.Width - 1.0f, br.Height - 1.0f), SF(4),
+                         cAccent, 1.0f);
+            } else if (hot) {
+                FillRR(g, br, SF(4), cHover);
+            } else if (!bold) {
+                FillRR(g, br, SF(4), Color(255, 246, 248, 251));
+                StrokeRR(g, RectF(br.X + 0.5f, br.Y + 0.5f, br.Width - 1.0f, br.Height - 1.0f), SF(4),
+                         Color(255, 205, 213, 224), 1.0f);
+            }
+            Text(g, label, bold ? &fBodyBold : &fBody, br, selected ? cAccent : cText, 1, false);
+        };
+
+        if (cadPrintPop_ == 0) {
+            Text(g, Tr(L"打印设置"), &fBodyBold,
+                 RectF(r.X + SF(16), r.Y + SF(8), r.Width - SF(32), SF(24)), cText, 0);
+            std::wstring pn = cadPrintPrinter_.empty() ? L"默认打印机" : cadPrintPrinter_;
+            Text(g, Tr(L"打印机：") + pn, &fBody,
+                 RectF(r.X + SF(16), r.Y + SF(36), r.Width - SF(32), SF(22)), cText, 0, true);
+            static const wchar_t* kPaper[4] = {L"A4", L"A3", L"A5", L"Letter"};
+            int pi = (printPaper_ >= 0 && printPaper_ < 4) ? printPaper_ : 0;
+            wchar_t sub[128]{};
+            swprintf_s(sub, L"%s %s · 页边距：%s", kPaper[pi], printOrient_ ? L"横向" : L"纵向",
+                       printMargin_ == 0 ? L"无" : (printMargin_ == 1 ? L"窄" : (printMargin_ == 2 ? L"标准" : L"宽")));
+            Text(g, sub, &fSmall,
+                 RectF(r.X + SF(16), r.Y + SF(60), r.Width - SF(32), SF(20)), cMuted, 0, false);
+            drawItemBtn(0, Tr(L"选择打印机 / 属性…"), false, true);
+        } else if (cadPrintPop_ == 1) {
+            Text(g, Tr(L"份数设置"), &fBodyBold,
+                 RectF(r.X + SF(16), r.Y + SF(8), r.Width - SF(32), SF(24)), cText, 0);
+            Text(g, Tr(L"打印份数"), &fBody,
+                 RectF(r.X + SF(20), r.Y + SF(38), r.Width - SF(40), SF(18)), cMuted, 0, false);
+            drawItemBtn(0, L"−", false, true);
+            drawItemBtn(1, L"+", false, true);
+            wchar_t val[32]{};
+            swprintf_s(val, L"%d 份", printCopies_);
+            Text(g, val, &fBodyBold,
+                 RectF(r.X + SF(72), r.Y + SF(54), r.Width - SF(144), SF(28)), cText, 1, false);
+            Text(g, Tr(L"范围 1~99 份"), &fSmall,
+                 RectF(r.X + SF(16), r.Y + SF(94), r.Width - SF(32), SF(20)), cMuted, 0, false);
+        } else if (cadPrintPop_ == 2) {
+            static const wchar_t* kPaper[4] = {L"A4", L"A3", L"A5", L"Letter"};
+            static const wchar_t* kMargin[4] = {L"无", L"窄", L"标准", L"宽"};
+            Text(g, Tr(L"页面设置"), &fBodyBold,
+                 RectF(r.X + SF(16), r.Y + SF(8), r.Width - SF(32), SF(24)), cText, 0);
+            Text(g, Tr(L"纸张"), &fSmall,
+                 RectF(r.X + SF(16), r.Y + SF(36), SF(80), SF(18)), cMuted, 0, false);
+            for (int i = 0; i < 4; ++i) drawItemBtn(i, kPaper[i], printPaper_ == i, false);
+            Text(g, Tr(L"方向"), &fSmall,
+                 RectF(r.X + SF(16), r.Y + SF(90), SF(80), SF(18)), cMuted, 0, false);
+            drawItemBtn(4, Tr(L"纵向"), printOrient_ == 0, false);
+            drawItemBtn(5, Tr(L"横向"), printOrient_ == 1, false);
+            Text(g, Tr(L"页边距"), &fSmall,
+                 RectF(r.X + SF(16), r.Y + SF(144), SF(80), SF(18)), cMuted, 0, false);
+            for (int i = 0; i < 4; ++i) drawItemBtn(6 + i, kMargin[i], printMargin_ == i, false);
+        } else if (cadPrintPop_ == 3) {
+            int n = 0;
+            for (const auto& f : files_) {
+                size_t dot = f.path.find_last_of(L'.');
+                if (dot == std::wstring::npos) continue;
+                std::wstring ext = f.path.substr(dot);
+                for (auto& ch : ext) ch = (wchar_t)towlower(ch);
+                if (ext == L".dwg" || ext == L".dxf") ++n;
+            }
+            if (n <= 0) n = 1;
+            Text(g, Tr(L"批量打印"), &fBodyBold,
+                 RectF(r.X + SF(16), r.Y + SF(8), r.Width - SF(32), SF(24)), cText, 0);
+            wchar_t sub[128]{};
+            swprintf_s(sub, Tr(L"将按当前设置打印当前文件夹内 %d 个 CAD 图纸（自动适配每张图纸）。"), n);
+            Text(g, sub, &fSmall,
+                 RectF(r.X + SF(16), r.Y + SF(36), r.Width - SF(32), SF(34)), cMuted, 0, false);
+            drawItemBtn(0, Tr(L"开始批量打印"), false, true);
+        } else if (cadPrintPop_ == 4) {
+            Text(g, Tr(L"图层"), &fBodyBold,
+                 RectF(r.X + SF(16), r.Y + SF(8), r.Width - SF(32), SF(24)), cText, 0);
+            int rows = std::min((int)cadPrintLayers_.size(), cadPrintPopItemCount_);
+            for (int i = 0; i < rows; ++i) {
+                int idx = cadPrintLayerScroll_ + i;
+                if (idx >= (int)cadPrintLayers_.size()) break;
+                RECT rc = cadPrintPopItemRc_[i];
+                RectF rr((REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left), (REAL)(rc.bottom - rc.top));
+                if (cadPrintHover_ == 30 + i) FillRR(g, rr, SF(4), cHover);
+                bool vis = cadPrintLayers_[idx].visible;
+                RectF cb(rr.X + SF(6), rr.Y + (rr.Height - SF(14)) * 0.5f, SF(14), SF(14));
+                FillRR(g, cb, SF(3), vis ? cAccent : cWhite);
+                StrokeRR(g, RectF(cb.X + 0.5f, cb.Y + 0.5f, cb.Width - 1.0f, cb.Height - 1.0f), SF(3),
+                         vis ? cAccent : Color(255, 180, 190, 204), 1.0f);
+                if (vis) {
+                    Pen ck(cWhite, std::max(1.2f, SF(1.4f)));
+                    g.DrawLine(&ck, cb.X + SF(3), cb.Y + SF(7), cb.X + SF(6), cb.Y + SF(10));
+                    g.DrawLine(&ck, cb.X + SF(6), cb.Y + SF(10), cb.X + SF(11), cb.Y + SF(4));
+                }
+                Text(g, cadPrintLayers_[idx].name, &fBody,
+                     RectF(cb.X + cb.Width + SF(8), rr.Y, rr.Width - cb.Width - SF(18), rr.Height),
+                     cText, 0, true);
+            }
+            if ((int)cadPrintLayers_.size() > rows) {
+                Text(g, Tr(L"滚轮查看更多图层"), &fSmall,
+                     RectF(r.X + SF(12), r.Y + r.Height - SF(18), r.Width - SF(24), SF(16)), cMuted, 1, false);
+            }
+        }
+    }
+
+    g.ResetClip();
 }

@@ -1888,6 +1888,54 @@ void ViewerApp::OnMouseMove(int x, int y) {
         tracking_ = true;
     }
 
+    if (cadPrintOpen_) {  // CAD「打印图纸」窗口
+        int hv = CadPrintHitTest(x, y);
+        if (hv != cadPrintHover_) {
+            cadPrintHover_ = hv;
+            Invalidate();
+        }
+        if (cadPrintDragging_) {
+            if (cadPrintDragMode_ == 1) {
+                cadPrintPanX_ += (float)(x - cadPrintDragLast_.x);
+                cadPrintPanY_ += (float)(y - cadPrintDragLast_.y);
+                cadPrintDragLast_ = {x, y};
+                Invalidate();
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return;
+            }
+            if (cadPrintDragMode_ == 2) {
+                float factor = std::pow(1.01f, (float)(cadPrintDragStart_.y - y));
+                float target = std::max(0.25f, std::min(8.0f, cadPrintDragZoom0_ * factor));
+                float ratio = target / std::max(0.01f, cadPrintViewZoom_);
+                if (std::fabs(ratio - 1.0f) > 1e-4f) CadPrintZoomAt(cadPrintDragStart_.x, cadPrintDragStart_.y, ratio);
+                SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+                return;
+            }
+            if (cadPrintDragMode_ == 3) {
+                cadPrintBoxEnd_ = {x, y};
+                Invalidate();
+                SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+                return;
+            }
+        }
+        POINT p{x, y};
+        if (hv) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return;
+        }
+        if (cadPrintPop_ >= 0 && PtInRect(&cadPrintPopRc_, p)) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return;
+        }
+        if (y < cadPrintWsTop_) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return;
+        }
+        if (cadPrintTool_ == 1 || cadPrintTool_ == 2) SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+        else SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return;
+    }
+
     if (printOpen_) {  // 打印预览里只认自己的按钮
         int hv = PrintHitTest(x, y);
         if (hv != printHover_) {
@@ -2108,6 +2156,14 @@ void ViewerApp::OnMouseLeave() {
         }
         return;
     }
+    if (cadPrintOpen_) {
+        if (!cadPrintDragging_ && (cadPrintHover_ != 0 || cadPrintPress_ != 0)) {
+            cadPrintHover_ = 0;
+            cadPrintPress_ = 0;
+            Invalidate();
+        }
+        return;
+    }
     if (printOpen_) {
         if (printHover_ != 0 || printPress_ != 0) {
             printHover_ = 0;
@@ -2135,6 +2191,43 @@ void ViewerApp::OnMouseLeave() {
 
 void ViewerApp::OnLButtonDown(int x, int y) {
     POINT p{x, y};
+    if (cadPrintOpen_) {
+        int hv = CadPrintHitTest(x, y);
+        if (cadPrintPop_ >= 0) {
+            if (hv >= 30 || PtInRect(&cadPrintPopRc_, p)) {
+                if (hv) {
+                    cadPrintPress_ = hv;
+                    Invalidate();
+                }
+                return;
+            }
+            if (!(hv >= 1 && hv <= 15)) {  // 点弹窗、工具条之外：收起弹窗
+                cadPrintPop_ = -1;
+                cadPrintHover_ = 0;
+                cadPrintPress_ = 0;
+                Invalidate();
+                return;
+            }
+        }
+        if (hv) {
+            cadPrintPress_ = hv;
+            Invalidate();
+            return;
+        }
+        if (cadPrintLwPanel_ && PtInRect(&cadPrintLwRc_, p)) return;
+        if (y < cadPrintWsTop_) return;  // 标题栏空白区
+        // 画布区域：按当前工具开始平移 / 缩放 / 框选
+        cadPrintPress_ = 0;
+        cadPrintDragging_ = true;
+        cadPrintDragStart_ = {x, y};
+        cadPrintDragLast_ = {x, y};
+        cadPrintBoxEnd_ = {x, y};
+        cadPrintDragMode_ = (cadPrintTool_ == 0) ? 1 : (cadPrintTool_ == 1 ? 2 : 3);
+        cadPrintDragZoom0_ = cadPrintViewZoom_;
+        SetCapture(hwnd_);
+        Invalidate();
+        return;
+    }
     if (printOpen_) {
         int hv = PrintHitTest(x, y);
         if (printDrop_ >= 0 && hv == 0) {  // 点下拉外面：收起菜单
@@ -2294,6 +2387,42 @@ void ViewerApp::OnLButtonDown(int x, int y) {
 }
 
 void ViewerApp::OnLButtonUp(int x, int y) {
+    if (cadPrintOpen_) {
+        if (cadPrintDragging_) {
+            int mode = cadPrintDragMode_;
+            cadPrintDragging_ = false;
+            cadPrintDragMode_ = 0;
+            if (GetCapture() == hwnd_) ReleaseCapture();
+            if (mode == 3) {
+                int dx = abs(cadPrintBoxEnd_.x - cadPrintDragStart_.x);
+                int dy = abs(cadPrintBoxEnd_.y - cadPrintDragStart_.y);
+                if (dx >= S(6) && dy >= S(6)) {
+                    double wx1 = 0, wy1 = 0, wx2 = 0, wy2 = 0;
+                    CadPrintScreenToWorld(cadPrintDragStart_.x, cadPrintDragStart_.y, wx1, wy1);
+                    CadPrintScreenToWorld(cadPrintBoxEnd_.x, cadPrintBoxEnd_.y, wx2, wy2);
+                    double x0 = std::min(wx1, wx2), x1 = std::max(wx1, wx2);
+                    double y0 = std::min(wy1, wy2), y1 = std::max(wy1, wy2);
+                    if (x1 - x0 > 1e-12 && y1 - y0 > 1e-12) {
+                        cadPrintClipValid_ = true;
+                        cadPrintClipX0_ = x0;
+                        cadPrintClipY0_ = y0;
+                        cadPrintClipX1_ = x1;
+                        cadPrintClipY1_ = y1;
+                        cadPrintTool_ = 0;       // 框选后回到平移
+                        cadPrintViewZoom_ = 1.0f;
+                        cadPrintPanX_ = cadPrintPanY_ = 0.0f;
+                    }
+                }
+            }
+            Invalidate();
+            return;
+        }
+        int fire = cadPrintPress_;
+        cadPrintPress_ = 0;
+        if (fire != 0 && CadPrintHitTest(x, y) == fire) CadPrintClick(fire);
+        else Invalidate();
+        return;
+    }
     if (aboutOpen_) {
         int id = AboutHitTest(x, y);
         int fire = aboutPress_;
@@ -2368,6 +2497,7 @@ void ViewerApp::OnLButtonUp(int x, int y) {
 }
 
 void ViewerApp::OnDblClick(int x, int y) {
+    if (cadPrintOpen_) return;
     if (printOpen_) return;
     if (setOpen_) return;
     if (aboutOpen_) return;
@@ -2402,6 +2532,14 @@ void ViewerApp::OnDblClick(int x, int y) {
 }
 
 void ViewerApp::OnRButtonDown(int x, int y) {
+    if (cadPrintOpen_) {
+        if (cadPrintPop_ >= 0) {
+            cadPrintPop_ = -1;
+            cadPrintHover_ = 0;
+            Invalidate();
+        }
+        return;
+    }
     if (printOpen_ || setOpen_ || aboutOpen_) return;
     POINT p{x, y};
     // 底栏「文件夹」按钮：右键 = 在资源管理器里定位当前文件
@@ -2421,6 +2559,25 @@ void ViewerApp::OnRButtonDown(int x, int y) {
 }
 
 void ViewerApp::OnWheel(int x, int y, int delta) {
+    if (cadPrintOpen_) {
+        if (cadPrintPop_ == 4) {
+            POINT p{x, y};
+            if (PtInRect(&cadPrintPopRc_, p)) {
+                int n = (int)cadPrintLayers_.size();
+                int rows = std::max(1, cadPrintPopItemCount_);
+                int maxScroll = std::max(0, n - rows);
+                cadPrintLayerScroll_ = std::max(0, std::min(maxScroll,
+                    cadPrintLayerScroll_ - (delta > 0 ? 2 : -2)));
+                Invalidate();
+                return;
+            }
+        }
+        if (y >= cadPrintWsTop_) {
+            CadPrintZoomAt(x, y, delta > 0 ? 1.12f : (1.0f / 1.12f));
+            return;
+        }
+        return;
+    }
     if (printOpen_) {  // 预览里滚轮翻页
         if (printPages_ > 1) PrintPreviewGo(delta > 0 ? -1 : 1);
         return;
@@ -2472,6 +2629,25 @@ void ViewerApp::OnWheel(int x, int y, int delta) {
 }
 
 void ViewerApp::OnKeyDown(WPARAM vk, bool ctrl) {
+    if (cadPrintOpen_) {
+        if (vk == VK_ESCAPE) {
+            if (cadPrintPop_ >= 0) {
+                cadPrintPop_ = -1;
+                cadPrintHover_ = 0;
+                Invalidate();
+            } else {
+                CadPrintClose();
+            }
+        } else if ((vk == 'P' && ctrl) || vk == VK_RETURN) {
+            CadPrintConfirm();
+        } else if (vk == VK_DELETE) {  // 清除框选
+            cadPrintClipValid_ = false;
+            cadPrintDragMode_ = 0;
+            cadPrintDragging_ = false;
+            Invalidate();
+        }
+        return;
+    }
     if (printOpen_) {
         if (vk == VK_ESCAPE) {
             if (printDrop_ >= 0) {  // 先收起下拉，再按一次才关预览
@@ -3192,8 +3368,664 @@ void ViewerApp::PrintSetSetting(int opt, int val) {
     Invalidate();
 }
 
+void ViewerApp::CadPrintRebuildLayers() {
+    cadPrintLayers_.clear();
+    cadPrintLayerScroll_ = 0;
+    if (cad_) CadSceneLayers(*cad_, cadPrintLayers_);
+}
+
+void ViewerApp::CadPrintOpen() {
+    if (!cad_) return;
+    cadPrintOpen_ = true;
+    printOpen_ = false;
+    cadPrintTool_ = 0;              // 默认平移
+    cadPrintPop_ = -1;
+    cadPrintLwPanel_ = true;        // 默认展开「线宽设置」
+    cadPrintLwOn_ = true;
+    cadPrintMono_ = false;
+    cadPrintLwScale_ = 1.0f;
+    cadPrintClipValid_ = false;
+    cadPrintViewZoom_ = 1.0f;
+    cadPrintPanX_ = 0.0f;
+    cadPrintPanY_ = 0.0f;
+    cadPrintDragging_ = false;
+    cadPrintDragMode_ = 0;
+    cadPrintHover_ = 0;
+    cadPrintPress_ = 0;
+    // CAD 图纸默认横向、A4、标准页边距、1 份（可在工具栏里改）
+    printOrient_ = 1;
+    printPaper_ = 0;
+    printMargin_ = 2;
+    printCopies_ = 1;
+    if (cadPrintPrinter_.empty()) {
+        PRINTDLGW q{};
+        if (OpenPrinterDC(hwnd_, false, q, printPaper_, printOrient_)) {
+            if (q.hDevNames) {
+                DEVNAMES* dn = (DEVNAMES*)GlobalLock(q.hDevNames);
+                if (dn) {
+                    const wchar_t* names = (const wchar_t*)dn;
+                    const wchar_t* dev = names + dn->wDeviceOffset;
+                    if (dev && *dev) cadPrintPrinter_ = dev;
+                    GlobalUnlock(q.hDevNames);
+                }
+            }
+            if (cadPrintDevMode_.empty() && q.hDevMode) {
+                DEVMODEW* dm = (DEVMODEW*)GlobalLock(q.hDevMode);
+                if (dm) {
+                    size_t sz = (size_t)dm->dmSize + dm->dmDriverExtra;
+                    if (sz >= sizeof(DEVMODEW)) {
+                        cadPrintDevMode_.assign((const BYTE*)dm, (const BYTE*)dm + sz);
+                    }
+                    GlobalUnlock(q.hDevMode);
+                }
+            }
+            ClosePrinterDC(q);
+        }
+    }
+    if (cadPrintPrinter_.empty()) cadPrintPrinter_ = L"默认打印机";
+    CadPrintRebuildLayers();
+    CadPrintLayout();
+    Invalidate();
+}
+
+void ViewerApp::CadPrintClose() {
+    cadPrintOpen_ = false;
+    cadPrintPop_ = -1;
+    cadPrintDragging_ = false;
+    cadPrintDragMode_ = 0;
+    cadPrintHover_ = 0;
+    cadPrintPress_ = 0;
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    Invalidate();
+}
+
+void ViewerApp::CadPrintLayout() {
+    cadPrintHeaderH_ = S(38);
+    cadPrintToolbarH_ = S(46);
+    cadPrintWsTop_ = cadPrintHeaderH_ + cadPrintToolbarH_;
+    for (auto& r : cadPrintBtnRc_) SetRectEmpty(&r);
+    SetRectEmpty(&cadPrintLwRc_);
+    SetRectEmpty(&cadPrintLwMinusRc_);
+    SetRectEmpty(&cadPrintLwPlusRc_);
+    SetRectEmpty(&cadPrintLwCloseRc_);
+    SetRectEmpty(&cadPrintPopRc_);
+    cadPrintPopItemCount_ = 0;
+    for (auto& r : cadPrintPopItemRc_) SetRectEmpty(&r);
+
+    // 顶部工具条：左侧 5 个操作 + 右侧 9 个显示工具 + 关闭
+    static const int leftIds[5] = {1, 2, 3, 4, 5};
+    static const int leftW[5] = {92, 92, 92, 92, 102};
+    int y0 = cadPrintHeaderH_ + S(4);
+    int hh = S(38);
+    int x = S(12);
+    for (int i = 0; i < 5; ++i) {
+        int w = S(leftW[i]);
+        cadPrintBtnRc_[leftIds[i]] = {x, y0, x + w, y0 + hh};
+        x += w + S(4);
+    }
+    static const int rightIds[9] = {6, 7, 8, 9, 10, 11, 12, 13, 14};
+    static const int rightW[9] = {64, 64, 64, 64, 64, 64, 94, 64, 64};
+    int totalRight = 0;
+    for (int i = 0; i < 9; ++i) totalRight += S(rightW[i]) + (i ? S(2) : 0);
+    int rx = W_ - S(12) - totalRight;
+    if (rx < x + S(10)) rx = x + S(10);  // 窄窗口尽量不重叠
+    x = rx;
+    for (int i = 0; i < 9; ++i) {
+        int w = S(rightW[i]);
+        cadPrintBtnRc_[rightIds[i]] = {x, y0, x + w, y0 + hh};
+        x += w + S(2);
+    }
+    cadPrintBtnRc_[15] = {W_ - S(42), S(5), W_ - S(10), S(33)};
+
+    // 线宽设置浮动面板
+    if (cadPrintLwPanel_) {
+        int px = S(14), py = cadPrintWsTop_ + S(12), pw = S(196), ph = S(116);
+        cadPrintLwRc_ = {px, py, px + pw, py + ph};
+        cadPrintLwCloseRc_ = {px + pw - S(30), py + S(6), px + pw - S(8), py + S(28)};
+        int by = py + S(44), bs = S(28);
+        cadPrintLwMinusRc_ = {px + S(16), by, px + S(16) + bs, by + bs};
+        cadPrintLwPlusRc_ = {px + pw - S(16) - bs, by, px + pw - S(16), by + bs};
+    }
+
+    // 弹出面板
+    if (cadPrintPop_ >= 0) {
+        int pw = S(300), ph = S(132), px = S(12), py = cadPrintWsTop_ + S(4);
+        switch (cadPrintPop_) {
+            case 0: pw = S(320); ph = S(128); px = cadPrintBtnRc_[1].left; break;
+            case 1: pw = S(248); ph = S(128); px = cadPrintBtnRc_[2].left; break;
+            case 2: pw = S(322); ph = S(224); px = cadPrintBtnRc_[3].left; break;
+            case 3: pw = S(320); ph = S(132); px = cadPrintBtnRc_[4].left; break;
+            case 4: pw = S(248); px = cadPrintBtnRc_[10].left; break;
+            default: break;
+        }
+        if (px + pw > W_ - S(8)) px = W_ - S(8) - pw;
+        if (px < S(8)) px = S(8);
+        if (cadPrintPop_ == 4) {
+            int n = (int)cadPrintLayers_.size();
+            int rows = std::min(n, 10);
+            int maxRows = (H_ - py - S(62)) / std::max(1, S(28));
+            if (maxRows < 1) maxRows = 1;
+            if (rows > maxRows) rows = maxRows;
+            if (rows < 1) rows = 1;
+            cadPrintPopItemCount_ = rows;
+            ph = S(44) + rows * S(28) + S(18);
+            cadPrintPopRc_ = {px, py, px + pw, py + ph};
+            for (int i = 0; i < rows; ++i) {
+                int iy = py + S(42) + i * S(28);
+                cadPrintPopItemRc_[i] = {px + S(8), iy, px + pw - S(8), iy + S(28)};
+            }
+        } else {
+            if (py + ph > H_ - S(8)) py = std::max(cadPrintWsTop_ + S(2), H_ - S(8) - ph);
+            cadPrintPopRc_ = {px, py, px + pw, py + ph};
+            if (cadPrintPop_ == 0) {
+                cadPrintPopItemCount_ = 1;
+                cadPrintPopItemRc_[0] = {px + S(16), py + ph - S(44), px + pw - S(16), py + ph - S(12)};
+            } else if (cadPrintPop_ == 1) {
+                cadPrintPopItemCount_ = 2;
+                cadPrintPopItemRc_[0] = {px + S(20), py + S(54), px + S(48), py + S(82)};
+                cadPrintPopItemRc_[1] = {px + pw - S(48), py + S(54), px + pw - S(20), py + S(82)};
+            } else if (cadPrintPop_ == 2) {
+                cadPrintPopItemCount_ = 10;
+                // 纸张 4 项
+                int cw = (pw - S(32) - S(18)) / 4;
+                for (int i = 0; i < 4; ++i) {
+                    int ix = px + S(16) + i * (cw + S(6));
+                    cadPrintPopItemRc_[i] = {ix, py + S(56), ix + cw, py + S(86)};
+                }
+                // 方向 2 项
+                cw = S(86);
+                for (int i = 0; i < 2; ++i) {
+                    int ix = px + S(16) + i * (cw + S(8));
+                    cadPrintPopItemRc_[4 + i] = {ix, py + S(110), ix + cw, py + S(140)};
+                }
+                // 页边距 4 项
+                cw = (pw - S(32) - S(18)) / 4;
+                for (int i = 0; i < 4; ++i) {
+                    int ix = px + S(16) + i * (cw + S(6));
+                    cadPrintPopItemRc_[6 + i] = {ix, py + S(164), ix + cw, py + S(194)};
+                }
+            } else if (cadPrintPop_ == 3) {
+                cadPrintPopItemCount_ = 1;
+                cadPrintPopItemRc_[0] = {px + S(16), py + ph - S(46), px + pw - S(16), py + ph - S(12)};
+            }
+        }
+    }
+
+    // 纸面预览位置：把整张纸按窗口大小适配，再叠加预览平移/缩放
+    int wsX = 0, wsY = cadPrintWsTop_, wsW = W_, wsH = H_ - cadPrintWsTop_;
+    float wmm = 210.0f, hmm = 297.0f;
+    PrintPaperMm(&wmm, &hmm);
+    float availW = std::max(80.0f, (float)wsW - (float)S(64));
+    float availH = std::max(80.0f, (float)wsH - (float)S(64));
+    float k = std::min(availW / std::max(1.0f, wmm), availH / std::max(1.0f, hmm));
+    float bw = wmm * k, bh = hmm * k;
+    float z = std::max(0.25f, std::min(8.0f, cadPrintViewZoom_));
+    float pw = bw * z, ph = bh * z;
+    float cx = (float)wsX + (float)wsW * 0.5f + cadPrintPanX_;
+    float cy = (float)wsY + (float)wsH * 0.5f + cadPrintPanY_;
+    cadPrintPaperRc_ = {(LONG)lround(cx - pw * 0.5f), (LONG)lround(cy - ph * 0.5f),
+                        (LONG)lround(cx + pw * 0.5f), (LONG)lround(cy + ph * 0.5f)};
+    static const float kCadMargin[4] = {0.0f, 5.0f, 12.0f, 20.0f};
+    int mi = (printMargin_ >= 0 && printMargin_ < 4) ? printMargin_ : 2;
+    float mx = pw * kCadMargin[mi] / std::max(1.0f, wmm);
+    float my = ph * kCadMargin[mi] / std::max(1.0f, hmm);
+    cadPrintPrintableRc_ = {cadPrintPaperRc_.left + (LONG)lround(mx),
+                            cadPrintPaperRc_.top + (LONG)lround(my),
+                            cadPrintPaperRc_.right - (LONG)lround(mx),
+                            cadPrintPaperRc_.bottom - (LONG)lround(my)};
+}
+
+int ViewerApp::CadPrintHitTest(int x, int y) {
+    if (!cadPrintOpen_) return 0;
+    CadPrintLayout();
+    POINT p{x, y};
+    for (int id = 1; id <= 15; ++id) {
+        if (PtInRect(&cadPrintBtnRc_[id], p)) return id;
+    }
+    if (cadPrintLwPanel_ && cadPrintLwRc_.right > cadPrintLwRc_.left) {
+        if (PtInRect(&cadPrintLwMinusRc_, p)) return 21;
+        if (PtInRect(&cadPrintLwPlusRc_, p)) return 22;
+        if (PtInRect(&cadPrintLwCloseRc_, p)) return 23;
+    }
+    if (cadPrintPop_ >= 0) {
+        for (int i = 0; i < cadPrintPopItemCount_ && i < 16; ++i) {
+            if (cadPrintPopItemRc_[i].right > cadPrintPopItemRc_[i].left &&
+                PtInRect(&cadPrintPopItemRc_[i], p))
+                return 30 + i;
+        }
+    }
+    return 0;
+}
+
+void ViewerApp::CadPrintClick(int id) {
+    if (!cadPrintOpen_) return;
+    if (id == 15) {  // 关闭
+        CadPrintClose();
+        return;
+    }
+    if (id >= 1 && id <= 4) {
+        cadPrintPop_ = (cadPrintPop_ == id - 1) ? -1 : (id - 1);
+        if (cadPrintPop_ == 4) cadPrintLayerScroll_ = 0;
+        cadPrintHover_ = id;
+        Invalidate();
+        return;
+    }
+    if (id == 5) {  // 确认打印
+        CadPrintConfirm();
+        return;
+    }
+    if (id >= 6 && id <= 14) {
+        cadPrintPop_ = -1;
+        switch (id) {
+            case 6: cadPrintTool_ = 0; break;                  // 平移
+            case 7: cadPrintTool_ = 1; break;                  // 缩放
+            case 8: cadPrintTool_ = 2; break;                  // 框选
+            case 9:                                           // 全图：清除框选并复位预览
+                cadPrintClipValid_ = false;
+                cadPrintViewZoom_ = 1.0f;
+                cadPrintPanX_ = cadPrintPanY_ = 0.0f;
+                cadPrintTool_ = 0;
+                break;
+            case 10: cadPrintPop_ = 4; cadPrintLayerScroll_ = 0; break;  // 图层
+            case 11: cadPrintLwOn_ = !cadPrintLwOn_; break;    // 线宽
+            case 12: cadPrintLwPanel_ = !cadPrintLwPanel_; break;  // 线宽设置
+            case 13: cadPrintMono_ = true; break;              // 黑白
+            case 14: cadPrintMono_ = false; break;             // 彩色
+            default: break;
+        }
+        cadPrintHover_ = id;
+        Invalidate();
+        return;
+    }
+    if (id == 21) {  // 线宽 -
+        cadPrintLwScale_ = std::max(0.1f, (float)((int)lround(cadPrintLwScale_ * 10.0f) - 1) / 10.0f);
+        Invalidate();
+        return;
+    }
+    if (id == 22) {  // 线宽 +
+        cadPrintLwScale_ = std::min(4.0f, (float)((int)lround(cadPrintLwScale_ * 10.0f) + 1) / 10.0f);
+        Invalidate();
+        return;
+    }
+    if (id == 23) {  // 关闭线宽设置面板
+        cadPrintLwPanel_ = false;
+        cadPrintHover_ = 0;
+        Invalidate();
+        return;
+    }
+    if (id >= 30 && id < 46) {
+        int item = id - 30;
+        switch (cadPrintPop_) {
+            case 0:  // 打印设置：选择打印机 / 属性
+                if (item == 0) CadPrintChoosePrinter();
+                break;
+            case 1:  // 份数
+                if (item == 0) printCopies_ = std::max(1, printCopies_ - 1);
+                else if (item == 1) printCopies_ = std::min(99, printCopies_ + 1);
+                break;
+            case 2:  // 页面设置
+                if (item >= 0 && item <= 3) printPaper_ = item;
+                else if (item == 4) printOrient_ = 0;
+                else if (item == 5) printOrient_ = 1;
+                else if (item >= 6 && item <= 9) printMargin_ = item - 6;
+                CadPrintLayout();
+                break;
+            case 3:  // 批量打印
+                if (item == 0) {
+                    cadPrintPop_ = -1;
+                    CadPrintBatch();
+                    return;
+                }
+                break;
+            case 4: {  // 图层可见性
+                int idx = cadPrintLayerScroll_ + item;
+                if (idx >= 0 && idx < (int)cadPrintLayers_.size()) {
+                    cadPrintLayers_[idx].visible = !cadPrintLayers_[idx].visible;
+                }
+                break;
+            }
+            default: break;
+        }
+        Invalidate();
+    }
+}
+
+bool ViewerApp::CadPrintRegion(double* x0, double* y0, double* x1, double* y1) const {
+    if (cadPrintClipValid_) {
+        if (x0) *x0 = std::min(cadPrintClipX0_, cadPrintClipX1_);
+        if (x1) *x1 = std::max(cadPrintClipX0_, cadPrintClipX1_);
+        if (y0) *y0 = std::min(cadPrintClipY0_, cadPrintClipY1_);
+        if (y1) *y1 = std::max(cadPrintClipY0_, cadPrintClipY1_);
+        return true;
+    }
+    if (!cad_) return false;
+    CadSceneBounds(*cad_, x0, y0, x1, y1);
+    return true;
+}
+
+void ViewerApp::CadPrintScreenToWorld(int x, int y, double& wx, double& wy) const {
+    wx = 0;
+    wy = 0;
+    if (!cadPrintClipValid_ && !cad_) return;
+    double rx0 = 0, ry0 = 0, rx1 = 1, ry1 = 1;
+    if (!CadPrintRegion(&rx0, &ry0, &rx1, &ry1)) return;
+    double rw = std::max(1e-9, rx1 - rx0), rh = std::max(1e-9, ry1 - ry0);
+    RECT pr = cadPrintPrintableRc_;
+    double pw = std::max(1.0, (double)(pr.right - pr.left));
+    double ph = std::max(1.0, (double)(pr.bottom - pr.top));
+    double s = std::min(pw / rw, ph / rh);
+    double pcx = ((double)pr.left + (double)pr.right) * 0.5;
+    double pcy = ((double)pr.top + (double)pr.bottom) * 0.5;
+    double rcx = (rx0 + rx1) * 0.5, rcy = (ry0 + ry1) * 0.5;
+    wx = rcx + ((double)x - pcx) / s;
+    wy = rcy - ((double)y - pcy) / s;
+}
+
+void ViewerApp::CadPrintZoomAt(int x, int y, float factor) {
+    if (factor <= 0) return;
+    float nz = std::max(0.25f, std::min(8.0f, cadPrintViewZoom_ * factor));
+    float actual = nz / std::max(0.01f, cadPrintViewZoom_);
+    float cx = (float)W_ * 0.5f;
+    float cy = (float)cadPrintWsTop_ + (float)(H_ - cadPrintWsTop_) * 0.5f;
+    float mx = (float)x - cx;
+    float my = (float)y - cy;
+    cadPrintPanX_ = mx - (mx - cadPrintPanX_) * actual;
+    cadPrintPanY_ = my - (my - cadPrintPanY_) * actual;
+    cadPrintViewZoom_ = nz;
+    Invalidate();
+}
+
+void ViewerApp::CadPrintDrawSheet(Gdiplus::Graphics& g, const CadScene& scene, float pageW,
+                                  float pageH, const std::set<std::string>& hidden, bool useClip) {
+    if (pageW <= 1.0f || pageH <= 1.0f) return;
+    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
+    g.FillRectangle(&white, 0.0f, 0.0f, pageW, pageH);
+    float wmm = 210.0f, hmm = 297.0f;
+    PrintPaperMm(&wmm, &hmm);
+    static const float kCadMargin[4] = {0.0f, 5.0f, 12.0f, 20.0f};
+    int mi = (printMargin_ >= 0 && printMargin_ < 4) ? printMargin_ : 2;
+    float mx = pageW * kCadMargin[mi] / std::max(1.0f, wmm);
+    float my = pageH * kCadMargin[mi] / std::max(1.0f, hmm);
+    float ax = mx, ay = my, aw = pageW - 2.0f * mx, ah = pageH - 2.0f * my;
+    if (aw < 10.0f || ah < 10.0f) {
+        ax = pageW * 0.03f;
+        ay = pageH * 0.03f;
+        aw = pageW - 2.0f * ax;
+        ah = pageH - 2.0f * ay;
+    }
+    double rx0 = 0, ry0 = 0, rx1 = 1, ry1 = 1;
+    if (useClip && cadPrintClipValid_) {
+        rx0 = std::min(cadPrintClipX0_, cadPrintClipX1_);
+        rx1 = std::max(cadPrintClipX0_, cadPrintClipX1_);
+        ry0 = std::min(cadPrintClipY0_, cadPrintClipY1_);
+        ry1 = std::max(cadPrintClipY0_, cadPrintClipY1_);
+    } else {
+        CadSceneBounds(scene, &rx0, &ry0, &rx1, &ry1);
+    }
+    double rw = rx1 - rx0, rh = ry1 - ry0;
+    if (rw < 1e-9) rw = 1.0;
+    if (rh < 1e-9) rh = 1.0;
+    double s = std::min((double)aw / rw, (double)ah / rh);
+    if (s <= 0) return;
+    double rcx = (rx0 + rx1) * 0.5, rcy = (ry0 + ry1) * 0.5;
+    double scx = 0, scy = 0, sceneScale = 1.0;
+    int bw = 0, bh = 0;
+    CadSceneInfo(scene, &scx, &scy, &sceneScale, &bw, &bh);
+    if (sceneScale < 1e-12) sceneScale = 1.0;
+    float zoom = (float)(s / sceneScale);
+    if (zoom <= 0.0f) return;
+    CadPrintOptions opt;
+    opt.whitePaper = true;
+    opt.monochrome = cadPrintMono_;
+    opt.useLineWeight = cadPrintLwOn_;
+    opt.lineWeightScale = cadPrintLwScale_;
+    // 基准线宽 0.28mm（按纸张物理宽度换算成当前输出像素），线宽缩放范围 0.1~4 倍
+    opt.baseLinePx = std::max(0.7f, pageW * (0.28f / std::max(1.0f, wmm)));
+    opt.hiddenLayers = &hidden;
+    Gdiplus::GraphicsState gs = g.Save();
+    g.SetClip(Gdiplus::RectF(ax, ay, aw, ah), Gdiplus::CombineModeIntersect);
+    double tx = ((double)ax + (double)aw * 0.5) + s * (scx - rcx);
+    double ty = ((double)ay + (double)ah * 0.5) - s * (scy - rcy);
+    g.TranslateTransform((Gdiplus::REAL)tx, (Gdiplus::REAL)ty);
+    PaintCadScenePrint(g, scene, zoom, opt);
+    g.Restore(gs);
+}
+
+void ViewerApp::CadPrintChoosePrinter() {
+    if (!cadPrintOpen_) return;
+    PRINTDLGW pd{};
+    pd.lStructSize = sizeof(pd);
+    pd.hwndOwner = hwnd_;
+    pd.nCopies = 1;
+    pd.Flags = PD_RETURNDC | PD_ALLPAGES | PD_NOSELECTION | PD_NOPAGENUMS;
+    if (PrintDlgW(&pd) == FALSE || !pd.hDC) {
+        if (pd.hDevMode) GlobalFree(pd.hDevMode);
+        if (pd.hDevNames) GlobalFree(pd.hDevNames);
+        Invalidate();
+        return;
+    }
+    std::wstring dev;
+    if (pd.hDevNames) {
+        DEVNAMES* dn = (DEVNAMES*)GlobalLock(pd.hDevNames);
+        if (dn) {
+            const wchar_t* names = (const wchar_t*)dn;
+            const wchar_t* d = names + dn->wDeviceOffset;
+            if (d && *d) dev = d;
+            GlobalUnlock(pd.hDevNames);
+        }
+    }
+    if (pd.hDevMode) {
+        DEVMODEW* dm = (DEVMODEW*)GlobalLock(pd.hDevMode);
+        if (dm) {
+            size_t sz = (size_t)dm->dmSize + dm->dmDriverExtra;
+            if (sz >= sizeof(DEVMODEW)) {
+                cadPrintDevMode_.assign((const BYTE*)dm, (const BYTE*)dm + sz);
+            }
+            if (dev.empty() && dm->dmDeviceName[0]) dev = dm->dmDeviceName;
+            GlobalUnlock(pd.hDevMode);
+        }
+    }
+    if (!dev.empty()) cadPrintPrinter_ = dev;
+    ClosePrinterDC(pd);
+    Invalidate();
+}
+
+bool ViewerApp::CadPrintGetPrinterDC(PRINTDLGW& pd, HDC& hdc, bool& fromPd) {
+    hdc = nullptr;
+    fromPd = false;
+    pd = PRINTDLGW{};
+    if (!cadPrintPrinter_.empty() && !cadPrintDevMode_.empty() &&
+        cadPrintDevMode_.size() >= sizeof(DEVMODEW)) {
+        std::vector<BYTE> dmBytes = cadPrintDevMode_;
+        DEVMODEW* dm = (DEVMODEW*)dmBytes.data();
+        dm->dmFields |= DM_ORIENTATION | DM_PAPERSIZE | DM_COPIES;
+        dm->dmOrientation = printOrient_ ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
+        dm->dmPaperSize = PaperToDevMode(printPaper_);
+        dm->dmFields &= ~(DM_PAPERLENGTH | DM_PAPERWIDTH);
+        dm->dmCopies = 1;  // 份数由应用逐份出页，避免驱动重复乘份数
+        hdc = CreateDCW(L"WINSPOOL", cadPrintPrinter_.c_str(), nullptr, dm);
+        if (hdc) return true;
+    }
+    if (!OpenPrinterDC(hwnd_, true, pd, printPaper_, printOrient_)) return false;
+    hdc = pd.hDC;
+    fromPd = true;
+    return hdc != nullptr;
+}
+
+void ViewerApp::CadPrintConfirm() {
+    if (!cad_ || !cadPrintOpen_) return;
+    PRINTDLGW pd{};
+    HDC hdc = nullptr;
+    bool fromPd = false;
+    if (!CadPrintGetPrinterDC(pd, hdc, fromPd)) return;  // 取消
+    auto closeDc = [&]() {
+        if (fromPd) ClosePrinterDC(pd);
+        else if (hdc) DeleteDC(hdc);
+    };
+    const int pw = GetDeviceCaps(hdc, PHYSICALWIDTH);
+    const int ph = GetDeviceCaps(hdc, PHYSICALHEIGHT);
+    const int ox = GetDeviceCaps(hdc, PHYSICALOFFSETX);
+    const int oy = GetDeviceCaps(hdc, PHYSICALOFFSETY);
+    int destX = ox, destY = oy, destW = pw - 2 * ox, destH = ph - 2 * oy;
+    if (destW <= 0 || destH <= 0) {
+        destX = 0; destY = 0; destW = pw; destH = ph;
+    }
+    if (destW <= 0 || destH <= 0) {
+        closeDc();
+        MessageBoxW(hwnd_, Tr(L"打印失败：无法读取纸张尺寸，请检查打印机设置。"), Tr(L"打印"),
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+    float wmm = 210.0f, hmm = 297.0f;
+    PrintPaperMm(&wmm, &hmm);
+    const int kMaxSide = 2800;
+    int rw, rh;
+    if (wmm >= hmm) {
+        rw = kMaxSide;
+        rh = std::max(1, (int)lround((double)kMaxSide * (double)hmm / (double)wmm));
+    } else {
+        rh = kMaxSide;
+        rw = std::max(1, (int)lround((double)kMaxSide * (double)wmm / (double)hmm));
+    }
+    std::set<std::string> hidden;
+    for (const auto& li : cadPrintLayers_)
+        if (!li.visible) hidden.insert(li.key);
+    Gdiplus::Bitmap* sheet = new Gdiplus::Bitmap(rw, rh, PixelFormat32bppPARGB);
+    if (!sheet || sheet->GetLastStatus() != Gdiplus::Ok) {
+        delete sheet;
+        closeDc();
+        MessageBoxW(hwnd_, Tr(L"打印失败：内存不足，无法生成打印页面。"), Tr(L"打印"),
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+    {
+        Gdiplus::Graphics g(sheet);
+        g.SetPageUnit(Gdiplus::UnitPixel);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        CadPrintDrawSheet(g, *cad_, (float)rw, (float)rh, hidden, true);
+        g.Flush();
+    }
+    std::wstring docName = BaseName(doc_.path);
+    DOCINFOW di{};
+    di.cbSize = sizeof(di);
+    di.lpszDocName = docName.c_str();
+    if (StartDocW(hdc, &di) <= 0) {
+        delete sheet;
+        closeDc();
+        MessageBoxW(hwnd_, Tr(L"打印失败：无法启动打印任务，请检查打印机。"), Tr(L"打印"),
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+    int copies = std::max(1, std::min(99, printCopies_));
+    for (int c = 0; c < copies; ++c) {
+        if (StartPage(hdc) > 0) {
+            BlitPageToDC(hdc, sheet, destX, destY, destW, destH);
+            EndPage(hdc);
+        }
+    }
+    EndDoc(hdc);
+    delete sheet;
+    closeDc();
+    CadPrintClose();
+}
+
+void ViewerApp::CadPrintBatch() {
+    if (!cad_ || !cadPrintOpen_) return;
+    std::vector<std::wstring> paths;
+    for (const auto& f : files_) {
+        size_t dot = f.path.find_last_of(L'.');
+        if (dot == std::wstring::npos) continue;
+        std::wstring ext = f.path.substr(dot);
+        for (auto& c : ext) c = (wchar_t)towlower(c);
+        if (ext == L".dwg" || ext == L".dxf") paths.push_back(f.path);
+    }
+    if (paths.empty()) paths.push_back(doc_.path);
+    PRINTDLGW pd{};
+    HDC hdc = nullptr;
+    bool fromPd = false;
+    if (!CadPrintGetPrinterDC(pd, hdc, fromPd)) return;
+    auto closeDc = [&]() {
+        if (fromPd) ClosePrinterDC(pd);
+        else if (hdc) DeleteDC(hdc);
+    };
+    const int pw = GetDeviceCaps(hdc, PHYSICALWIDTH);
+    const int ph = GetDeviceCaps(hdc, PHYSICALHEIGHT);
+    const int ox = GetDeviceCaps(hdc, PHYSICALOFFSETX);
+    const int oy = GetDeviceCaps(hdc, PHYSICALOFFSETY);
+    int destX = ox, destY = oy, destW = pw - 2 * ox, destH = ph - 2 * oy;
+    if (destW <= 0 || destH <= 0) { destX = 0; destY = 0; destW = pw; destH = ph; }
+    if (destW <= 0 || destH <= 0) {
+        closeDc();
+        MessageBoxW(hwnd_, Tr(L"打印失败：无法读取纸张尺寸，请检查打印机设置。"), Tr(L"打印"),
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+    float wmm = 210.0f, hmm = 297.0f;
+    PrintPaperMm(&wmm, &hmm);
+    const int kMaxSide = 2800;
+    int rw, rh;
+    if (wmm >= hmm) {
+        rw = kMaxSide;
+        rh = std::max(1, (int)lround((double)kMaxSide * (double)hmm / (double)wmm));
+    } else {
+        rh = kMaxSide;
+        rw = std::max(1, (int)lround((double)kMaxSide * (double)wmm / (double)hmm));
+    }
+    std::set<std::string> hidden;
+    for (const auto& li : cadPrintLayers_)
+        if (!li.visible) hidden.insert(li.key);
+    std::wstring folder = folder_.empty() ? L"批量打印" : BaseName(folder_);
+    std::wstring docName = L"批量打印 - " + folder;
+    DOCINFOW di{};
+    di.cbSize = sizeof(di);
+    di.lpszDocName = docName.c_str();
+    if (StartDocW(hdc, &di) <= 0) {
+        closeDc();
+        MessageBoxW(hwnd_, Tr(L"批量打印失败：无法启动打印任务，请检查打印机。"), Tr(L"打印"),
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+    int printed = 0;
+    int copies = std::max(1, std::min(99, printCopies_));
+    for (const auto& path : paths) {
+        std::shared_ptr<CadScene> scene;
+        if (!doc_.path.empty() && _wcsicmp(path.c_str(), doc_.path.c_str()) == 0) scene = cad_;
+        else scene = LoadCadScene(path, 0);
+        if (!scene) continue;
+        Gdiplus::Bitmap sheet(rw, rh, PixelFormat32bppPARGB);
+        if (sheet.GetLastStatus() != Gdiplus::Ok) continue;
+        {
+            Gdiplus::Graphics g(&sheet);
+            g.SetPageUnit(Gdiplus::UnitPixel);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+            CadPrintDrawSheet(g, *scene, (float)rw, (float)rh, hidden, false);
+            g.Flush();
+        }
+        for (int c = 0; c < copies; ++c) {
+            if (StartPage(hdc) > 0) {
+                BlitPageToDC(hdc, &sheet, destX, destY, destW, destH);
+                EndPage(hdc);
+            }
+        }
+        ++printed;
+    }
+    EndDoc(hdc);
+    closeDc();
+    if (printed <= 0) {
+        MessageBoxW(hwnd_, Tr(L"批量打印：没有可打印的 CAD 图纸。"), Tr(L"打印"), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    CadPrintClose();
+}
+
 void ViewerApp::PrintCurrent() {
     if (!doc_.Valid()) return;
+    if (cad_) {
+        CadPrintOpen();
+        return;
+    }
     printOpen_ = true;
     printHover_ = 0;
     printPress_ = 0;

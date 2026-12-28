@@ -796,7 +796,35 @@ struct DrawCtx {
     const std::atomic<bool>* cancel = nullptr;
     bool cancelled = false;
     unsigned int cancelTick = 0;
+    // 打印/预览模式：白纸配色、黑白、线宽缩放、隐藏图层
+    bool printMode = false;
+    bool printMono = false;
+    bool printUseLw = false;
+    float printLwScale = 1.0f;
+    float printBasePx = 1.35f;
+    const std::set<std::string>* hiddenLayers = nullptr;
 };
+
+Color PrintAdjustedColor(const Color& c, bool mono) {
+    if (mono) return Color(255, 24, 24, 24);
+    int r = c.GetR(), g = c.GetG(), b = c.GetB();
+    int mx = std::max(r, std::max(g, b));
+    int mn = std::min(r, std::min(g, b));
+    // 白/近白（ACI 7）在白纸上映射为黑色；其余浅灰按灰阶压暗
+    if (mn >= 190) return Color(255, 20, 20, 20);
+    if (mx - mn < 26) {
+        int v = std::max(20, std::min(190, (int)(mn * 0.62)));
+        return Color(255, v, v, v);
+    }
+    // 黑底用的高亮彩色压暗，白纸上清晰可见且保持色相
+    if (mx > 185) {
+        double f = 185.0 / mx;
+        r = (int)(r * f);
+        g = (int)(g * f);
+        b = (int)(b * f);
+    }
+    return Color(255, r, g, b);
+}
 
 bool SegTouchesBox(double x1, double y1, double x2, double y2, double x0, double y0, double x1b,
                    double y1b) {
@@ -1178,6 +1206,7 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
     GraphicsPath lineBatch;
     int lineColor = -1;
     double linePenW = 0.01;
+    double linePenPx = 1.25;
     int lineCount = 0;
     auto flushLines = [&]() {
         if (lineCount > 0) {
@@ -1201,11 +1230,26 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
         const std::string& t = e.type;
         if (t == "VERTEX" || t == "SEQEND" || t == "ENDBLK" || t == "BLOCK") continue;
         if (e.Int(60, 0) == 1) continue;  // 不可见图元
+        if (ctx.hiddenLayers) {
+            std::string ln = LowerAscii(e.Str(8));
+            if (ln.empty()) ln = "0";
+            if (ctx.hiddenLayers->count(ln)) continue;  // 打印时用户关闭的图层
+        }
         if (!EntMayBeVisible(e, ctx)) continue;
         static const std::map<std::string, LayerDef> kNoLayers;
         Color col;
         if (!ResolveColor(e, inherited, ctx.layers ? *ctx.layers : kNoLayers, col)) continue;
-        double penWorld = 1.25 / std::max(1e-9, ctx.baseScale * curScale);
+        if (ctx.printMode) col = PrintAdjustedColor(col, ctx.printMono);
+        double penPx = 1.25;
+        if (ctx.printMode) {
+            penPx = (double)ctx.printBasePx * std::max(0.1f, std::min(4.0f, ctx.printLwScale));
+            if (ctx.printUseLw) {
+                int lw = e.Int(370, -1);
+                if (lw > 0) penPx *= std::max(0.25, std::min(8.0, lw / 25.0));
+            }
+            if (penPx < 0.12) penPx = 0.12;
+        }
+        double penWorld = penPx / std::max(1e-9, ctx.baseScale * curScale);
         if (penWorld < 1e-7) penWorld = 1e-7;
         Pen pen(col, (REAL)penWorld);
         pen.SetLineJoin(LineJoinRound);
@@ -1221,10 +1265,12 @@ void DrawEntities(Graphics& g, const std::vector<Ent>& ents, const std::map<std:
                 !SegTouchesBox(lx1, ly1, lx2, ly2, ctx.clipX0, ctx.clipY0, ctx.clipX1, ctx.clipY1))
                 continue;
             // 大量同色直线合并进一个 GraphicsPath 一次绘制，比逐条 DrawLine 快数倍
-            if (lineCount == 0 || lineColor != col.GetValue() || lineCount >= 20000) {
+            if (lineCount == 0 || lineColor != col.GetValue() ||
+                std::fabs(linePenPx - penPx) > 1e-6 || lineCount >= 20000) {
                 flushLines();
                 lineColor = col.GetValue();
                 linePenW = penWorld;
+                linePenPx = penPx;
             }
             lineBatch.StartFigure();
             lineBatch.AddLine((REAL)lx1, (REAL)ly1, (REAL)lx2, (REAL)ly2);
@@ -2490,6 +2536,56 @@ void CadSceneInfo(const CadScene& scene, double* cx, double* cy, double* scale, 
     if (h) *h = scene.baseH;
 }
 
+void CadSceneBounds(const CadScene& scene, double* x0, double* y0, double* x1, double* y1) {
+    if (x0) *x0 = scene.cx - scene.spanX * 0.5;
+    if (x1) *x1 = scene.cx + scene.spanX * 0.5;
+    if (y0) *y0 = scene.cy - scene.spanY * 0.5;
+    if (y1) *y1 = scene.cy + scene.spanY * 0.5;
+}
+
+static std::wstring LayerNameToWide(const std::string& s) {
+    if (s.empty()) return L"0";
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (n <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        n = MultiByteToWideChar(cp, flags, s.c_str(), (int)s.size(), nullptr, 0);
+    }
+    if (n <= 0) return std::wstring(s.begin(), s.end());
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(cp, flags, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+void CadSceneLayers(const CadScene& scene, std::vector<CadLayerInfo>& out) {
+    out.clear();
+    std::set<std::string> keys;
+    for (const auto& kv : scene.layers) {
+        if (kv.second.off) continue;
+        keys.insert(kv.first);
+    }
+    for (const auto& e : scene.ents) {
+        std::string ln = LowerAscii(e.Str(8));
+        if (ln.empty()) ln = "0";
+        auto it = scene.layers.find(ln);
+        if (it != scene.layers.end() && it->second.off) continue;
+        keys.insert(ln);
+    }
+    if (keys.empty()) keys.insert("0");
+    for (const auto& k : keys) {
+        CadLayerInfo li;
+        li.key = k;
+        li.name = LayerNameToWide(k);
+        li.visible = true;
+        out.push_back(std::move(li));
+    }
+    std::sort(out.begin(), out.end(), [](const CadLayerInfo& a, const CadLayerInfo& b) {
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+}
+
 bool CadSceneSavedView(const CadScene& scene, double* cx, double* cy, double* w, double* h) {
     if (!scene.hasSavedView) return false;
     if (cx) *cx = scene.viewCx;
@@ -2500,15 +2596,18 @@ bool CadSceneSavedView(const CadScene& scene, double* cx, double* cy, double* w,
 }
 
 static void PaintCadSceneImpl(Gdiplus::Graphics& g, const CadScene& s, float zoom,
-                              const CullRect* cull, const std::atomic<bool>* cancel) {
+                              const CullRect* cull, const std::atomic<bool>* cancel,
+                              const CadPrintOptions* popt = nullptr) {
     if (zoom <= 0) zoom = 1.0f;
     GraphicsState gs = g.Save();
     g.ScaleTransform(zoom, zoom);
     g.TranslateTransform((REAL)(-s.baseW / 2.0f), (REAL)(-s.baseH / 2.0f));
 
-    // CAD 黑色底
-    SolidBrush bg(Color(255, 0, 0, 0));
-    g.FillRectangle(&bg, 0.0f, 0.0f, (REAL)s.baseW, (REAL)s.baseH);
+    // CAD 黑色底（打印/预览使用白纸，不铺黑底，由调用方画白纸）
+    if (!popt) {
+        SolidBrush bg(Color(255, 0, 0, 0));
+        g.FillRectangle(&bg, 0.0f, 0.0f, (REAL)s.baseW, (REAL)s.baseH);
+    }
 
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
@@ -2538,8 +2637,37 @@ static void PaintCadSceneImpl(Gdiplus::Graphics& g, const CadScene& s, float zoo
         ctx.cullY1 = cull->y1;
     }
     ctx.cancel = cancel;
+    if (popt) {
+        ctx.printMode = popt->whitePaper;
+        ctx.printMono = popt->monochrome;
+        ctx.printUseLw = popt->useLineWeight;
+        ctx.printLwScale = popt->lineWeightScale;
+        ctx.printBasePx = std::max(0.1f, popt->baseLinePx);
+        ctx.hiddenLayers = popt->hiddenLayers;
+        if (popt->hasCull) {
+            ctx.hasCull = true;
+            ctx.cullX0 = popt->cullX0;
+            ctx.cullY0 = popt->cullY0;
+            ctx.cullX1 = popt->cullX1;
+            ctx.cullY1 = popt->cullY1;
+        }
+    }
     DrawEntities(g, s.ents, s.blocks, ctx, AciColor(7), 1.0, 0);
     g.Restore(gs);
+}
+
+void PaintCadScenePrint(Gdiplus::Graphics& g, const CadScene& s, float zoom,
+                        const CadPrintOptions& opt) {
+    CullRect cull;
+    const CullRect* cp = nullptr;
+    if (opt.hasCull) {
+        cull.x0 = std::min(opt.cullX0, opt.cullX1);
+        cull.x1 = std::max(opt.cullX0, opt.cullX1);
+        cull.y0 = std::min(opt.cullY0, opt.cullY1);
+        cull.y1 = std::max(opt.cullY0, opt.cullY1);
+        cp = &cull;
+    }
+    PaintCadSceneImpl(g, s, zoom, cp, nullptr, &opt);
 }
 
 void PaintCadScene(Gdiplus::Graphics& g, const CadScene& s, float zoom) {
