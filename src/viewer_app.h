@@ -438,7 +438,7 @@ private:
     void CadPrintScreenToWorld(int x, int y, double& wx, double& wy) const;
     void CadPrintDrawSheet(Gdiplus::Graphics& g, const CadScene& scene, float pageW, float pageH,
                            const std::set<std::string>& hidden, bool useClip,
-                           const RECT* viewport = nullptr);
+                           const RECT* viewport = nullptr, float lineRefW = 0.0f);
     unsigned long long CadPrintViewCacheKey(const RECT& vis) const;
     Gdiplus::Bitmap* CadPrintEnsureViewBitmap(const RECT& vis, unsigned long long key);
     void CadPrintReleaseViewCache();

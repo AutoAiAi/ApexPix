@@ -2521,7 +2521,10 @@ void ViewerApp::OnLButtonUp(int x, int y) {
                         cadPrintClipY0_ = y0;
                         cadPrintClipX1_ = x1;
                         cadPrintClipY1_ = y1;
-                        // 保持在框选工具和当前缩放下：框选后可直接滚轮缩放并重新框选位置
+                        // 框选完成：回到平移并显示裁剪后的打印预览；之后仍可滚轮缩放或再点「框选」调整位置
+                        cadPrintTool_ = 0;
+                        cadPrintViewZoom_ = 1.0f;
+                        cadPrintPanX_ = cadPrintPanY_ = 0.0f;
                     }
                 }
             }
@@ -4080,7 +4083,7 @@ void ViewerApp::CadPrintZoomAt(int x, int y, float factor) {
 
 void ViewerApp::CadPrintDrawSheet(Gdiplus::Graphics& g, const CadScene& scene, float pageW,
                                   float pageH, const std::set<std::string>& hidden, bool useClip,
-                                  const RECT* viewport) {
+                                  const RECT* viewport, float lineRefW) {
     if (pageW <= 1.0f || pageH <= 1.0f) return;
     Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
     g.FillRectangle(&white, 0.0f, 0.0f, pageW, pageH);
@@ -4124,7 +4127,9 @@ void ViewerApp::CadPrintDrawSheet(Gdiplus::Graphics& g, const CadScene& scene, f
     opt.useLineWeight = cadPrintLwOn_;
     opt.lineWeightScale = cadPrintLwScale_;
     // 基准线宽 0.28mm（按纸张物理宽度换算成当前输出像素），线宽缩放范围 0.1~4 倍
-    opt.baseLinePx = std::max(0.7f, pageW * (0.28f / std::max(1.0f, wmm)));
+    // 预览放大时用未放大的基准宽度，避免线宽随视口倍率变粗发糊
+    float refW = (lineRefW > 1.0f) ? lineRefW : pageW;
+    opt.baseLinePx = std::max(0.7f, refW * (0.28f / std::max(1.0f, wmm)));
     opt.hiddenLayers = &hidden;
     if (viewport) {
         // 只绘制当前可视区域对应的世界范围，放大后预览不再遍历整份图纸
@@ -4240,7 +4245,8 @@ Gdiplus::Bitmap* ViewerApp::CadPrintEnsureViewBitmap(const RECT& vis, unsigned l
         for (const auto& l : cadPrintLayers_)
             if (!l.visible) hidden.insert(l.key);
         bool useClip = (cadPrintTool_ != 2) && cadPrintClipValid_;
-        CadPrintDrawSheet(gr, *cad_, pw, ph, hidden, useClip, &localVp);
+        float refW = pw / std::max(0.25f, cadPrintViewZoom_);
+        CadPrintDrawSheet(gr, *cad_, pw, ph, hidden, useClip, &localVp, refW);
     }
     cadPrintViewKey_ = key;
     cadPrintViewW_ = vw;
