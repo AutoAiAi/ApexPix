@@ -437,7 +437,11 @@ private:
     bool CadPrintRegion(double* x0, double* y0, double* x1, double* y1) const;
     void CadPrintScreenToWorld(int x, int y, double& wx, double& wy) const;
     void CadPrintDrawSheet(Gdiplus::Graphics& g, const CadScene& scene, float pageW, float pageH,
-                           const std::set<std::string>& hidden, bool useClip);
+                           const std::set<std::string>& hidden, bool useClip,
+                           const RECT* viewport = nullptr);
+    unsigned long long CadPrintViewCacheKey(const RECT& vis) const;
+    Gdiplus::Bitmap* CadPrintEnsureViewBitmap(const RECT& vis, unsigned long long key);
+    void CadPrintReleaseViewCache();
     void CadPrintZoomAt(int x, int y, float factor);
     int PrintHitTest(int x, int y) const;  // 1 打印 2 关闭 3 上一页 4 下一页 10~16 设置项
     Gdiplus::Bitmap* PrintSourcePage(int pageIndex, bool* owned);
@@ -751,6 +755,9 @@ private:
     RECT cadPrintPopItemRc_[16]{};
     int cadPrintPopItemCount_ = 0;
     RECT cadPrintPaperRc_{}, cadPrintPrintableRc_{};
+    Gdiplus::Bitmap* cadPrintViewBmp_ = nullptr;   // 打印预览当前可视区缓存（悬停/弹层不重绘矢量）
+    unsigned long long cadPrintViewKey_ = 0;
+    int cadPrintViewW_ = 0, cadPrintViewH_ = 0;
     int cadPrintHeaderH_ = 0, cadPrintToolbarH_ = 0, cadPrintWsTop_ = 0;
     std::vector<CadLayerInfo> cadPrintLayers_;
     int cadPrintLayerScroll_ = 0;
@@ -899,6 +906,13 @@ private:
     RECT pdfPrintRcPaperItem_[4]{};
     RECT pdfPrintRcPrinterDrop_{}, pdfPrintRcAnnotDrop_{}, pdfPrintRcPaperPop_{};
     RECT pdfPrintRcMorePop_{}, pdfPrintRcMoreItem_[3]{};
+    // 弹窗几何与标题栏
+    int pdfPrintDlgX_ = 0, pdfPrintDlgY_ = 0, pdfPrintDlgW_ = 0, pdfPrintDlgH_ = 0;
+    int pdfPrintTitleH_ = 0;
+    RECT pdfPrintRcClose_{}, pdfPrintRcTitle_{};
+    bool pdfPrintDragging_ = false;
+    bool pdfPrintMoved_ = false;
+    POINT pdfPrintDragOff_{};
 
     // ---- 自动更新（GitHub Release，做法参考 AiPhoto）----
     void StartUpdateCheck(bool manual);   // 后台查最新版

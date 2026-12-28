@@ -2525,15 +2525,31 @@ void ViewerApp::PaintCadPrint(Graphics& g) {
         }
         SolidBrush paperBg(cWhite);
         g.FillRectangle(&paperBg, pr);
-        // 纸面内容（矢量；裁在页面内）
-        GraphicsState pageState = g.Save();
-        g.SetClip(pr, CombineModeIntersect);
-        g.TranslateTransform(pr.X, pr.Y);
-        std::set<std::string> hidden;
-        for (const auto& li : cadPrintLayers_)
-            if (!li.visible) hidden.insert(li.key);
-        CadPrintDrawSheet(g, *cad_, pr.Width, pr.Height, hidden, true);
-        g.Restore(pageState);
+        // 纸面内容：按当前可视区缓存位图（悬停/弹层不重绘矢量；缩放后只绘制视野内图元）
+        bool selecting = (cadPrintTool_ == 2);
+        bool useClip = (!selecting && cadPrintClipValid_);
+        RECT prR = cadPrintPaperRc_;
+        RECT vis{std::max((int)prR.left, 0), std::max((int)prR.top, wsY),
+                 std::min((int)prR.right, (int)W_), std::min((int)prR.bottom, (int)H_)};
+        Gdiplus::Bitmap* viewBmp = nullptr;
+        if (vis.right > vis.left && vis.bottom > vis.top) {
+            unsigned long long vkey = CadPrintViewCacheKey(vis);
+            viewBmp = CadPrintEnsureViewBitmap(vis, vkey);
+        }
+        if (viewBmp) {
+            g.DrawImage(viewBmp, (INT)vis.left, (INT)vis.top,
+                        (INT)(vis.right - vis.left), (INT)(vis.bottom - vis.top));
+        } else {
+            // 回退：直接矢量绘制（裁在页面内）
+            GraphicsState pageState = g.Save();
+            g.SetClip(pr, CombineModeIntersect);
+            g.TranslateTransform(pr.X, pr.Y);
+            std::set<std::string> hidden;
+            for (const auto& li : cadPrintLayers_)
+                if (!li.visible) hidden.insert(li.key);
+            CadPrintDrawSheet(g, *cad_, pr.Width, pr.Height, hidden, useClip);
+            g.Restore(pageState);
+        }
 
         // 可打印区域虚线框
         RectF ar((REAL)cadPrintPrintableRc_.left, (REAL)cadPrintPrintableRc_.top,
@@ -2545,12 +2561,42 @@ void ViewerApp::PaintCadPrint(Graphics& g) {
         // 页面边框
         Pen pageBorder(Color(255, 198, 205, 215), 1.0f);
         g.DrawRectangle(&pageBorder, pr);
-        // 已框选区域提示
-        if (cadPrintClipValid_ && ar.Width > 4.0f && ar.Height > 4.0f) {
-            Pen sPen(cAccent, std::max(1.0f, SF(1.2f)));
-            sPen.SetDashStyle(DashStyleDash);
-            g.DrawRectangle(&sPen, ar);
-            std::wstring tip = Tr(L"已框选打印区域（点击「全图」恢复整图）");
+        // 框选工具下：完整图纸上叠加当前已框选区域，便于缩放后继续调整位置
+        if (selecting && cadPrintClipValid_ && cad_) {
+            double rx0 = 0, ry0 = 0, rx1 = 1, ry1 = 1;
+            CadSceneBounds(*cad_, &rx0, &ry0, &rx1, &ry1);
+            double rw = std::max(1e-9, rx1 - rx0), rh = std::max(1e-9, ry1 - ry0);
+            double aw = (double)(cadPrintPrintableRc_.right - cadPrintPrintableRc_.left);
+            double ah = (double)(cadPrintPrintableRc_.bottom - cadPrintPrintableRc_.top);
+            double s = std::min(aw / rw, ah / rh);
+            double pcx = ((double)cadPrintPrintableRc_.left + (double)cadPrintPrintableRc_.right) * 0.5;
+            double pcy = ((double)cadPrintPrintableRc_.top + (double)cadPrintPrintableRc_.bottom) * 0.5;
+            double rcx = (rx0 + rx1) * 0.5, rcy = (ry0 + ry1) * 0.5;
+            double wx0 = std::min(cadPrintClipX0_, cadPrintClipX1_);
+            double wx1 = std::max(cadPrintClipX0_, cadPrintClipX1_);
+            double wy0 = std::min(cadPrintClipY0_, cadPrintClipY1_);
+            double wy1 = std::max(cadPrintClipY0_, cadPrintClipY1_);
+            RectF cr((REAL)(pcx + (wx0 - rcx) * s), (REAL)(pcy - (wy1 - rcy) * s),
+                     (REAL)((wx1 - wx0) * s), (REAL)((wy1 - wy0) * s));
+            if (cr.Width > 2.0f && cr.Height > 2.0f) {
+                SolidBrush sb(Color(34, 42, 122, 196));
+                g.FillRectangle(&sb, cr);
+                Pen sp(cAccent, std::max(1.2f, SF(1.5f)));
+                sp.SetDashStyle(DashStyleDash);
+                g.DrawRectangle(&sp, cr);
+            }
+        }
+        if (cadPrintClipValid_ || selecting) {
+            if (!selecting && ar.Width > 4.0f && ar.Height > 4.0f) {
+                Pen sPen(cAccent, std::max(1.0f, SF(1.2f)));
+                sPen.SetDashStyle(DashStyleDash);
+                g.DrawRectangle(&sPen, ar);
+            }
+            std::wstring tip = selecting
+                                   ? (cadPrintClipValid_
+                                          ? Tr(L"拖动重新框选打印区域 · 滚轮缩放后继续框选")
+                                          : Tr(L"拖动框选打印区域 · 滚轮缩放可调整位置"))
+                                   : Tr(L"已框选打印区域（点击「全图」恢复整图）");
             SizeF tsz = MeasureText(g, tip, &fSmall);
             RectF tag(pr.X + SF(8), pr.Y - SF(24), tsz.Width + SF(14), SF(20));
             if (cadPrintLwPanel_ && cadPrintLwRc_.right > tag.X && tag.Y < cadPrintLwRc_.bottom + SF(6))
@@ -2775,9 +2821,25 @@ void ViewerApp::PaintPdfPrint(Graphics& g) {
     const Color kSelFill(255, 204, 232, 255);
     const Color kErr(255, 196, 43, 28);
     const int pad = S(14);
+    const int dw = pdfPrintDlgW_, dh = pdfPrintDlgH_;
+    const int dx = pdfPrintDlgX_, dy = pdfPrintDlgY_;
+
+    // 模态遮罩 + 弹窗投影
+    {
+        SolidBrush dim(Color(105, 20, 26, 36));
+        g.FillRectangle(&dim, 0.0f, 0.0f, (REAL)W_, (REAL)H_);
+    }
+    for (int i = 10; i >= 1; --i) {
+        SolidBrush sh(Color((BYTE)(5 + i * 2), 8, 12, 20));
+        g.FillRectangle(&sh, (REAL)dx - i * 1.4f + SF(2.0f), (REAL)dy - i * 1.4f + SF(6.0f),
+                        (REAL)dw + i * 2.8f, (REAL)dh + i * 2.8f);
+    }
+    GraphicsState outerGs = g.Save();
+    g.TranslateTransform((REAL)dx, (REAL)dy);
+    g.SetClip(RectF(0.0f, 0.0f, (REAL)dw, (REAL)dh), CombineModeIntersect);
 
     SolidBrush bg(kBg);
-    g.FillRectangle(&bg, 0.0f, 0.0f, (REAL)W_, (REAL)H_);
+    g.FillRectangle(&bg, 0.0f, 0.0f, (REAL)dw, (REAL)dh);
 
     auto fillRect = [&](const RECT& rc, const Color& c) {
         if (rc.right <= rc.left || rc.bottom <= rc.top) return;
@@ -2890,6 +2952,24 @@ void ViewerApp::PaintPdfPrint(Graphics& g) {
         Pen p(kBorderLight, 1.0f);
         g.DrawLine(&p, x0, y, x1, y);
     };
+
+    // 弹窗标题栏（可拖动，右上角关闭）
+    fillRect(pdfPrintRcTitle_, kWhite);
+    fillRect(RECT{0, pdfPrintTitleH_ - 1, dw, pdfPrintTitleH_}, kBorderLight);
+    Text(g, Tr(L"打印"), fBold_, RectF(S(14), 0, (REAL)(dw - S(60)), (REAL)pdfPrintTitleH_),
+         kText, 0);
+    if (pdfPrintHover_ == 60) fillRect(pdfPrintRcClose_, Color(255, 232, 232, 232));
+    {
+        const RECT& cr = pdfPrintRcClose_;
+        float cx = ((REAL)cr.left + (REAL)cr.right) * 0.5f;
+        float cy = ((REAL)cr.top + (REAL)cr.bottom) * 0.5f;
+        float r = SF(4.8f);
+        Pen xp(pdfPrintHover_ == 60 ? kText : kMuted, std::max(1.2f, SF(1.4f)));
+        xp.SetStartCap(LineCapRound);
+        xp.SetEndCap(LineCapRound);
+        g.DrawLine(&xp, cx - r, cy - r, cx + r, cy + r);
+        g.DrawLine(&xp, cx + r, cy - r, cx - r, cy + r);
+    }
 
     const REAL leftX = (REAL)pad;
     const REAL leftR = (REAL)(pdfPrintLeftW_ - pad);
@@ -3310,4 +3390,5 @@ void ViewerApp::PaintPdfPrint(Graphics& g) {
                  kText, 0);
         }
     }
+    g.Restore(outerGs);
 }
