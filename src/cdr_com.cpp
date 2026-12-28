@@ -32,6 +32,9 @@ std::wstring CacheDir() {
     return dir;
 }
 
+// 缓存版本：导出参数变化时递增，旧缓存自动失效
+const wchar_t kCacheVersion[] = L"cdrvec-v3-widepages";
+
 bool CachePaths(const std::wstring& cdrPath, std::wstring& pdf, std::wstring& meta) {
     HANDLE h = CreateFileW(cdrPath.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -53,6 +56,7 @@ bool CachePaths(const std::wstring& cdrPath, std::wstring& pdf, std::wstring& me
             hash *= 1099511628211ull;
         }
     };
+    mix(kCacheVersion, sizeof(kCacheVersion));
     mix(cdrPath.data(), cdrPath.size() * sizeof(wchar_t));
     mix(&sz.QuadPart, sizeof(sz.QuadPart));
     mix(&ft, sizeof(ft));
@@ -87,7 +91,8 @@ void LogLine(const wchar_t* fmt, ...) {
 bool WriteMeta(const std::wstring& metaPath, const CdrVector& v) {
     FILE* f = _wfopen(metaPath.c_str(), L"wb");
     if (!f) return false;
-    fwprintf(f, L"%.4f %.4f %.4f %.4f %d\n", v.l, v.b, v.r, v.t, v.pages);
+    fwprintf(f, L"%.4f %.4f %.4f %.4f %d %d %.4f %.4f\n", v.l, v.b, v.r, v.t, v.pages, v.tiles,
+             v.pageW, v.pageH);
     fclose(f);
     return true;
 }
@@ -95,16 +100,19 @@ bool WriteMeta(const std::wstring& metaPath, const CdrVector& v) {
 bool ReadMeta(const std::wstring& metaPath, CdrVector& v) {
     FILE* f = _wfopen(metaPath.c_str(), L"rb");
     if (!f) return false;
-    double l = 0, b = 0, r = 0, t = 0;
-    int pages = 1;
-    int n = fwscanf(f, L"%lf %lf %lf %lf %d", &l, &b, &r, &t, &pages);
+    double l = 0, b = 0, r = 0, t = 0, pw = 0, ph = 0;
+    int pages = 1, tiles = 1;
+    int n = fwscanf(f, L"%lf %lf %lf %lf %d %d %lf %lf", &l, &b, &r, &t, &pages, &tiles, &pw, &ph);
     fclose(f);
-    if (n != 5) return false;
+    if (n != 8) return false;
     v.l = l;
     v.b = b;
     v.r = r;
     v.t = t;
     v.pages = pages > 0 ? pages : 1;
+    v.tiles = tiles > 0 ? tiles : 1;
+    v.pageW = pw;
+    v.pageH = ph;
     return true;
 }
 
@@ -204,6 +212,14 @@ VARIANT VI4(long n) {
     return v;
 }
 
+VARIANT VDbl(double x) {
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_R8;
+    v.dblVal = x;
+    return v;
+}
+
 // 取子对象（属性或方法返回 IDispatch）
 bool GetObj(Disp& src, const wchar_t* name, Disp& out) {
     if (!src.ok()) return false;
@@ -262,6 +278,16 @@ bool PutBool(Disp& src, const wchar_t* name, bool val) {
     VariantInit(&v);
     v.vt = VT_BOOL;
     v.boolVal = val ? VARIANT_TRUE : VARIANT_FALSE;
+    std::vector<VARIANT> args{v};
+    return SUCCEEDED(src.Call(name, args, nullptr, DISPATCH_PROPERTYPUT));
+}
+
+bool PutLong(Disp& src, const wchar_t* name, long val) {
+    if (!src.ok()) return false;
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_I4;
+    v.lVal = val;
     std::vector<VARIANT> args{v};
     return SUCCEEDED(src.Call(name, args, nullptr, DISPATCH_PROPERTYPUT));
 }
@@ -377,35 +403,31 @@ bool ExportInProcess(const std::wstring& cdr, const std::wstring& pdf, CdrVector
         doc.adopt(dp);
     }
 
-    // 先发布：文档刚打开时状态最干净，发布最容易成功
-    {
-        Disp docs;
-        double dc = -1;
-        if (GetObj(app, L"Documents", docs)) GetNum(docs, L"Count", dc);
-        LogLine(L"[cdr] before publish docs=%.0f t=%llums", dc, GetTickCount64() - t0);
-    }
-    bool pdfOk = PublishPdf(doc, pdf);
-
-    // 内容外框（文档单位）；单位换算等 PDF 出来后用页宽反推
-    // 放在发布之后：几千个对象逐个取 BoundingBox 很耗时，也会让文档状态变复杂
+    // 先读取页面结构与第 1 页对象范围（在发布前处理，便于把超出页面的内容一起导出）
     double l = 1e30, b = 1e30, r = -1e30, t = -1e30;
     double pageW = 0, pageH = 0;
-    if (pdfOk) {
+    int pageCount = 1;
+    int tiles = 1;
+    bool virtualTiles = false;
+    {
         Disp pages;
         if (GetObj(doc, L"Pages", pages)) {
-            double pageCount = 0;
-            if (GetNum(pages, L"Count", pageCount) && pageCount > 0) box.pages = (int)pageCount;
+            double pc = 0;
+            if (GetNum(pages, L"Count", pc) && pc > 0) pageCount = (int)pc;
+            box.pages = pageCount;
+            bool otherEmpty = true;
             Disp page;
             if (GetItem(pages, L"Item", 1, page)) {
                 GetNum(page, L"SizeWidth", pageW);
                 GetNum(page, L"SizeHeight", pageH);
                 Disp shapes;
+                int count = 0;
                 if (GetObj(page, L"Shapes", shapes)) {
                     double n = 0;
                     GetNum(shapes, L"Count", n);
-                    int count = (int)n;
-                    if (count > 20000) count = 20000;
-                    for (int i = 1; i <= count; ++i) {
+                    count = (int)n;
+                    int cap = count > 20000 ? 20000 : count;
+                    for (int i = 1; i <= cap; ++i) {
                         Disp sh;
                         if (!GetItem(shapes, L"Item", i, sh)) continue;
                         Disp bb;
@@ -420,9 +442,67 @@ bool ExportInProcess(const std::wstring& cdr, const std::wstring& pdf, CdrVector
                         if (st > t) t = st;
                     }
                 }
+                // 其余页是否为空（单页溢出但后面只有空白页的常见情况）
+                for (int pi = 2; pi <= pageCount && pi <= 64; ++pi) {
+                    Disp pg;
+                    if (!GetItem(pages, L"Item", pi, pg)) continue;
+                    double sc = 0;
+                    Disp shs;
+                    if (GetObj(pg, L"Shapes", shs)) GetNum(shs, L"Count", sc);
+                    if (sc > 0) otherEmpty = false;
+                }
+                // 内容横向超出页面右边界且后面没有其他有内容的页：把第 1 页页面临时扩到
+                // 内容总宽度并整体左移回原位，导出成一张宽 PDF，显示端再按原页宽切成虚拟页。
+                if (count > 0 && pageW > 1 && pageH > 1 && otherEmpty &&
+                    l > -pageW * 0.02 && b > -pageH * 0.02 && t <= pageH * 1.03 &&
+                    r > pageW * 1.03) {
+                    int cand = (int)llround(r / pageW);
+                    if (cand >= 2 && cand <= 8) {
+                        double newW = r;
+                        double newH = pageH;
+                        double dx = (newW - pageW) / 2.0;
+                        double dy = (newH - pageH) / 2.0;
+                        std::vector<VARIANT> szArgs{VDbl(newW), VDbl(newH)};
+                        HRESULT hrSz = page.Call(L"SetSize", szArgs, nullptr, DISPATCH_METHOD);
+                        int moved = 0, failed = 0;
+                        if (SUCCEEDED(hrSz)) {
+                            double mx = -l - dx;
+                            double my = -b - dy;
+                            for (int i = 1; i <= count; ++i) {
+                                Disp sh;
+                                if (!GetItem(shapes, L"Item", i, sh)) { ++failed; continue; }
+                                std::vector<VARIANT> mv{VDbl(mx), VDbl(my)};
+                                HRESULT hrMv = sh.Call(L"Move", mv, nullptr, DISPATCH_METHOD);
+                                if (SUCCEEDED(hrMv)) ++moved; else ++failed;
+                            }
+                        }
+                        LogLine(L"[cdr] widen page %.2fx%.2f -> %.2fx%.2f tiles=%d moved=%d/%d hr=0x%08X",
+                                pageW, pageH, newW, newH, cand, moved, count, (unsigned)hrSz);
+                        if (moved == count && failed == 0 && count > 0) {
+                            pageW = newW;
+                            pageH = newH;
+                            tiles = cand;
+                            virtualTiles = true;
+                            box.pages = tiles;
+                            box.tiles = tiles;
+                        }
+                    }
+                }
             }
         }
     }
+    // 明确设置发布范围：超宽拼页只导第 1 页（虚拟页由显示端切），其余按整份文档
+    // （pdfWholeDocument=0, pdfCurrentPage=1），否则 CorelDRAW 默认可能只导出当前页
+    {
+        Disp pdfSet;
+        if (GetObj(doc, L"PDFSettings", pdfSet)) {
+            bool okRange = PutLong(pdfSet, L"PublishRange", virtualTiles ? 1 : 0);
+            LogLine(L"[cdr] PDFSettings.PublishRange=%d ok=%d", virtualTiles ? 1 : 0, okRange ? 1 : 0);
+        } else {
+            LogLine(L"[cdr] PDFSettings unavailable");
+        }
+    }
+    bool pdfOk = PublishPdf(doc, pdf);
 
     std::vector<VARIANT> none;
     doc.Call(L"Close", none, nullptr, DISPATCH_METHOD);
@@ -447,10 +527,34 @@ bool ExportInProcess(const std::wstring& cdr, const std::wstring& pdf, CdrVector
     }
     if (!pdfOk || !FileExists(pdf)) return false;
 
+    double wp = 0, hp = 0;
+    PdfPageSizePts(pdf, &wp, &hp);
+    // 校验导出页数是否与文档页数一致（防止只导出了当前页）
+    {
+        std::vector<std::pair<double, double>> szs;
+        int pdfPages = PdfPageSizesPts(pdf, szs) ? (int)szs.size() : 0;
+        LogLine(L"[cdr] pages com=%d pdf=%d tiles=%d virtual=%d", box.pages, pdfPages, tiles,
+                virtualTiles ? 1 : 0);
+        int expect = virtualTiles ? 1 : box.pages;
+        if (box.pages > 0 && pdfPages > 0 && pdfPages != expect) {
+            LogLine(L"[cdr] page count mismatch (expect=%d pdf=%d)", expect, pdfPages);
+        }
+    }
+    box.tiles = virtualTiles ? tiles : 1;
+    box.pageW = wp;
+    box.pageH = hp;
+    if (virtualTiles) {
+        box.l = 0;
+        box.b = 0;
+        box.r = wp;
+        box.t = hp;
+        box.pages = tiles;
+        return true;
+    }
+
     if (r - l > 1 && t - b > 1) {
         double k = 72.0;
-        double w = 0, h = 0;
-        if (PdfPageSizePts(pdf, &w, &h) && pageW > 0 && w > 0) k = w / pageW;
+        if (PdfPageSizePts(pdf, &wp, &hp) && pageW > 0 && wp > 0) k = wp / pageW;
         // 只取页面内部可见范围，避免把跨页/页外对象并进来导致整页裁切错位
         if (pageW > 0) {
             l = std::max(0.0, l);
@@ -484,6 +588,10 @@ bool CdrFindCachedVector(const std::wstring& cdrPath, CdrVector& out) {
     if (!FileExists(pdf)) return false;
     CdrVector cached;
     if (!ReadMeta(meta, cached)) return false;
+    // 缓存的 PDF 页数必须与元数据一致，避免旧版只导出一页的缓存被复用
+    std::vector<std::pair<double, double>> szs;
+    int expectPdf = cached.tiles > 1 ? 1 : cached.pages;
+    if (!PdfPageSizesPts(pdf, szs) || (int)szs.size() != expectPdf) return false;
     cached.pdfPath = pdf;
     out = cached;
     return true;
@@ -494,8 +602,12 @@ bool CdrExportVectorPdf(const std::wstring& cdrPath, CdrVector& out) {
     if (!CachePaths(cdrPath, pdf, meta)) return false;
 
     if (FileExists(pdf) && ReadMeta(meta, out)) {
-        out.pdfPath = pdf;
-        return true;
+        std::vector<std::pair<double, double>> szs;
+        int expectPdf = out.tiles > 1 ? 1 : out.pages;
+        if (PdfPageSizesPts(pdf, szs) && (int)szs.size() == expectPdf) {
+            out.pdfPath = pdf;
+            return true;
+        }
     }
 
     // CorelDRAW 只认 .pdf 结尾的输出名，先导到 xxx_t.pdf 再改名

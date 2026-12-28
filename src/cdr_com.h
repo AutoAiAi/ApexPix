@@ -9,6 +9,10 @@ struct CdrVector {
     std::wstring pdfPath;  // 导出的 PDF 路径
     double l = 0, b = 0, r = 0, t = 0;  // 内容实际外框（PDF 用户坐标，单位 pt，y 向上）
     int pages = 1;
+    // 超宽内容（多张稿拼在同一页、超出页面右边界）导出时把页面扩到内容宽度，
+    // 再在显示端按原页面宽度水平切成 tiles 个虚拟页，pages 也等于虚拟页数
+    int tiles = 1;
+    double pageW = 0, pageH = 0;  // PDF 页面实际尺寸 pt
 };
 
 bool CdrComAvailable();

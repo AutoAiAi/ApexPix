@@ -474,6 +474,77 @@ std::wstring DetectFormatName(const std::wstring& path) {
     return NameForExt(LowerExt(path));
 }
 
+// 判断位图是否有可见内容（非全白/全透明）。用于校验 CorelDRAW 矢量导出结果，
+// 避免某些稿件 PDF 解析结果整页空白时把原本可用解析结果覆盖掉。
+static bool DihHasInk(const DIB32& d)
+{
+    if (d.w <= 0 || d.h <= 0 || d.bits.empty() || d.stride <= 0) return false;
+    int stepX = d.w > 400 ? d.w / 200 : 1;
+    int stepY = d.h > 400 ? d.h / 200 : 1;
+    long long total = 0, ink = 0, accent = 0;
+    int r0 = -1, g0 = 0, b0 = 0;
+    for (int y = 0; y < d.h; y += stepY) {
+        const BYTE* row = d.bits.data() + (size_t)y * (size_t)d.stride;
+        for (int x = 0; x < d.w; x += stepX) {
+            ++total;
+            const BYTE* q = row + (size_t)x * 4;
+            if (q[3] > 8 && (q[0] < 245 || q[1] < 245 || q[2] < 245)) {
+                ++ink;
+                if (r0 < 0) { r0 = q[2]; g0 = q[1]; b0 = q[0]; }
+                else if (abs((int)q[2] - r0) + abs((int)q[1] - g0) + abs((int)q[0] - b0) > 30) ++accent;
+            }
+        }
+    }
+    if (total <= 0) return false;
+    if (ink < std::max<long long>(4, total / 2000)) return false;
+    // 整页几乎都是同一种纯色（只画出背景、文字/图形全丢）也视为无效
+    if (ink > total * 97 / 100 && accent < std::max<long long>(12, total / 500)) return false;
+    return true;
+}
+
+// 读取/渲染 CorelDRAW 矢量 PDF 的指定页面；tiles>1 时把宽页按水平等分切成虚拟页
+static bool ServeCdrVectorPage(const CdrVector& vec, int pageIndex, int maxDim, DIB32& out,
+                               int* pageCount)
+{
+    if (pageIndex < 0 || pageIndex >= vec.pages) return false;
+    const int kDim = (maxDim > 0 && maxDim < 2000) ? maxDim : 2000;
+    int pdfPage = pageIndex;
+    double x0 = vec.l, y0 = vec.b, x1 = vec.r, y1 = vec.t;
+    if (vec.tiles > 1) {
+        if (pageIndex >= vec.tiles || vec.pageW <= 1 || vec.pageH <= 1) return false;
+        pdfPage = 0;
+        double sliceW = vec.pageW / (double)vec.tiles;
+        x0 = pageIndex * sliceW;
+        x1 = (pageIndex + 1) * sliceW;
+        y0 = 0;
+        y1 = vec.pageH;
+    }
+    std::wstring key = vec.pdfPath + L".p" + std::to_wstring(pageIndex) + L"." +
+                       std::to_wstring(kDim) + L".raw";
+    DIB32 vimg;
+    if (LoadRawRaster(key, vimg)) {
+        if (DihHasInk(vimg)) {
+            out = std::move(vimg);
+            if (pageCount) *pageCount = vec.pages;
+            g_sceneNote = Tr(L"CorelDRAW 矢量出图");
+            return true;
+        }
+        DeleteFileW(key.c_str());
+    }
+    int vpc = 0;
+    PdfSetPageBoxOverride(x0, y0, x1, y1);
+    if (DecodePdfFile(vec.pdfPath, vimg, kDim, pdfPage, &vpc) && DihHasInk(vimg)) {
+        PdfClearPageBoxOverride();
+        SaveRawRaster(key, vimg);
+        out = std::move(vimg);
+        if (pageCount) *pageCount = (vec.tiles > 1) ? vec.pages : (vpc > 0 ? vpc : vec.pages);
+        g_sceneNote = Tr(L"CorelDRAW 矢量出图");
+        return true;
+    }
+    PdfClearPageBoxOverride();
+    return false;
+}
+
 bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* codecOut,
                    int pageIndex, int* pageCount) {
     g_sceneNote.clear();
@@ -522,28 +593,7 @@ bool DecodeAnyFile(const std::wstring& path, DIB32& out, int maxDim, Codec* code
             // 出过 CorelDRAW 矢量图的文件，缓存命中就直接用，连 libcdr 都不必解析
             // （矢量稿在 1600 线上会略软，这里给到 2000 线；同一文件的结果存盘复用）
             auto serveVector = [&](const CdrVector& vec) -> bool {
-                const int kDim = (maxDim > 0 && maxDim < 2000) ? maxDim : 2000;
-                std::wstring key = vec.pdfPath + L".p" + std::to_wstring(pageIndex) + L"." +
-                                   std::to_wstring(kDim) + L".raw";
-                DIB32 vimg;
-                if (LoadRawRaster(key, vimg)) {
-                    out = std::move(vimg);
-                    if (pageCount) *pageCount = vec.pages;
-                    g_sceneNote = Tr(L"CorelDRAW 矢量出图");
-                    return true;
-                }
-                int vpc = 0;
-                PdfSetPageBoxOverride(vec.l, vec.b, vec.r, vec.t);
-                if (DecodePdfFile(vec.pdfPath, vimg, kDim, pageIndex, &vpc)) {
-                    PdfClearPageBoxOverride();
-                    SaveRawRaster(key, vimg);
-                    out = std::move(vimg);
-                    if (pageCount) *pageCount = (vpc > 0 ? vpc : vec.pages);
-                    g_sceneNote = Tr(L"CorelDRAW 矢量出图");
-                    return true;
-                }
-                PdfClearPageBoxOverride();
-                return false;
+                return ServeCdrVectorPage(vec, pageIndex, maxDim, out, pageCount);
             };
 
             if (CdrComAvailable()) {
@@ -664,10 +714,17 @@ bool DecodePageThumb(const std::wstring& path, Codec codec, int pageIndex, DIB32
     switch (codec) {
         case Codec::Pdf:
             return DecodePdfFile(path, out, maxDim, pageIndex, &pc);
-        case Codec::Cdr:
+        case Codec::Cdr: {
+            // 已有 CorelDRAW 矢量缓存时缩略图也走同一份矢量结果，保证封面/分页与大图一致
+            if (CdrComAvailable()) {
+                CdrVector vec;
+                if (CdrFindCachedVector(path, vec) && ServeCdrVectorPage(vec, pageIndex, maxDim, out, &pc))
+                    return true;
+            }
             // 不能走 DecodeAnyFile：小尺寸请求会被「取 CorelDRAW 自带页面预览」的捷径拦下，
             // 那样每一页拿到的都是同一个封面。
             return DecodeCdrFile(path, out, maxDim, pageIndex, &pc);
+        }
         default:
             return false;
     }
