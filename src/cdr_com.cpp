@@ -33,7 +33,7 @@ std::wstring CacheDir() {
 }
 
 // 缓存版本：导出参数变化时递增，旧缓存自动失效
-const wchar_t kCacheVersion[] = L"cdrvec-v3-widepages";
+const wchar_t kCacheVersion[] = L"cdrvec-v4-offpage-guard";
 
 bool CachePaths(const std::wstring& cdrPath, std::wstring& pdf, std::wstring& meta) {
     HANDLE h = CreateFileW(cdrPath.c_str(), GENERIC_READ,
@@ -110,7 +110,7 @@ bool ReadMeta(const std::wstring& metaPath, CdrVector& v) {
     v.r = r;
     v.t = t;
     v.pages = pages > 0 ? pages : 1;
-    v.tiles = tiles > 0 ? tiles : 1;
+    v.tiles = (tiles == -1) ? -1 : (tiles > 0 ? tiles : 1);
     v.pageW = pw;
     v.pageH = ph;
     return true;
@@ -409,6 +409,7 @@ bool ExportInProcess(const std::wstring& cdr, const std::wstring& pdf, CdrVector
     int pageCount = 1;
     int tiles = 1;
     bool virtualTiles = false;
+    bool vectorIncomplete = false;
     {
         Disp pages;
         if (GetObj(doc, L"Pages", pages)) {
@@ -451,6 +452,15 @@ bool ExportInProcess(const std::wstring& cdr, const std::wstring& pdf, CdrVector
                     if (GetObj(pg, L"Shapes", shs)) GetNum(shs, L"Count", sc);
                     if (sc > 0) otherEmpty = false;
                 }
+                // 内容偏离页面原点（往左/下越界）或纵向大幅越界：这类稿件通常把多张
+                // 设计稿散放在页面外，CorelDRAW 按页面框导出会裁掉大半内容（展厅施工、
+                // 背景灯箱花纹等），应交给内置解析渲染全部内容，不用这里的页面裁切结果。
+                bool pageContained = (l >= -pageW * 0.02 && b >= -pageH * 0.02 &&
+                                      r <= pageW * 1.03 && t <= pageH * 1.03);
+                if (!pageContained && !(l >= -pageW * 0.02 && b >= -pageH * 0.02 &&
+                                        t <= pageH * 1.03 && r > pageW * 1.03))
+                    vectorIncomplete = true;
+
                 // 内容横向超出页面右边界且后面没有其他有内容的页：把第 1 页页面临时扩到
                 // 内容总宽度并整体左移回原位，导出成一张宽 PDF，显示端再按原页宽切成虚拟页。
                 if (count > 0 && pageW > 1 && pageH > 1 && otherEmpty &&
@@ -539,6 +549,15 @@ bool ExportInProcess(const std::wstring& cdr, const std::wstring& pdf, CdrVector
         if (box.pages > 0 && pdfPages > 0 && pdfPages != expect) {
             LogLine(L"[cdr] page count mismatch (expect=%d pdf=%d)", expect, pdfPages);
         }
+    }
+    if (vectorIncomplete) {
+        box.tiles = -1;
+        box.pages = pageCount;
+        box.pageW = wp;
+        box.pageH = hp;
+        LogLine(L"[cdr] content off-page bbox=(%.1f,%.1f)-(%.1f,%.1f) page=%.1fx%.1f -> builtin fallback",
+                l, b, r, t, pageW, pageH);
+        return true;
     }
     box.tiles = virtualTiles ? tiles : 1;
     box.pageW = wp;

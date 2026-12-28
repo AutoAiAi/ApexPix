@@ -506,7 +506,7 @@ static bool DihHasInk(const DIB32& d)
 static bool ServeCdrVectorPage(const CdrVector& vec, int pageIndex, int maxDim, DIB32& out,
                                int* pageCount)
 {
-    if (pageIndex < 0 || pageIndex >= vec.pages) return false;
+    if (vec.tiles < 0 || pageIndex < 0 || pageIndex >= vec.pages) return false;
     const int kDim = (maxDim > 0 && maxDim < 2000) ? maxDim : 2000;
     int pdfPage = pageIndex;
     double x0 = vec.l, y0 = vec.b, x1 = vec.r, y1 = vec.t;
