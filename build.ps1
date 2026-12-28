@@ -107,7 +107,7 @@ try {
     $libs = @(
         '-static', '-static-libgcc', '-static-libstdc++',
         '-lgdiplus', '-lwindowscodecs', '-lwinhttp', '-lole32', '-loleaut32', '-luuid',
-        '-ldwmapi', '-lshlwapi', '-lcomdlg32', '-lshell32', '-lcomctl32',
+        '-ldwmapi', '-lshlwapi', '-lcomdlg32', '-lshell32', '-lcomctl32', '-lwinspool',
         '-luxtheme', '-lz',
         '-lgdi32', '-luser32', '-ladvapi32'
     )

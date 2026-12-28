@@ -4065,6 +4065,37 @@ bool PdfPageSizePts(const std::wstring& path, double* outW, double* outH) {
     return *outW > 0 && *outH > 0;
 }
 
+// 所有页的可见框尺寸（pt，已按页面旋转交换宽高），给 PDF 打印对话框排版用
+bool PdfPageSizesPts(const std::wstring& path, std::vector<std::pair<double, double>>& out) {
+    out.clear();
+    PdfDocRef ref;
+    if (!AcquirePdfDoc(path, ref)) return false;
+    out.reserve(ref.pages.size());
+    for (const PageRef& p : ref.pages) {
+        double box[4] = {p.mb[0], p.mb[1], p.mb[2], p.mb[3]};
+        if (p.hasCrop) {
+            double cx0 = std::max(std::min(p.cb[0], p.cb[2]), std::min(p.mb[0], p.mb[2]));
+            double cx1 = std::min(std::max(p.cb[0], p.cb[2]), std::max(p.mb[0], p.mb[2]));
+            double cy0 = std::max(std::min(p.cb[1], p.cb[3]), std::min(p.mb[1], p.mb[3]));
+            double cy1 = std::min(std::max(p.cb[1], p.cb[3]), std::max(p.mb[1], p.mb[3]));
+            if (cx1 - cx0 > 1 && cy1 - cy0 > 1) {
+                box[0] = cx0;
+                box[1] = cy0;
+                box[2] = cx1;
+                box[3] = cy1;
+            }
+        }
+        double uu = p.userUnit > 0 ? p.userUnit : 1.0;
+        double w = (box[2] - box[0]) * uu;
+        double h = (box[3] - box[1]) * uu;
+        if (w <= 0) w = 595;
+        if (h <= 0) h = 842;
+        if (p.rotate == 90 || p.rotate == 270) std::swap(w, h);
+        out.emplace_back(w, h);
+    }
+    return !out.empty();
+}
+
 // 一次性的可见框覆盖（CorelDRAW 导出的 PDF 页面框和内容范围可能对不上）
 static bool g_boxOverrideOn = false;
 static double g_boxOverride[4] = {0, 0, 0, 0};

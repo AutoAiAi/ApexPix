@@ -1328,6 +1328,7 @@ void ViewerApp::PaintFrame(Graphics& g, int w, int h) {
     PaintUpdateCard(g);
     PaintPrintPreview(g);
     PaintCadPrint(g);
+    PaintPdfPrint(g);
     PaintAbout(g);
 }
 
@@ -2755,4 +2756,558 @@ void ViewerApp::PaintCadPrint(Graphics& g) {
     }
 
     g.ResetClip();
+}
+
+void ViewerApp::PaintPdfPrint(Graphics& g) {
+    if (!pdfPrintOpen_) return;
+    PdfPrintLayout();
+    PdfPrintEnsurePreview();
+
+    const Color kBg(255, 240, 240, 240);
+    const Color kWhite(255, 255, 255, 255);
+    const Color kText(255, 27, 27, 27);
+    const Color kMuted(255, 105, 105, 105);
+    const Color kDisabled(255, 145, 145, 145);
+    const Color kAccent(255, 0, 103, 192);
+    const Color kBorder(255, 122, 122, 122);
+    const Color kBorderLight(255, 208, 208, 208);
+    const Color kHover(255, 229, 241, 251);
+    const Color kSelFill(255, 204, 232, 255);
+    const Color kErr(255, 196, 43, 28);
+    const int pad = S(14);
+
+    SolidBrush bg(kBg);
+    g.FillRectangle(&bg, 0.0f, 0.0f, (REAL)W_, (REAL)H_);
+
+    auto fillRect = [&](const RECT& rc, const Color& c) {
+        if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+        SolidBrush b(c);
+        g.FillRectangle(&b, (REAL)rc.left, (REAL)rc.top, (REAL)(rc.right - rc.left),
+                        (REAL)(rc.bottom - rc.top));
+    };
+    auto strokeRect = [&](const RECT& rc, const Color& c, float w) {
+        if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+        Pen p(c, w);
+        g.DrawRectangle(&p, (REAL)rc.left + w * 0.5f, (REAL)rc.top + w * 0.5f,
+                        (REAL)(rc.right - rc.left) - w, (REAL)(rc.bottom - rc.top) - w);
+    };
+    auto rct = [](const RECT& r) {
+        return RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
+    };
+
+    auto drawButton = [&](const RECT& rc, const std::wstring& label, bool primary, bool hot) {
+        if (rc.right <= rc.left) return;
+        fillRect(rc, hot ? kHover : kWhite);
+        strokeRect(rc, primary ? kAccent : (hot ? kAccent : kBorder), primary ? SF(2.0f) : 1.0f);
+        Text(g, label, primary ? fBold_ : fBody_, rct(rc), kText, 1);
+    };
+    auto drawCheckbox = [&](const RECT& rc, bool checked, const std::wstring& label) {
+        if (rc.right <= rc.left) return;
+        const float bs = SF(16.0f);
+        const float bx = (REAL)rc.left + SF(1.0f);
+        const float by = (REAL)rc.top + ((REAL)(rc.bottom - rc.top) - bs) * 0.5f;
+        RectF box(bx, by, bs, bs);
+        SolidBrush wb(kWhite);
+        g.FillRectangle(&wb, box);
+        Pen bp(kBorder, 1.0f);
+        g.DrawRectangle(&bp, bx + 0.5f, by + 0.5f, bs - 1.0f, bs - 1.0f);
+        if (checked) {
+            Pen cp(kAccent, std::max(1.6f, SF(1.8f)));
+            cp.SetStartCap(LineCapRound);
+            cp.SetEndCap(LineCapRound);
+            g.DrawLine(&cp, bx + bs * 0.22f, by + bs * 0.52f, bx + bs * 0.44f, by + bs * 0.74f);
+            g.DrawLine(&cp, bx + bs * 0.44f, by + bs * 0.74f, bx + bs * 0.80f, by + bs * 0.28f);
+        }
+        Text(g, label, fBody_,
+             RectF(bx + bs + SF(6.0f), (REAL)rc.top, (REAL)(rc.right - rc.left) - bs - SF(8.0f),
+                   (REAL)(rc.bottom - rc.top)),
+             kText, 0);
+    };
+    auto drawRadio = [&](const RECT& rc, bool selected, const std::wstring& label, bool enabled = true) {
+        if (rc.right <= rc.left) return;
+        const float d = SF(16.0f);
+        const float cx = (REAL)rc.left + SF(1.0f);
+        const float cy = (REAL)rc.top + ((REAL)(rc.bottom - rc.top) - d) * 0.5f;
+        SolidBrush wb(kWhite);
+        g.FillEllipse(&wb, cx, cy, d, d);
+        Pen bp(enabled ? kBorder : kBorderLight, 1.0f);
+        g.DrawEllipse(&bp, cx + 0.5f, cy + 0.5f, d - 1.0f, d - 1.0f);
+        if (selected) {
+            SolidBrush dot(kAccent);
+            float id = d * 0.46f;
+            g.FillEllipse(&dot, cx + (d - id) * 0.5f, cy + (d - id) * 0.5f, id, id);
+        }
+        Text(g, label, fBody_,
+             RectF(cx + d + SF(7.0f), (REAL)rc.top, (REAL)(rc.right - rc.left) - d - SF(9.0f),
+                   (REAL)(rc.bottom - rc.top)),
+             enabled ? kText : kDisabled, 0);
+    };
+    auto drawEdit = [&](const RECT& rc, const std::wstring& text, bool focused,
+                        bool enabled = true, const Color& fg = Color(255, 27, 27, 27),
+                        bool selectAll = false) {
+        if (rc.right <= rc.left) return;
+        fillRect(rc, enabled ? kWhite : Color(255, 230, 230, 230));
+        strokeRect(rc, focused ? kAccent : kBorder, focused ? SF(2.0f) : 1.0f);
+        const float tx = (REAL)rc.left + SF(6.0f);
+        const float tw = (REAL)(rc.right - rc.left) - SF(12.0f);
+        if (focused && selectAll && !text.empty()) {
+            SizeF sz = MeasureText(g, text, fBody_);
+            SolidBrush sb(kSelFill);
+            g.FillRectangle(&sb, tx - SF(1.0f), (REAL)rc.top + SF(4.0f),
+                            std::min(sz.Width, tw) + SF(2.0f),
+                            (REAL)(rc.bottom - rc.top) - SF(8.0f));
+        }
+        Text(g, text, fBody_, RectF(tx, (REAL)rc.top, tw, (REAL)(rc.bottom - rc.top)),
+             enabled ? fg : kDisabled, 0);
+        if (focused) {
+            SizeF sz = MeasureText(g, text, fBody_);
+            float cx = (selectAll && !text.empty())
+                           ? tx + std::min(sz.Width, tw) + SF(2.0f)
+                           : std::min(tx + sz.Width, (REAL)rc.right - SF(6.0f));
+            Pen cp(kText, std::max(1.0f, SF(1.0f)));
+            g.DrawLine(&cp, cx + SF(1.0f), (REAL)rc.top + SF(5.0f), cx + SF(1.0f),
+                       (REAL)rc.bottom - SF(5.0f));
+        }
+    };
+    auto drawCombo = [&](const RECT& rc, const std::wstring& text, bool open, bool enabled = true) {
+        if (rc.right <= rc.left) return;
+        fillRect(rc, enabled ? kWhite : Color(255, 230, 230, 230));
+        strokeRect(rc, open ? kAccent : kBorder, open ? SF(2.0f) : 1.0f);
+        const float arrowW = SF(24.0f);
+        const float ax = (REAL)rc.right - arrowW;
+        Pen sep(kBorderLight, 1.0f);
+        g.DrawLine(&sep, ax, (REAL)rc.top + 1.0f, ax, (REAL)rc.bottom - 1.0f);
+        Text(g, text, fBody_, RectF((REAL)rc.left + SF(8.0f), (REAL)rc.top,
+                                     (REAL)(rc.right - rc.left) - arrowW - SF(10.0f),
+                                     (REAL)(rc.bottom - rc.top)),
+             enabled ? kText : kDisabled, 0);
+        float cx = ax + arrowW * 0.5f, cy = ((REAL)rc.top + (REAL)rc.bottom) * 0.5f;
+        Pen ap(kText, std::max(1.2f, SF(1.3f)));
+        g.DrawLine(&ap, cx - SF(4.5f), cy - SF(2.0f), cx, cy + SF(2.5f));
+        g.DrawLine(&ap, cx, cy + SF(2.5f), cx + SF(4.5f), cy - SF(2.0f));
+    };
+    auto drawSep = [&](float y, float x0, float x1) {
+        Pen p(kBorderLight, 1.0f);
+        g.DrawLine(&p, x0, y, x1, y);
+    };
+
+    const REAL leftX = (REAL)pad;
+    const REAL leftR = (REAL)(pdfPrintLeftW_ - pad);
+    const REAL rx = (REAL)pdfPrintRightX_;
+    const REAL rw = (REAL)pdfPrintRightW_;
+
+    // ===== 顶部：打印机、份数、灰度、节省墨水 =====
+    {
+        const RECT& rc = pdfPrintRcPrinter_;
+        Text(g, Tr(L"打印机(N):"), fBody_,
+             RectF(leftX, (REAL)rc.top - SF(1.0f), SF(72.0f), (REAL)(rc.bottom - rc.top) + SF(2.0f)),
+             kText, 0);
+        std::wstring pn = pdfPrintPrinter_;
+        if (pn.empty()) pn = Tr(L"未检测到打印机");
+        drawCombo(rc, pn, pdfPrintComboDrop_ == 1, !pn.empty());
+        drawButton(pdfPrintRcProp_, Tr(L"属性(P)"), false, pdfPrintHover_ == 2);
+        drawButton(pdfPrintRcAdv_, Tr(L"高级(D)"), false, pdfPrintHover_ == 3);
+        const std::wstring hl = Tr(L"帮助(H)");
+        SizeF hsz = MeasureText(g, hl, fBody_);
+        RectF hr = rct(pdfPrintRcHelp_);
+        Text(g, hl, fBody_, hr, kAccent, 2);
+        Pen up(kAccent, 1.0f);
+        g.DrawLine(&up, hr.X + hr.Width - hsz.Width, hr.Y + hr.Height * 0.5f + SF(8.0f),
+                   hr.X + hr.Width, hr.Y + hr.Height * 0.5f + SF(8.0f));
+
+        Text(g, Tr(L"份数(C):"), fBody_,
+             RectF(leftX, (REAL)pdfPrintRcCopies_.top, SF(64.0f),
+                   (REAL)(pdfPrintRcCopies_.bottom - pdfPrintRcCopies_.top)),
+             kText, 0);
+        std::wstring cp = (pdfPrintFocus_ == 1) ? pdfPrintEdit_ : std::to_wstring(pdfPrintCopies_);
+        drawEdit(pdfPrintRcCopies_, cp, pdfPrintFocus_ == 1, true,
+                 pdfPrintFocus_ == 1 ? kText : Color(255, 27, 27, 27),
+                 pdfPrintFocus_ == 1 && pdfPrintEditAll_);
+        fillRect(pdfPrintRcCopiesUp_, kWhite);
+        fillRect(pdfPrintRcCopiesDown_, kWhite);
+        strokeRect(pdfPrintRcCopiesUp_, kBorder, 1.0f);
+        strokeRect(pdfPrintRcCopiesDown_, kBorder, 1.0f);
+        {
+            float mx = ((REAL)pdfPrintRcCopiesUp_.left + (REAL)pdfPrintRcCopiesUp_.right) * 0.5f;
+            float my = ((REAL)pdfPrintRcCopiesUp_.top + (REAL)pdfPrintRcCopiesUp_.bottom) * 0.5f;
+            Pen ap(kText, std::max(1.0f, SF(1.1f)));
+            g.DrawLine(&ap, mx - SF(4.0f), my + SF(2.0f), mx, my - SF(2.0f));
+            g.DrawLine(&ap, mx, my - SF(2.0f), mx + SF(4.0f), my + SF(2.0f));
+            my = ((REAL)pdfPrintRcCopiesDown_.top + (REAL)pdfPrintRcCopiesDown_.bottom) * 0.5f;
+            g.DrawLine(&ap, mx - SF(4.0f), my - SF(2.0f), mx, my + SF(2.0f));
+            g.DrawLine(&ap, mx, my + SF(2.0f), mx + SF(4.0f), my - SF(2.0f));
+        }
+        drawCheckbox(pdfPrintRcGray_, pdfPrintGray_, Tr(L"灰度(黑白色)打印(Y)"));
+        drawCheckbox(pdfPrintRcSaver_, pdfPrintSaver_, Tr(L"节省墨水/墨粉"));
+        drawSep((REAL)(pdfPrintYPages_ - S(8)), leftX, leftR);
+    }
+
+    // ===== 要打印的页面 =====
+    {
+        Text(g, Tr(L"要打印的页面"), fBold_,
+             RectF(leftX, (REAL)pdfPrintYPages_, SF(240.0f), SF(22.0f)), kText, 0);
+        drawRadio(pdfPrintRcRangeAll_, pdfPrintRange_ == 0, Tr(L"所有页面(A)"));
+        drawRadio(pdfPrintRcRangeCur_, pdfPrintRange_ == 1, Tr(L"当前页面(U)"),
+                  doc_.pageCount > 1);
+        drawRadio(pdfPrintRcRangeCustom_, pdfPrintRange_ == 2, Tr(L"页面(G)"));
+        std::wstring pt = (pdfPrintFocus_ == 2) ? pdfPrintEdit_ : pdfPrintPagesText_;
+        drawEdit(pdfPrintRcPagesEdit_, pt, pdfPrintFocus_ == 2, pdfPrintRange_ == 2, kText,
+                 pdfPrintFocus_ == 2 && pdfPrintEditAll_);
+        if (pdfPrintRange_ == 2 && !pdfPrintRangeValid_) {
+            Text(g, Tr(L"页码格式无效"), fSmall_,
+                 RectF((REAL)pdfPrintRcPagesEdit_.right + SF(8.0f),
+                       (REAL)pdfPrintRcPagesEdit_.top, SF(150.0f),
+                       (REAL)(pdfPrintRcPagesEdit_.bottom - pdfPrintRcPagesEdit_.top)),
+                 kErr, 0);
+        }
+        // 更多选项
+        Text(g, pdfPrintMore_ ? L"▾" : L"▸", fSmall_,
+             RectF(leftX + SF(2.0f), (REAL)pdfPrintRcMore_.top, SF(16.0f),
+                   (REAL)(pdfPrintRcMore_.bottom - pdfPrintRcMore_.top)),
+             kText, 1, false);
+        Text(g, Tr(L"更多选项"), fBody_,
+             RectF(leftX + SF(20.0f), (REAL)pdfPrintRcMore_.top,
+                   (REAL)(pdfPrintRcMore_.right - pdfPrintRcMore_.left) - SF(20.0f),
+                   (REAL)(pdfPrintRcMore_.bottom - pdfPrintRcMore_.top)),
+             kText, 0);
+        drawSep((REAL)(pdfPrintYSize_ - S(8)), leftX, leftR);
+    }
+
+    // ===== 调整页面大小和处理页面 =====
+    {
+        Text(g, Tr(L"调整页面大小和处理页面"), fBold_,
+             RectF(leftX, (REAL)pdfPrintYSize_, SF(280.0f), SF(22.0f)), kText, 0);
+        // 小信息图标
+        float ix = leftX + SF(214.0f), iy = (REAL)pdfPrintYSize_ + SF(11.0f);
+        Pen ip(kMuted, 1.0f);
+        g.DrawEllipse(&ip, ix - SF(7.0f), iy - SF(7.0f), SF(14.0f), SF(14.0f));
+        Text(g, L"i", fTiny_, RectF(ix - SF(7.0f), iy - SF(8.0f), SF(14.0f), SF(16.0f)), kMuted, 1);
+
+        const wchar_t* modes[4] = {Tr(L"大小"), Tr(L"海报"), Tr(L"多页"), Tr(L"小册子")};
+        for (int i = 0; i < 4; ++i) {
+            const RECT& rc = pdfPrintRcMode_[i];
+            if (rc.right <= rc.left) continue;
+            const bool sel = pdfPrintSizeMode_ == i;
+            const bool hot = pdfPrintHover_ == 18 + i;
+            fillRect(rc, sel ? kWhite : (hot ? kHover : kWhite));
+            strokeRect(rc, sel ? kAccent : (hot ? kAccent : kBorder), sel ? SF(2.0f) : 1.0f);
+            Text(g, modes[i], sel ? fBold_ : fBody_, rct(rc), kText, 1);
+        }
+
+        const float sx0 = leftX;
+        if (pdfPrintSizeMode_ == 0) {
+            drawRadio(pdfPrintRcFit_, pdfPrintScaleMode_ == 0, Tr(L"适合"));
+            drawRadio(pdfPrintRcActual_, pdfPrintScaleMode_ == 1, Tr(L"实际大小"));
+            drawRadio(pdfPrintRcShrink_, pdfPrintScaleMode_ == 2, Tr(L"缩小过大的页面"));
+            drawRadio(pdfPrintRcCustom_, pdfPrintScaleMode_ == 3, Tr(L"自定义比例"));
+            wchar_t sbuf[32];
+            if (std::fabs(pdfPrintScalePct_ - floor(pdfPrintScalePct_ + 0.5)) < 0.05)
+                swprintf(sbuf, 32, L"%d", (int)floor(pdfPrintScalePct_ + 0.5));
+            else
+                swprintf(sbuf, 32, L"%.1f", pdfPrintScalePct_);
+            std::wstring st = (pdfPrintFocus_ == 3) ? pdfPrintEdit_ : sbuf;
+            drawEdit(pdfPrintRcScaleEdit_, st, pdfPrintFocus_ == 3, pdfPrintScaleMode_ == 3, kText,
+                     pdfPrintFocus_ == 3 && pdfPrintEditAll_);
+            Text(g, L"%", fBody_,
+                 RectF((REAL)pdfPrintRcScaleEdit_.right + SF(6.0f),
+                       (REAL)pdfPrintRcScaleEdit_.top, SF(24.0f),
+                       (REAL)(pdfPrintRcScaleEdit_.bottom - pdfPrintRcScaleEdit_.top)),
+                 kText, 0);
+            drawCheckbox(pdfPrintRcPaperByPdf_, pdfPrintPaperByPdf_,
+                         Tr(L"按照 PDF 页面大小选择纸张来源(Z)"));
+        } else if (pdfPrintSizeMode_ == 1) {
+            const int sy = pdfPrintRcPoster_[0].top - S(32);
+            Text(g, Tr(L"平铺打印：每页放大后拆分到多张纸上"), fBody_,
+                 RectF(sx0, (REAL)sy, leftR - sx0, SF(22.0f)), kMuted, 0);
+            static const wchar_t* kG[3] = {L"2 x 2", L"3 x 3", L"4 x 4"};
+            for (int i = 0; i < 3; ++i) {
+                const RECT& rc = pdfPrintRcPoster_[i];
+                bool sel = pdfPrintPosterGrid_ == i + 2;
+                fillRect(rc, kWhite);
+                strokeRect(rc, sel ? kAccent : kBorder, sel ? SF(2.0f) : 1.0f);
+                Text(g, kG[i], sel ? fBold_ : fBody_, rct(rc), kText, 1);
+            }
+            drawCheckbox(pdfPrintRcPosterCut_, pdfPrintPosterCut_, Tr(L"打印裁剪标记"));
+        } else if (pdfPrintSizeMode_ == 2) {
+            const int sy = pdfPrintRcNup_[0].top - S(30);
+            Text(g, Tr(L"每张纸的页数"), fBody_,
+                 RectF(sx0, (REAL)sy, leftR - sx0, SF(22.0f)), kText, 0);
+            static const int kN[6] = {1, 2, 4, 6, 9, 16};
+            wchar_t lb[32];
+            for (int i = 0; i < 6; ++i) {
+                swprintf(lb, 32, L"%d 页", kN[i]);
+                const RECT& rc = pdfPrintRcNup_[i];
+                bool sel = pdfPrintNup_ == kN[i];
+                fillRect(rc, sel ? kWhite : kWhite);
+                strokeRect(rc, sel ? kAccent : kBorder, sel ? SF(2.0f) : 1.0f);
+                Text(g, lb, sel ? fBold_ : fBody_, rct(rc), kText, 1);
+            }
+            wchar_t sum[128];
+            swprintf(sum, 128, Tr(L"每张纸按从左到右、从上到下排列 %d 页"), pdfPrintNup_);
+            Text(g, sum, fSmall_,
+                 RectF(sx0, (REAL)(pdfPrintRcNup_[0].bottom + S(10)), leftR - sx0, SF(20.0f)),
+                 kMuted, 0);
+        } else {
+            const int sy = pdfPrintRcMode_[0].bottom + S(14);
+            Text(g, Tr(L"每张纸打印 2 页，按对折装订顺序重新排列页面。"), fBody_,
+                 RectF(sx0, (REAL)sy, leftR - sx0, SF(22.0f)), kText, 0);
+            Text(g, Tr(L"打印后从中间对折，即可按页码顺序装订成册（建议双面打印）。"), fBody_,
+                 RectF(sx0, (REAL)(sy + S(26)), leftR - sx0, SF(22.0f)), kMuted, 0);
+        }
+        drawSep((REAL)(pdfPrintYOrient_ - S(12)), leftX, leftR);
+    }
+
+    // ===== 方向 =====
+    {
+        Text(g, Tr(L"方向:"), fBold_,
+             RectF(leftX, (REAL)pdfPrintYOrient_, SF(120.0f), SF(22.0f)), kText, 0);
+        drawRadio(pdfPrintRcOrient_[0], pdfPrintOrientMode_ == 0, Tr(L"自动纵向/横向(B)"));
+        drawRadio(pdfPrintRcOrient_[1], pdfPrintOrientMode_ == 1, Tr(L"纵向"));
+        drawRadio(pdfPrintRcOrient_[2], pdfPrintOrientMode_ == 2, Tr(L"横向"));
+    }
+
+    // ===== 右侧：注释和表单 + 预览 =====
+    {
+        Pen vp(kBorderLight, 1.0f);
+        g.DrawLine(&vp, rx - SF(9.0f), (REAL)pdfPrintYPages_, rx - SF(9.0f),
+                   (REAL)(H_ - S(60)));
+
+        const REAL ry = (REAL)pdfPrintRcAnnot_.top - SF(26.0f);
+        Text(g, Tr(L"注释和表单(M)"), fBold_, RectF(rx, ry, rw, SF(22.0f)), kText, 0);
+        static const wchar_t* kAnnot[3] = {Tr(L"文档和标记"), Tr(L"文档"), Tr(L"仅标记")};
+        int ai = std::max(0, std::min(2, pdfPrintAnnot_));
+        drawCombo(pdfPrintRcAnnot_, kAnnot[ai], pdfPrintComboDrop_ == 2, true);
+        drawButton(pdfPrintRcAnnotBtn_, Tr(L"小结注释(T)"), false, pdfPrintHover_ == 42);
+        if (!pdfPrintHint_.empty()) {
+            Text(g, pdfPrintHint_, fSmall_,
+                 RectF(rx, (REAL)pdfPrintRcAnnotBtn_.bottom + SF(5.0f), rw, SF(18.0f)),
+                 kMuted, 0);
+        }
+
+        // 比例与纸张尺寸
+        double shownPct = 100.0;
+        float wmm = 210.0f, hmm = 297.0f;
+        if (!pdfPrintJobs_.empty() && pdfPrintPreviewPage_ >= 0 &&
+            pdfPrintPreviewPage_ < (int)pdfPrintJobs_.size()) {
+            const PdfPrintJob& job = pdfPrintJobs_[(size_t)pdfPrintPreviewPage_];
+            shownPct = (double)PdfPrintScaleForJob(job) * 100.0;
+            PdfPrintJobPaperMm(job, &wmm, &hmm);
+        }
+        const REAL scaleY = (REAL)pdfPrintRcAnnotBtn_.bottom + SF(34.0f);
+        wchar_t pctBuf[64];
+        if (std::fabs(shownPct - floor(shownPct + 0.5)) < 0.05)
+            swprintf(pctBuf, 64, Tr(L"比例: %d%%"), (int)floor(shownPct + 0.5));
+        else
+            swprintf(pctBuf, 64, Tr(L"比例: %.1f%%"), shownPct);
+        Text(g, pctBuf, fBold_, RectF(rx, scaleY, rw, SF(22.0f)), kText, 0);
+        auto cmNum = [](float mm) -> std::wstring {
+            float cm = mm / 10.0f;
+            wchar_t b[32];
+            if (std::fabs(cm - (float)floor(cm + 0.5f)) < 0.05f)
+                swprintf(b, 32, L"%d", (int)floor(cm + 0.5f));
+            else
+                swprintf(b, 32, L"%.1f", cm);
+            return b;
+        };
+        std::wstring dims = cmNum(wmm) + L" x " + cmNum(hmm) + L" " + Tr(L"厘米");
+        Text(g, dims, fSmall_, RectF(rx, scaleY + SF(26.0f), rw, SF(20.0f)), kMuted, 0);
+
+        // 白纸预览 + 投影
+        const RectF paper = rct(pdfPrintRcPaper_);
+        for (int i = 6; i >= 1; --i)
+            FillRR(g, RectF(paper.X - i * 1.2f, paper.Y - i * 1.2f + SF(4.0f),
+                            paper.Width + i * 2.4f, paper.Height + i * 2.4f),
+                   SF(1.5f), Color((BYTE)(8 + i * 6), 0, 0, 0));
+        SolidBrush wp(kWhite);
+        g.FillRectangle(&wp, paper);
+        if (pdfPrintSheet_) {
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+            g.DrawImage(pdfPrintSheet_, paper, 0.0f, 0.0f, (REAL)pdfPrintSheet_->GetWidth(),
+                        (REAL)pdfPrintSheet_->GetHeight(), UnitPixel);
+        } else {
+            std::wstring msg = pdfPrintJobs_.empty()
+                                   ? Tr(L"没有可打印的页面，请检查页码范围")
+                                   : Tr(L"正在渲染预览…");
+            Text(g, msg, fBody_, paper, kMuted, 1);
+        }
+        Pen edge(Color(255, 90, 90, 90), 1.0f);
+        g.DrawRectangle(&edge, paper.X, paper.Y, paper.Width, paper.Height);
+
+        // 预览翻页按钮、滑轨、页码
+        const int total = (int)pdfPrintJobs_.size();
+        auto navBtn = [&](const RECT& rc, const wchar_t* glyph, bool enabled, bool hot) {
+            fillRect(rc, hot && enabled ? kHover : kWhite);
+            strokeRect(rc, hot && enabled ? kAccent : kBorder, 1.0f);
+            Text(g, glyph, fBody_, rct(rc), enabled ? kText : kDisabled, 1, false);
+        };
+        navBtn(pdfPrintRcPrev_, L"‹", pdfPrintPreviewPage_ > 0, pdfPrintHover_ == 46);
+        navBtn(pdfPrintRcNext_, L"›", pdfPrintPreviewPage_ < total - 1, pdfPrintHover_ == 47);
+        {
+            float x0 = (REAL)pdfPrintRcPrev_.right + SF(10.0f);
+            float x1 = (REAL)pdfPrintRcNext_.left - SF(10.0f);
+            float ty = ((REAL)pdfPrintRcPrev_.top + (REAL)pdfPrintRcPrev_.bottom) * 0.5f;
+            Pen track(Color(255, 200, 200, 200), std::max(1.5f, SF(3.0f)));
+            g.DrawLine(&track, x0, ty, x1, ty);
+            float frac = (total > 1) ? (float)pdfPrintPreviewPage_ / (float)(total - 1) : 0.0f;
+            float tw = SF(26.0f);
+            float tx = x0 + (x1 - x0 - tw) * std::max(0.0f, std::min(1.0f, frac));
+            FillRR(g, RectF(tx, ty - SF(4.0f), tw, SF(8.0f)), SF(4.0f),
+                   total > 0 ? kAccent : Color(255, 170, 170, 170));
+        }
+        {
+            wchar_t pg[128] = L"";
+            const int srcTotal = std::max(1, doc_.pageCount > 0 ? doc_.pageCount : 1);
+            if (total > 0 && pdfPrintPreviewPage_ >= 0 && pdfPrintPreviewPage_ < total) {
+                const PdfPrintJob& job = pdfPrintJobs_[(size_t)pdfPrintPreviewPage_];
+                int first = -1, last = -1;
+                for (int v : job.pages) {
+                    if (v < 0) continue;
+                    if (first < 0) first = v;
+                    last = v;
+                }
+                if (first < 0) first = 0;
+                if (pdfPrintSizeMode_ == 1) {
+                    swprintf(pg, 128, Tr(L"第 %d 页，共 %d 页（拼块 %d/%d）"), first + 1, srcTotal,
+                             pdfPrintPreviewPage_ % (pdfPrintPosterGrid_ * pdfPrintPosterGrid_) + 1,
+                             pdfPrintPosterGrid_ * pdfPrintPosterGrid_);
+                } else if (pdfPrintSizeMode_ == 2 && last > first) {
+                    swprintf(pg, 128, Tr(L"第 %d-%d 页，共 %d 页（第 %d/%d 张）"), first + 1,
+                             last + 1, srcTotal, pdfPrintPreviewPage_ + 1, total);
+                } else if (pdfPrintSizeMode_ == 3) {
+                    swprintf(pg, 128, Tr(L"第 %d 页，共 %d 页（第 %d/%d 张）"), first + 1, srcTotal,
+                             pdfPrintPreviewPage_ + 1, total);
+                } else {
+                    swprintf(pg, 128, Tr(L"第 %d 页，共 %d 页"), first + 1, srcTotal);
+                }
+            } else {
+                swprintf(pg, 128, Tr(L"第 0 页，共 %d 页"), srcTotal);
+            }
+            Text(g, pg, fBody_, RectF(rx, (REAL)(H_ - S(64)), rw, SF(24.0f)), kText, 1, false);
+        }
+    }
+
+    // ===== 底部按钮 =====
+    drawButton(pdfPrintRcPageSetup_, Tr(L"页面设置(S)..."), false, pdfPrintHover_ == 43);
+    drawButton(pdfPrintRcPrint_, Tr(L"打印"), true, pdfPrintHover_ == 44);
+    drawButton(pdfPrintRcCancel_, Tr(L"取消"), false, pdfPrintHover_ == 45);
+
+    // ===== 浮出菜单：打印机下拉 =====
+    if (pdfPrintComboDrop_ == 1 && pdfPrintPrinterCount_ > 0) {
+        RECT rc = pdfPrintRcPrinterDrop_;
+        RectF r = rct(rc);
+        for (int i = 4; i >= 1; --i)
+            FillRR(g, RectF(r.X - i, r.Y - i + SF(3.0f), r.Width + i * 2.0f, r.Height + i * 2.0f),
+                   SF(2.0f), Color((BYTE)(10 + i * 9), 0, 0, 0));
+        fillRect(rc, kWhite);
+        strokeRect(rc, kBorder, 1.0f);
+        for (int i = 0; i < pdfPrintPrinterCount_; ++i) {
+            RECT ir = pdfPrintRcPrinterItem_[i];
+            bool hot = pdfPrintHover_ == 200 + i;
+            bool cur = (i < (int)pdfPrintPrinters_.size() &&
+                        _wcsicmp(pdfPrintPrinters_[(size_t)i].c_str(), pdfPrintPrinter_.c_str()) == 0);
+            if (hot) fillRect(ir, kHover);
+            Text(g, pdfPrintPrinters_[(size_t)i], fBody_, rct(ir), kText, 0);
+            if (cur) {
+                Pen cp(kAccent, std::max(1.5f, SF(1.7f)));
+                float cx = (REAL)ir.right - SF(18.0f), cy = ((REAL)ir.top + (REAL)ir.bottom) * 0.5f;
+                g.DrawLine(&cp, cx - SF(5.0f), cy, cx - SF(1.0f), cy + SF(4.0f));
+                g.DrawLine(&cp, cx - SF(1.0f), cy + SF(4.0f), cx + SF(6.0f), cy - SF(5.0f));
+            }
+        }
+    }
+
+    // ===== 浮出菜单：注释和表单下拉 =====
+    if (pdfPrintComboDrop_ == 2) {
+        RECT rc = pdfPrintRcAnnotDrop_;
+        RectF r = rct(rc);
+        for (int i = 4; i >= 1; --i)
+            FillRR(g, RectF(r.X - i, r.Y - i + SF(3.0f), r.Width + i * 2.0f, r.Height + i * 2.0f),
+                   SF(2.0f), Color((BYTE)(10 + i * 9), 0, 0, 0));
+        fillRect(rc, kWhite);
+        strokeRect(rc, kBorder, 1.0f);
+        static const wchar_t* kAnnot[3] = {Tr(L"文档和标记"), Tr(L"文档"), Tr(L"仅标记")};
+        for (int i = 0; i < 3; ++i) {
+            RECT ir = pdfPrintRcAnnotItem_[i];
+            bool hot = pdfPrintHover_ == 300 + i;
+            bool cur = pdfPrintAnnot_ == i;
+            if (hot) fillRect(ir, kHover);
+            Text(g, kAnnot[i], fBody_, rct(ir), kText, 0);
+            if (cur) {
+                Pen cp(kAccent, std::max(1.5f, SF(1.7f)));
+                float cx = (REAL)ir.right - SF(18.0f), cy = ((REAL)ir.top + (REAL)ir.bottom) * 0.5f;
+                g.DrawLine(&cp, cx - SF(5.0f), cy, cx - SF(1.0f), cy + SF(4.0f));
+                g.DrawLine(&cp, cx - SF(1.0f), cy + SF(4.0f), cx + SF(6.0f), cy - SF(5.0f));
+            }
+        }
+    }
+
+    // ===== 浮出菜单：页面设置纸张 =====
+    if (pdfPrintPaperPop_) {
+        RECT rc = pdfPrintRcPaperPop_;
+        RectF r = rct(rc);
+        for (int i = 4; i >= 1; --i)
+            FillRR(g, RectF(r.X - i, r.Y - i + SF(3.0f), r.Width + i * 2.0f, r.Height + i * 2.0f),
+                   SF(2.0f), Color((BYTE)(10 + i * 9), 0, 0, 0));
+        fillRect(rc, kWhite);
+        strokeRect(rc, kBorder, 1.0f);
+        Text(g, Tr(L"纸张大小"), fBold_,
+             RectF(r.X + SF(10.0f), r.Y + SF(4.0f), r.Width - SF(20.0f), SF(26.0f)), kText, 0);
+        static const wchar_t* kPaperName[4] = {L"A4", L"A3", L"A5", L"Letter"};
+        static const wchar_t* kPaperDim[4] = {L"21 × 29.7 厘米", L"29.7 × 42 厘米",
+                                              L"14.8 × 21 厘米", L"21.6 × 27.9 厘米"};
+        for (int i = 0; i < 4; ++i) {
+            RECT ir = pdfPrintRcPaperItem_[i];
+            bool hot = pdfPrintHover_ == 48 + i;
+            bool cur = pdfPrintPaper_ == i;
+            if (hot) fillRect(ir, kHover);
+            Text(g, kPaperName[i], cur ? fBold_ : fBody_,
+                 RectF((REAL)ir.left + SF(10.0f), (REAL)ir.top, SF(56.0f),
+                       (REAL)(ir.bottom - ir.top)),
+                 cur ? kAccent : kText, 0);
+            Text(g, kPaperDim[i], fSmall_,
+                 RectF((REAL)ir.left + SF(66.0f), (REAL)ir.top, (REAL)(ir.right - ir.left) - SF(74.0f),
+                       (REAL)(ir.bottom - ir.top)),
+                 kMuted, 0);
+            if (cur) {
+                Pen cp(kAccent, std::max(1.5f, SF(1.7f)));
+                float cx = (REAL)ir.right - SF(14.0f), cy = ((REAL)ir.top + (REAL)ir.bottom) * 0.5f;
+                g.DrawLine(&cp, cx - SF(5.0f), cy, cx - SF(1.0f), cy + SF(4.0f));
+                g.DrawLine(&cp, cx - SF(1.0f), cy + SF(4.0f), cx + SF(6.0f), cy - SF(5.0f));
+            }
+        }
+    }
+
+    // ===== 浮出菜单：更多选项（奇偶页） =====
+    if (pdfPrintMore_) {
+        RECT rc = pdfPrintRcMorePop_;
+        RectF r = rct(rc);
+        for (int i = 4; i >= 1; --i)
+            FillRR(g, RectF(r.X - i, r.Y - i + SF(3.0f), r.Width + i * 2.0f, r.Height + i * 2.0f),
+                   SF(2.0f), Color((BYTE)(10 + i * 9), 0, 0, 0));
+        fillRect(rc, kWhite);
+        strokeRect(rc, kBorder, 1.0f);
+        static const wchar_t* kSub[3] = {Tr(L"所有页面"), Tr(L"仅奇数页"), Tr(L"仅偶数页")};
+        for (int i = 0; i < 3; ++i) {
+            RECT ir = pdfPrintRcMoreItem_[i];
+            bool hot = pdfPrintHover_ == 15 + i;
+            bool cur = pdfPrintSubset_ == i;
+            if (hot) fillRect(ir, kHover);
+            float d = SF(14.0f);
+            float cx = (REAL)ir.left + SF(8.0f), cy = ((REAL)ir.top + (REAL)ir.bottom - d) * 0.5f;
+            SolidBrush wb(kWhite);
+            g.FillEllipse(&wb, cx, cy, d, d);
+            Pen bp(kBorder, 1.0f);
+            g.DrawEllipse(&bp, cx + 0.5f, cy + 0.5f, d - 1.0f, d - 1.0f);
+            if (cur) {
+                SolidBrush dot(kAccent);
+                float id = d * 0.46f;
+                g.FillEllipse(&dot, cx + (d - id) * 0.5f, cy + (d - id) * 0.5f, id, id);
+            }
+            Text(g, kSub[i], fBody_,
+                 RectF(cx + d + SF(8.0f), (REAL)ir.top,
+                       (REAL)(ir.right - ir.left) - d - SF(12.0f), (REAL)(ir.bottom - ir.top)),
+                 kText, 0);
+        }
+    }
 }

@@ -17,6 +17,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <winspool.h>
 #include <shobjidl.h>   // IShellItemImageFactory：系统缩略图兜底
 #include <dwmapi.h>
 #include <uxtheme.h>
@@ -1631,6 +1632,12 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
             OnKeyDown(wp, (GetKeyState(VK_CONTROL) & 0x8000) != 0);
             return 0;
+        case WM_CHAR:
+            if (pdfPrintOpen_) {
+                PdfPrintOnChar((wchar_t)wp);
+                return 0;
+            }
+            break;
         case WM_DROPFILES:
             OnDrop(reinterpret_cast<HDROP>(wp));
             return 0;
@@ -1815,6 +1822,8 @@ LRESULT ViewerApp::OnMessage(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if (T) return HTTOP;
                 if (B) return HTBOTTOM;
             }
+            if (pdfPrintOpen_ || cadPrintOpen_ || printOpen_ || aboutOpen_ || setOpen_)
+                return HTCLIENT;  // 覆盖层弹窗顶部有控件，不能按标题栏拖动拦截
             if (y < rcToolbar_.bottom) {
                 POINT c{x, y};
                 for (const auto& b : buttons_)
@@ -1933,6 +1942,18 @@ void ViewerApp::OnMouseMove(int x, int y) {
         }
         if (cadPrintTool_ == 1 || cadPrintTool_ == 2) SetCursor(LoadCursorW(nullptr, IDC_CROSS));
         else SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return;
+    }
+
+    if (pdfPrintOpen_) {  // PDF 打印设置窗口
+        int hv = PdfPrintHitTest(x, y);
+        if (hv != pdfPrintHover_) {
+            pdfPrintHover_ = hv;
+            Invalidate();
+        }
+        if (hv == 7 || hv == 13 || hv == 26) SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+        else if (hv) SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        else SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return;
     }
 
@@ -2164,6 +2185,14 @@ void ViewerApp::OnMouseLeave() {
         }
         return;
     }
+    if (pdfPrintOpen_) {
+        if (pdfPrintHover_ != 0 || pdfPrintPress_ != 0) {
+            pdfPrintHover_ = 0;
+            pdfPrintPress_ = 0;
+            Invalidate();
+        }
+        return;
+    }
     if (printOpen_) {
         if (printHover_ != 0 || printPress_ != 0) {
             printHover_ = 0;
@@ -2226,6 +2255,42 @@ void ViewerApp::OnLButtonDown(int x, int y) {
         cadPrintDragZoom0_ = cadPrintViewZoom_;
         SetCapture(hwnd_);
         Invalidate();
+        return;
+    }
+    if (pdfPrintOpen_) {
+        int hv = PdfPrintHitTest(x, y);
+        if (pdfPrintComboDrop_ || pdfPrintPaperPop_ || pdfPrintMore_) {
+            if (hv) {
+                if (pdfPrintFocus_ != 0) PdfPrintCommitEdit();
+                PdfPrintClick(hv);
+            } else {
+                pdfPrintComboDrop_ = 0;
+                pdfPrintPaperPop_ = false;
+                pdfPrintMore_ = false;
+                Invalidate();
+            }
+            return;
+        }
+        if (pdfPrintFocus_ != 0) PdfPrintCommitEdit();
+        if (hv) {
+            if (hv == 7) {
+                PdfPrintBeginEdit(1);
+            } else if (hv == 13) {
+                pdfPrintRange_ = 2;
+                pdfPrintPreviewPage_ = 0;
+                PdfPrintRebuildJobs();
+                PdfPrintClearPreview();
+                PdfPrintBeginEdit(2);
+            } else if (hv == 26) {
+                pdfPrintScaleMode_ = 3;
+                PdfPrintClearPreview();
+                PdfPrintBeginEdit(3);
+            } else {
+                PdfPrintClick(hv);
+            }
+        } else {
+            Invalidate();
+        }
         return;
     }
     if (printOpen_) {
@@ -2423,6 +2488,7 @@ void ViewerApp::OnLButtonUp(int x, int y) {
         else Invalidate();
         return;
     }
+    if (pdfPrintOpen_) return;
     if (aboutOpen_) {
         int id = AboutHitTest(x, y);
         int fire = aboutPress_;
@@ -2498,6 +2564,7 @@ void ViewerApp::OnLButtonUp(int x, int y) {
 
 void ViewerApp::OnDblClick(int x, int y) {
     if (cadPrintOpen_) return;
+    if (pdfPrintOpen_) return;
     if (printOpen_) return;
     if (setOpen_) return;
     if (aboutOpen_) return;
@@ -2540,6 +2607,13 @@ void ViewerApp::OnRButtonDown(int x, int y) {
         }
         return;
     }
+    if (pdfPrintOpen_) {
+        pdfPrintComboDrop_ = 0;
+        pdfPrintPaperPop_ = false;
+        pdfPrintMore_ = false;
+        Invalidate();
+        return;
+    }
     if (printOpen_ || setOpen_ || aboutOpen_) return;
     POINT p{x, y};
     // 底栏「文件夹」按钮：右键 = 在资源管理器里定位当前文件
@@ -2576,6 +2650,11 @@ void ViewerApp::OnWheel(int x, int y, int delta) {
             CadPrintZoomAt(x, y, delta > 0 ? 1.12f : (1.0f / 1.12f));
             return;
         }
+        return;
+    }
+    if (pdfPrintOpen_) {
+        if (pdfPrintComboDrop_ || pdfPrintPaperPop_ || pdfPrintMore_) return;
+        if (pdfPrintJobs_.size() > 1) PdfPrintPreviewGo(delta > 0 ? -1 : 1);
         return;
     }
     if (printOpen_) {  // 预览里滚轮翻页
@@ -2645,6 +2724,49 @@ void ViewerApp::OnKeyDown(WPARAM vk, bool ctrl) {
             cadPrintDragMode_ = 0;
             cadPrintDragging_ = false;
             Invalidate();
+        }
+        return;
+    }
+    if (pdfPrintOpen_) {
+        if (pdfPrintFocus_ != 0) {
+            if (vk == VK_ESCAPE) {
+                pdfPrintFocus_ = 0;
+                pdfPrintEditAll_ = false;
+                pdfPrintEdit_.clear();
+                Invalidate();
+            } else if (vk == VK_RETURN) {
+                PdfPrintCommitEdit();
+            } else if (vk == VK_BACK) {
+                if (pdfPrintEditAll_) {
+                    pdfPrintEdit_.clear();
+                    pdfPrintEditAll_ = false;
+                    Invalidate();
+                } else if (!pdfPrintEdit_.empty()) {
+                    pdfPrintEdit_.pop_back();
+                    Invalidate();
+                }
+            }
+            return;
+        }
+        if (vk == VK_ESCAPE) {
+            if (pdfPrintComboDrop_) {
+                pdfPrintComboDrop_ = 0;
+                Invalidate();
+            } else if (pdfPrintPaperPop_) {
+                pdfPrintPaperPop_ = false;
+                Invalidate();
+            } else if (pdfPrintMore_) {
+                pdfPrintMore_ = false;
+                Invalidate();
+            } else {
+                PdfPrintClose();
+            }
+        } else if ((vk == 'P' && ctrl) || vk == VK_RETURN) {
+            PdfPrintNow();
+        } else if (vk == VK_LEFT || vk == VK_PRIOR) {
+            PdfPrintPreviewGo(-1);
+        } else if (vk == VK_RIGHT || vk == VK_NEXT) {
+            PdfPrintPreviewGo(1);
         }
         return;
     }
@@ -3207,6 +3329,157 @@ void ClosePrinterDC(PRINTDLGW& pd) {
     pd.hDC = nullptr;
     pd.hDevMode = nullptr;
     pd.hDevNames = nullptr;
+}
+
+// ---------- PDF 打印对话框辅助：打印机枚举、DEVMODE、页码范围 ----------
+std::wstring TrimTextW(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && iswspace(s[a])) ++a;
+    while (b > a && iswspace(s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+
+std::vector<std::wstring> EnumPrinterNames() {
+    std::vector<std::wstring> names;
+    DWORD needed = 0, count = 0;
+    EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, nullptr, 4, nullptr, 0, &needed,
+                  &count);
+    if (needed == 0) return names;
+    std::vector<BYTE> buf(needed + 1024);
+    if (!EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, nullptr, 4, buf.data(),
+                       (DWORD)buf.size(), &needed, &count))
+        return names;
+    auto* info = (PRINTER_INFO_4W*)buf.data();
+    for (DWORD i = 0; i < count; ++i) {
+        if (!info[i].pPrinterName) continue;
+        std::wstring n = info[i].pPrinterName;
+        bool dup = false;
+        for (const auto& v : names)
+            if (_wcsicmp(v.c_str(), n.c_str()) == 0) { dup = true; break; }
+        if (!dup) names.push_back(n);
+    }
+    // 默认打印机排第一位，下拉列表更直观
+    wchar_t def[512]{};
+    DWORD dn = 512;
+    if (GetDefaultPrinterW(def, &dn) && def[0]) {
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (_wcsicmp(names[i].c_str(), def) == 0) {
+                std::wstring d = names[i];
+                names.erase(names.begin() + (ptrdiff_t)i);
+                names.insert(names.begin(), d);
+                break;
+            }
+        }
+    }
+    return names;
+}
+
+bool LoadPrinterDefaultDevMode(const std::wstring& printer, std::vector<BYTE>& out) {
+    out.clear();
+    if (printer.empty()) return false;
+    HANDLE h = nullptr;
+    if (!OpenPrinterW(const_cast<wchar_t*>(printer.c_str()), &h, nullptr)) return false;
+    LONG sz = DocumentPropertiesW(nullptr, h, const_cast<wchar_t*>(printer.c_str()), nullptr,
+                                 nullptr, 0);
+    if (sz < (LONG)sizeof(DEVMODEW)) {
+        ClosePrinter(h);
+        return false;
+    }
+    out.assign((size_t)sz, 0);
+    DEVMODEW* dm = (DEVMODEW*)out.data();
+    dm->dmSize = sizeof(DEVMODEW);
+    LONG r = DocumentPropertiesW(nullptr, h, const_cast<wchar_t*>(printer.c_str()), dm, nullptr,
+                                 DM_OUT_BUFFER);
+    ClosePrinter(h);
+    if (r < 0) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+// 解析 "1-4, 6, 9-10" 这样的页码范围（1 起）；无效或空返回 false
+bool ParsePageRange(const std::wstring& text, int pageCount, std::vector<int>& out) {
+    out.clear();
+    if (pageCount <= 0) return false;
+    std::wstring s;
+    for (wchar_t c : text) {
+        if (c == L'，' || c == L'、' || c == L';' || c == L'；') c = L',';
+        if (c == L'－' || c == L'—' || c == L'–') c = L'-';
+        s.push_back(c);
+    }
+    size_t i = 0;
+    std::set<int> uniq;
+    while (i < s.size()) {
+        size_t j = s.find(L',', i);
+        if (j == std::wstring::npos) j = s.size();
+        std::wstring tok = TrimTextW(s.substr(i, j - i));
+        i = j + 1;
+        if (tok.empty()) continue;
+        size_t dash = tok.find(L'-');
+        auto readNum = [&](const std::wstring& t, long& v) -> bool {
+            std::wstring q = TrimTextW(t);
+            if (q.empty()) return false;
+            for (wchar_t c : q)
+                if (!iswdigit(c)) return false;
+            wchar_t* end = nullptr;
+            v = wcstol(q.c_str(), &end, 10);
+            return end && *end == 0;
+        };
+        long a = 0, b = 0;
+        if (dash == std::wstring::npos) {
+            if (!readNum(tok, a)) return false;
+            b = a;
+        } else {
+            if (!readNum(tok.substr(0, dash), a)) return false;
+            if (!readNum(tok.substr(dash + 1), b)) return false;
+            if (a > b) return false;
+        }
+        if (a < 1 || b < 1 || a > pageCount) return false;
+        if (b > pageCount) b = pageCount;
+        if (b - a > 20000) return false;
+        for (long p = a; p <= b; ++p) uniq.insert((int)p);
+        if (uniq.size() > 20000) return false;
+    }
+    if (uniq.empty()) return false;
+    out.assign(uniq.begin(), uniq.end());
+    return true;
+}
+
+// 多页/每张纸的网格：nup = 1,2,4,6,9,16；orient 0 纵向 1 横向
+void NupGrid(int nup, int orient, int* cols, int* rows) {
+    int c = 1, r = 1;
+    switch (nup) {
+        case 2: c = orient ? 2 : 1; r = orient ? 1 : 2; break;
+        case 4: c = 2; r = 2; break;
+        case 6: c = orient ? 3 : 2; r = orient ? 2 : 3; break;
+        case 9: c = 3; r = 3; break;
+        case 16: c = 4; r = 4; break;
+        default: c = 1; r = 1; break;
+    }
+    if (cols) *cols = c;
+    if (rows) *rows = r;
+}
+
+// PDF 打印位图属性：灰度 + 节省墨水/墨粉（整体减淡，向白纸靠拢）
+void BuildPdfPrintAttr(Gdiplus::ImageAttributes& ia, bool gray, bool saver) {
+    Gdiplus::ColorMatrix cm{};
+    for (int i = 0; i < 5; ++i) cm.m[i][i] = 1.0f;
+    if (gray) {
+        const float wr = 0.299f, wg = 0.587f, wb = 0.114f;
+        cm.m[0][0] = wr; cm.m[0][1] = wr; cm.m[0][2] = wr;
+        cm.m[1][0] = wg; cm.m[1][1] = wg; cm.m[1][2] = wg;
+        cm.m[2][0] = wb; cm.m[2][1] = wb; cm.m[2][2] = wb;
+    }
+    if (saver) {
+        const float k = 0.80f, add = 0.20f;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) cm.m[r][c] *= k;
+        cm.m[4][0] = add;
+        cm.m[4][1] = add;
+        cm.m[4][2] = add;
+    }
+    ia.SetColorMatrix(&cm);
 }
 
 }  // namespace
@@ -4026,6 +4299,10 @@ void ViewerApp::PrintCurrent() {
         CadPrintOpen();
         return;
     }
+    if (doc_.codec == Codec::Pdf) {
+        PdfPrintOpen();
+        return;
+    }
     printOpen_ = true;
     printHover_ = 0;
     printPress_ = 0;
@@ -4353,6 +4630,1238 @@ void ViewerApp::PrintNow() {
     EndDoc(hdc);
     ClosePrinterDC(pd);
     PrintPreviewClose();
+}
+
+// ==================== PDF 打印设置窗口（经典 Windows 打印对话框） ====================
+
+void ViewerApp::PdfPrintOpen() {
+    if (!doc_.Valid() || doc_.codec != Codec::Pdf) return;
+    cadPrintOpen_ = false;
+    printOpen_ = false;
+    pdfPrintOpen_ = true;
+    pdfPrintComboDrop_ = 0;
+    pdfPrintPaperPop_ = false;
+    pdfPrintMore_ = false;
+    pdfPrintFocus_ = 0;
+    pdfPrintEditAll_ = false;
+    pdfPrintEdit_.clear();
+    pdfPrintHint_.clear();
+    pdfPrintHover_ = 0;
+    pdfPrintPress_ = 0;
+    pdfPrintCopies_ = 1;
+    pdfPrintGray_ = false;
+    pdfPrintSaver_ = false;
+    pdfPrintRange_ = 0;
+    pdfPrintSubset_ = 0;
+    pdfPrintMore_ = false;
+    pdfPrintSizeMode_ = 0;
+    pdfPrintScaleMode_ = 0;
+    pdfPrintScalePct_ = 100.0;
+    pdfPrintPaperByPdf_ = false;
+    pdfPrintOrientMode_ = 0;
+    pdfPrintNup_ = 1;
+    pdfPrintPosterGrid_ = 2;
+    pdfPrintPosterCut_ = true;
+    pdfPrintAnnot_ = 0;
+    pdfPrintPaper_ = 0;  // 默认 A4（21 x 29.7 厘米）
+    pdfPrintPreviewPage_ = 0;
+
+    if (pdfPrintSheet_) {
+        delete pdfPrintSheet_;
+        pdfPrintSheet_ = nullptr;
+    }
+    pdfPrintSheetJob_ = -1;
+    pdfPrintPageCache_.clear();
+
+    const int n = std::max(1, doc_.pageCount > 0 ? doc_.pageCount : 1);
+    wchar_t fullRange[64];
+    if (n > 1) swprintf(fullRange, 64, L"1-%d", n);
+    else swprintf(fullRange, 64, L"1");
+    pdfPrintPagesText_ = fullRange;
+
+    // 每页物理尺寸（mm，含旋转）
+    pdfPrintPageSizes_.clear();
+    std::vector<std::pair<double, double>> pts;
+    if (PdfPageSizesPts(doc_.path, pts)) {
+        pdfPrintPageSizes_.reserve(pts.size());
+        for (const auto& pr : pts) {
+            pdfPrintPageSizes_.emplace_back((float)(pr.first * 25.4 / 72.0),
+                                            (float)(pr.second * 25.4 / 72.0));
+        }
+    }
+    if (pdfPrintPageSizes_.empty()) pdfPrintPageSizes_.assign((size_t)n, {210.0f, 297.0f});
+    while ((int)pdfPrintPageSizes_.size() < n) pdfPrintPageSizes_.push_back({210.0f, 297.0f});
+
+    // 打印机列表与默认 DEVMODE
+    pdfPrintPrinters_ = EnumPrinterNames();
+    pdfPrintDevMode_.clear();
+    pdfPrintPrinter_.clear();
+    if (!pdfPrintPrinters_.empty()) {
+        wchar_t def[512]{};
+        DWORD dn = 512;
+        if (GetDefaultPrinterW(def, &dn) && def[0]) {
+            for (const auto& s : pdfPrintPrinters_) {
+                if (_wcsicmp(s.c_str(), def) == 0) { pdfPrintPrinter_ = s; break; }
+            }
+        }
+        if (pdfPrintPrinter_.empty()) pdfPrintPrinter_ = pdfPrintPrinters_[0];
+        LoadPrinterDefaultDevMode(pdfPrintPrinter_, pdfPrintDevMode_);
+    }
+
+    pdfPrintPreviewPage_ = std::max(0, std::min(n - 1, doc_.pageIndex));
+    PdfPrintRebuildJobs();
+    if (pdfPrintPreviewPage_ < 0) pdfPrintPreviewPage_ = 0;
+    PdfPrintLayout();
+    Invalidate();
+}
+
+void ViewerApp::PdfPrintClose() {
+    if (!pdfPrintOpen_) return;
+    pdfPrintOpen_ = false;
+    pdfPrintComboDrop_ = 0;
+    pdfPrintPaperPop_ = false;
+    pdfPrintMore_ = false;
+    pdfPrintFocus_ = 0;
+    pdfPrintEdit_.clear();
+    pdfPrintHover_ = 0;
+    pdfPrintPress_ = 0;
+    pdfPrintHint_.clear();
+    if (pdfPrintSheet_) {
+        delete pdfPrintSheet_;
+        pdfPrintSheet_ = nullptr;
+    }
+    pdfPrintSheetJob_ = -1;
+    pdfPrintPageCache_.clear();
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    Invalidate();
+}
+
+void ViewerApp::PdfPrintClearPreview() {
+    if (pdfPrintSheet_) {
+        delete pdfPrintSheet_;
+        pdfPrintSheet_ = nullptr;
+    }
+    pdfPrintSheetJob_ = -1;
+    pdfPrintSheetPxW_ = pdfPrintSheetPxH_ = 0;
+}
+
+void ViewerApp::PdfPrintRebuildJobs() {
+    pdfPrintJobs_.clear();
+    pdfPrintRangeValid_ = true;
+    if (!doc_.Valid()) return;
+    const int n = std::max(1, doc_.pageCount > 0 ? doc_.pageCount : 1);
+
+    std::vector<int> sel;
+    if (pdfPrintRange_ == 0) {
+        sel.reserve((size_t)n);
+        for (int i = 0; i < n; ++i) sel.push_back(i);
+    } else if (pdfPrintRange_ == 1) {
+        sel.push_back(std::max(0, std::min(n - 1, doc_.pageIndex)));
+    } else {
+        std::vector<int> oneBased;
+        if (!ParsePageRange(pdfPrintPagesText_, n, oneBased)) {
+            pdfPrintRangeValid_ = false;
+            return;
+        }
+        for (int p : oneBased) sel.push_back(p - 1);
+    }
+
+    if (pdfPrintSubset_ == 1 || pdfPrintSubset_ == 2) {
+        std::vector<int> filt;
+        for (int p : sel) {
+            bool odd = ((p + 1) % 2) == 1;  // 1 起页码的奇数页
+            if ((pdfPrintSubset_ == 1 && odd) || (pdfPrintSubset_ == 2 && !odd)) filt.push_back(p);
+        }
+        sel.swap(filt);
+    }
+    if (sel.empty()) {
+        pdfPrintRangeValid_ = false;
+        return;
+    }
+
+    const int mode = std::max(0, std::min(3, pdfPrintSizeMode_));
+    if (mode == 0) {
+        for (int p : sel) {
+            PdfPrintJob j;
+            j.pages.push_back(p);
+            pdfPrintJobs_.push_back(j);
+        }
+    } else if (mode == 1) {
+        const int grid = std::max(2, std::min(4, pdfPrintPosterGrid_));
+        for (int p : sel) {
+            for (int r = 0; r < grid; ++r) {
+                for (int c = 0; c < grid; ++c) {
+                    PdfPrintJob j;
+                    j.pages.push_back(p);
+                    j.tile = true;
+                    j.tileCol = c;
+                    j.tileRow = r;
+                    j.tileCols = grid;
+                    j.tileRows = grid;
+                    pdfPrintJobs_.push_back(j);
+                }
+            }
+        }
+    } else if (mode == 2) {
+        const int nup = std::max(1, std::min(16, pdfPrintNup_));
+        for (size_t i = 0; i < sel.size(); i += (size_t)nup) {
+            PdfPrintJob j;
+            for (int k = 0; k < nup && i + (size_t)k < sel.size(); ++k)
+                j.pages.push_back(sel[i + (size_t)k]);
+            pdfPrintJobs_.push_back(j);
+        }
+    } else {  // 小册子：按对折装订顺序排成每面 2 页
+        const int cnt = (int)sel.size();
+        const int total = ((cnt + 3) / 4) * 4;
+        auto at = [&](int idx) -> int {
+            if (idx < 0 || idx >= cnt) return -1;
+            return sel[(size_t)idx];
+        };
+        for (int k = 0; k < total / 2; ++k) {
+            int left = (k % 2 == 0) ? (total - 1 - k) : k;
+            int right = (k % 2 == 0) ? k : (total - 1 - k);
+            PdfPrintJob j;
+            j.pages.push_back(at(left));
+            j.pages.push_back(at(right));
+            pdfPrintJobs_.push_back(j);
+        }
+    }
+
+    if (pdfPrintPreviewPage_ < 0) pdfPrintPreviewPage_ = 0;
+    if (pdfPrintPreviewPage_ >= (int)pdfPrintJobs_.size())
+        pdfPrintPreviewPage_ = std::max(0, (int)pdfPrintJobs_.size() - 1);
+}
+
+void ViewerApp::PdfPrintPageSizeMm(int pageIndex, float* wmm, float* hmm) const {
+    float w = 210.0f, h = 297.0f;
+    if (pageIndex >= 0 && pageIndex < (int)pdfPrintPageSizes_.size()) {
+        w = pdfPrintPageSizes_[(size_t)pageIndex].first;
+        h = pdfPrintPageSizes_[(size_t)pageIndex].second;
+    }
+    if (wmm) *wmm = w;
+    if (hmm) *hmm = h;
+}
+
+int ViewerApp::PdfPrintJobOrient(const PdfPrintJob& job) const {
+    if (pdfPrintOrientMode_ == 1) return 0;
+    if (pdfPrintOrientMode_ == 2) return 1;
+    if (pdfPrintSizeMode_ == 3) return 1;  // 小册子对折后默认横向展开
+    for (int p : job.pages) {
+        if (p < 0) continue;
+        float w = 210.0f, h = 297.0f;
+        PdfPrintPageSizeMm(p, &w, &h);
+        return (w > h) ? 1 : 0;
+    }
+    return 0;
+}
+
+int ViewerApp::PdfPrintJobPaperIndex(const PdfPrintJob& job) const {
+    if (!pdfPrintPaperByPdf_) return std::max(0, std::min(3, pdfPrintPaper_));
+    int p = -1;
+    for (int v : job.pages)
+        if (v >= 0) { p = v; break; }
+    if (p < 0) return std::max(0, std::min(3, pdfPrintPaper_));
+    float sw = 210.0f, sh = 297.0f;
+    PdfPrintPageSizeMm(p, &sw, &sh);
+    if (sw > sh) std::swap(sw, sh);
+    static const float kStd[4][2] = {
+        {210.0f, 297.0f}, {297.0f, 420.0f}, {148.0f, 210.0f}, {215.9f, 279.4f}};
+    int best = 0;
+    float bestDiff = 1e9f;
+    for (int i = 0; i < 4; ++i) {
+        float d = std::fabs(kStd[i][0] - sw) + std::fabs(kStd[i][1] - sh);
+        if (d < bestDiff) { bestDiff = d; best = i; }
+    }
+    return best;
+}
+
+void ViewerApp::PdfPrintJobPaperMm(const PdfPrintJob& job, float* wmm, float* hmm) const {
+    static const float kPaper[4][2] = {
+        {210.0f, 297.0f}, {297.0f, 420.0f}, {148.0f, 210.0f}, {215.9f, 279.4f}};
+    float w = 210.0f, h = 297.0f;
+    if (pdfPrintPaperByPdf_) {
+        int p = -1;
+        for (int v : job.pages)
+            if (v >= 0) { p = v; break; }
+        if (p >= 0) {
+            PdfPrintPageSizeMm(p, &w, &h);
+        } else {
+            int pi = std::max(0, std::min(3, pdfPrintPaper_));
+            w = kPaper[pi][0];
+            h = kPaper[pi][1];
+        }
+        if (pdfPrintSizeMode_ == 3) {  // 小册子：双页展开横向
+            if (w < h) std::swap(w, h);
+        } else if (pdfPrintOrientMode_ != 0) {
+            int want = pdfPrintOrientMode_ - 1;  // 0 纵 1 横
+            if (want == 1 && w < h) std::swap(w, h);
+            if (want == 0 && w > h) std::swap(w, h);
+        }
+    } else {
+        int pi = std::max(0, std::min(3, pdfPrintPaper_));
+        w = kPaper[pi][0];
+        h = kPaper[pi][1];
+        if (PdfPrintJobOrient(job) == 1) std::swap(w, h);
+    }
+    if (wmm) *wmm = w;
+    if (hmm) *hmm = h;
+}
+
+float ViewerApp::PdfPrintScaleForJob(const PdfPrintJob& job, int* basisPage) const {
+    int p = -1;
+    for (int v : job.pages)
+        if (v >= 0) { p = v; break; }
+    if (basisPage) *basisPage = p;
+    if (p < 0) return 1.0f;
+    float sw = 210.0f, sh = 297.0f, pw = 210.0f, ph = 297.0f;
+    PdfPrintPageSizeMm(p, &sw, &sh);
+    PdfPrintJobPaperMm(job, &pw, &ph);
+    if (sw < 1.0f || sh < 1.0f || pw < 1.0f || ph < 1.0f) return 1.0f;
+    const float margin = 4.0f;
+    const float availW = std::max(1.0f, pw - 2.0f * margin);
+    const float availH = std::max(1.0f, ph - 2.0f * margin);
+
+    if (pdfPrintSizeMode_ == 1) {  // 海报：一格纸装整页的一部分
+        const int grid = std::max(2, std::min(4, pdfPrintPosterGrid_));
+        return std::min(availW * (float)grid / sw, availH * (float)grid / sh);
+    }
+    if (pdfPrintSizeMode_ == 2) {  // 多页
+        int cols = 1, rows = 1;
+        NupGrid(pdfPrintNup_, (ph >= pw) ? 0 : 1, &cols, &rows);
+        const float gap = 3.0f;
+        const float cw = std::max(1.0f, (availW - gap * (cols - 1)) / (float)cols);
+        const float ch = std::max(1.0f, (availH - gap * (rows - 1)) / (float)rows);
+        return std::min(cw / sw, ch / sh);
+    }
+    if (pdfPrintSizeMode_ == 3) {  // 小册子：一面 2 页
+        const float gap = 3.0f;
+        const float cw = std::max(1.0f, (availW - gap) * 0.5f);
+        return std::min(cw / sw, availH / sh);
+    }
+    const float fit = std::min(availW / sw, availH / sh);
+    switch (pdfPrintScaleMode_) {
+        case 1: return 1.0f;
+        case 2: return std::min(1.0f, fit);
+        case 3: return (float)std::max(0.01, std::min(10.0, pdfPrintScalePct_ / 100.0));
+        default: return fit;
+    }
+}
+
+Gdiplus::Bitmap* ViewerApp::PdfPrintGetPageBitmap(int pageIndex, int maxDim, bool cache,
+                                                  bool* owned) {
+    if (owned) *owned = false;
+    if (pageIndex < 0) return nullptr;
+    if (cache) {
+        auto it = pdfPrintPageCache_.find(pageIndex);
+        if (it != pdfPrintPageCache_.end()) return it->second.get();
+    }
+    DIB32 d;
+    if (!DecodePdfFile(doc_.path, d, maxDim, pageIndex, nullptr)) return nullptr;
+    if (d.w <= 0 || d.h <= 0) return nullptr;
+    Gdiplus::Bitmap* copy = new Gdiplus::Bitmap(d.w, d.h, PixelFormat32bppPARGB);
+    if (!copy || copy->GetLastStatus() != Gdiplus::Ok) {
+        delete copy;
+        return nullptr;
+    }
+    Gdiplus::Rect rr(0, 0, d.w, d.h);
+    Gdiplus::BitmapData bd{};
+    if (copy->LockBits(&rr, Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, &bd) !=
+        Gdiplus::Ok) {
+        delete copy;
+        return nullptr;
+    }
+    const int rowBytes = std::min(d.stride, bd.Stride > 0 ? bd.Stride : -bd.Stride);
+    for (int y = 0; y < d.h; ++y)
+        memcpy((BYTE*)bd.Scan0 + (ptrdiff_t)y * bd.Stride,
+               d.bits.data() + (size_t)y * (size_t)d.stride, (size_t)rowBytes);
+    copy->UnlockBits(&bd);
+    if (cache) {
+        pdfPrintPageCache_[pageIndex] = std::shared_ptr<Gdiplus::Bitmap>(copy);
+        return copy;
+    }
+    if (owned) *owned = true;
+    return copy;
+}
+
+void ViewerApp::PdfPrintDrawSheet(Gdiplus::Graphics& g, int jobIndex, float sw, float sh,
+                                  bool forOutput) {
+    g.SetPageUnit(Gdiplus::UnitPixel);
+    g.Clear(Gdiplus::Color(255, 255, 255, 255));
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    if (jobIndex < 0 || jobIndex >= (int)pdfPrintJobs_.size() || sw < 8.0f || sh < 8.0f) return;
+
+    const PdfPrintJob job = pdfPrintJobs_[(size_t)jobIndex];
+    float pmW = 210.0f, pmH = 297.0f;
+    PdfPrintJobPaperMm(job, &pmW, &pmH);
+    if (pmW < 1.0f || pmH < 1.0f) return;
+
+    const float marginMm = 4.0f;
+    float ax = sw * marginMm / pmW;
+    float ay = sh * marginMm / pmH;
+    float aw = sw - 2.0f * ax;
+    float ah = sh - 2.0f * ay;
+    if (aw < 8.0f || ah < 8.0f) {
+        ax = sw * 0.02f;
+        ay = sh * 0.02f;
+        aw = sw - 2.0f * ax;
+        ah = sh - 2.0f * ay;
+    }
+    const int maxDim = forOutput ? 2400 : 1100;
+    Gdiplus::ImageAttributes ia;
+    BuildPdfPrintAttr(ia, pdfPrintGray_, pdfPrintSaver_);
+
+    // 海报：把整页放大铺到 cols×rows 的纸面网格上，每张纸只画自己那一块
+    if (pdfPrintSizeMode_ == 1 && job.tile) {
+        int p = -1;
+        for (int v : job.pages)
+            if (v >= 0) { p = v; break; }
+        bool owned = false;
+        Gdiplus::Bitmap* bmp = PdfPrintGetPageBitmap(p, maxDim, !forOutput, &owned);
+        if (!bmp) return;
+        const int cols = std::max(1, job.tileCols), rows = std::max(1, job.tileRows);
+        const float gridW = aw * (float)cols, gridH = ah * (float)rows;
+        const float iw = (float)bmp->GetWidth(), ih = (float)bmp->GetHeight();
+        const float s = std::min(gridW / std::max(1.0f, iw), gridH / std::max(1.0f, ih));
+        const float dw = iw * s, dh = ih * s;
+        const float baseX = ax - (float)job.tileCol * aw + (gridW - dw) * 0.5f;
+        const float baseY = ay - (float)job.tileRow * ah + (gridH - dh) * 0.5f;
+        Gdiplus::GraphicsState st = g.Save();
+        g.SetClip(Gdiplus::RectF(ax, ay, aw, ah), Gdiplus::CombineModeIntersect);
+        g.DrawImage(bmp, Gdiplus::RectF(baseX, baseY, dw, dh), 0.0f, 0.0f, iw, ih,
+                    Gdiplus::UnitPixel, &ia);
+        g.Restore(st);
+        if (pdfPrintPosterCut_) {
+            // 裁剪标记：四角小折线
+            const float len = std::max(4.0f, sw * 0.018f);
+            Gdiplus::Pen pen(Gdiplus::Color(255, 110, 110, 110), std::max(1.0f, sw * 0.0012f));
+            for (int k = 0; k < 4; ++k) {
+                float cx = (k % 2 == 0) ? ax : (ax + aw);
+                float cy = (k / 2 == 0) ? ay : (ay + ah);
+                float dx = (k % 2 == 0) ? len : -len;
+                float dy = (k / 2 == 0) ? len : -len;
+                g.DrawLine(&pen, cx, cy, cx + dx, cy);
+                g.DrawLine(&pen, cx, cy, cx, cy + dy);
+            }
+        }
+        if (owned) delete bmp;
+        return;
+    }
+
+    // 大小模式：单页，按 适合 / 实际大小 / 缩小过大 / 自定义比例 绘制
+    if (pdfPrintSizeMode_ == 0) {
+        int p = job.pages.empty() ? -1 : job.pages[0];
+        if (p < 0) return;
+        bool owned = false;
+        Gdiplus::Bitmap* bmp = PdfPrintGetPageBitmap(p, maxDim, !forOutput, &owned);
+        if (!bmp) return;
+        float srcW = 210.0f, srcH = 297.0f;
+        PdfPrintPageSizeMm(p, &srcW, &srcH);
+        const float sc = PdfPrintScaleForJob(job, nullptr);
+        const float unitW = sw / pmW, unitH = sh / pmH;
+        const float dw = srcW * sc * unitW;
+        const float dh = srcH * sc * unitH;
+        const float dx = ax + (aw - dw) * 0.5f;
+        const float dy = ay + (ah - dh) * 0.5f;
+        Gdiplus::GraphicsState st = g.Save();
+        g.SetClip(Gdiplus::RectF(ax, ay, aw, ah), Gdiplus::CombineModeIntersect);
+        const float iw = (float)bmp->GetWidth(), ih = (float)bmp->GetHeight();
+        g.DrawImage(bmp, Gdiplus::RectF(dx, dy, dw, dh), 0.0f, 0.0f, iw, ih,
+                    Gdiplus::UnitPixel, &ia);
+        g.Restore(st);
+        if (owned) delete bmp;
+        return;
+    }
+
+    // 多页 / 小册子：每张纸上按网格排多页
+    int cols = 1, rows = 1;
+    if (pdfPrintSizeMode_ == 2) {
+        NupGrid(pdfPrintNup_, (pmH >= pmW) ? 0 : 1, &cols, &rows);
+    } else {
+        cols = 2;
+        rows = 1;
+    }
+    const float gapMm = 3.0f;
+    const float gapX = sw * gapMm / pmW;
+    const float gapY = sh * gapMm / pmH;
+    const float cw = (aw - gapX * (cols - 1)) / (float)cols;
+    const float ch = (ah - gapY * (rows - 1)) / (float)rows;
+    if (cw < 2.0f || ch < 2.0f) return;
+    const int cells = cols * rows;
+    for (int i = 0; i < cells && i < (int)job.pages.size(); ++i) {
+        const int p = job.pages[(size_t)i];
+        if (p < 0) continue;
+        const int col = i % cols, row = i / cols;
+        const float cx = ax + (float)col * (cw + gapX);
+        const float cy = ay + (float)row * (ch + gapY);
+        bool owned = false;
+        Gdiplus::Bitmap* bmp = PdfPrintGetPageBitmap(p, maxDim, !forOutput, &owned);
+        if (!bmp) continue;
+        const float iw = (float)bmp->GetWidth(), ih = (float)bmp->GetHeight();
+        const float s = std::min(cw / std::max(1.0f, iw), ch / std::max(1.0f, ih));
+        const float dw = iw * s, dh = ih * s;
+        const float dx = cx + (cw - dw) * 0.5f;
+        const float dy = cy + (ch - dh) * 0.5f;
+        Gdiplus::GraphicsState st = g.Save();
+        g.SetClip(Gdiplus::RectF(cx, cy, cw, ch), Gdiplus::CombineModeIntersect);
+        g.DrawImage(bmp, Gdiplus::RectF(dx, dy, dw, dh), 0.0f, 0.0f, iw, ih,
+                    Gdiplus::UnitPixel, &ia);
+        g.Restore(st);
+        if (owned) delete bmp;
+    }
+}
+
+void ViewerApp::PdfPrintRebuildPreview() {
+    if (pdfPrintSheet_) {
+        delete pdfPrintSheet_;
+        pdfPrintSheet_ = nullptr;
+    }
+    pdfPrintSheetJob_ = -1;
+    const int pw = pdfPrintRcPaper_.right - pdfPrintRcPaper_.left;
+    const int ph = pdfPrintRcPaper_.bottom - pdfPrintRcPaper_.top;
+    if (!pdfPrintOpen_ || pw < 8 || ph < 8 || pdfPrintJobs_.empty()) return;
+    if (pdfPrintPreviewPage_ < 0 || pdfPrintPreviewPage_ >= (int)pdfPrintJobs_.size()) return;
+    const int rw = (int)lround((float)pw * 1.7f);
+    const int rh = (int)lround((float)ph * 1.7f);
+    Gdiplus::Bitmap* sheet = new Gdiplus::Bitmap(rw, rh, PixelFormat32bppPARGB);
+    if (!sheet || sheet->GetLastStatus() != Gdiplus::Ok) {
+        delete sheet;
+        return;
+    }
+    {
+        Gdiplus::Graphics g(sheet);
+        PdfPrintDrawSheet(g, pdfPrintPreviewPage_, (float)rw, (float)rh, false);
+        g.Flush();
+    }
+    pdfPrintSheet_ = sheet;
+    pdfPrintSheetJob_ = pdfPrintPreviewPage_;
+    pdfPrintSheetPxW_ = pw;
+    pdfPrintSheetPxH_ = ph;
+}
+
+void ViewerApp::PdfPrintEnsurePreview() {
+    if (!pdfPrintOpen_) return;
+    const int pw = pdfPrintRcPaper_.right - pdfPrintRcPaper_.left;
+    const int ph = pdfPrintRcPaper_.bottom - pdfPrintRcPaper_.top;
+    if (pw < 8 || ph < 8 || pdfPrintJobs_.empty()) {
+        PdfPrintClearPreview();
+        return;
+    }
+    if (pdfPrintSheet_ && pdfPrintSheetJob_ == pdfPrintPreviewPage_ &&
+        pdfPrintSheetPxW_ == pw && pdfPrintSheetPxH_ == ph)
+        return;
+    PdfPrintRebuildPreview();
+}
+
+void ViewerApp::PdfPrintPreviewGo(int delta) {
+    const int total = (int)pdfPrintJobs_.size();
+    if (total <= 0) return;
+    int p = pdfPrintPreviewPage_ + delta;
+    if (p < 0) p = 0;
+    if (p >= total) p = total - 1;
+    if (p == pdfPrintPreviewPage_) return;
+    pdfPrintPreviewPage_ = p;
+    PdfPrintClearPreview();
+    Invalidate();
+}
+
+void ViewerApp::PdfPrintBeginEdit(int field) {
+    pdfPrintFocus_ = field;
+    pdfPrintEditAll_ = true;
+    pdfPrintComboDrop_ = 0;
+    pdfPrintMore_ = false;
+    pdfPrintPaperPop_ = false;
+    if (field == 1) {
+        pdfPrintEdit_ = std::to_wstring(std::max(1, std::min(99, pdfPrintCopies_)));
+    } else if (field == 2) {
+        pdfPrintEdit_ = pdfPrintPagesText_;
+    } else if (field == 3) {
+        wchar_t buf[32];
+        if (std::fabs(pdfPrintScalePct_ - floor(pdfPrintScalePct_ + 0.5)) < 0.05)
+            swprintf(buf, 32, L"%d", (int)floor(pdfPrintScalePct_ + 0.5));
+        else
+            swprintf(buf, 32, L"%.1f", pdfPrintScalePct_);
+        pdfPrintEdit_ = buf;
+    }
+    Invalidate();
+}
+
+void ViewerApp::PdfPrintCommitEdit() {
+    if (pdfPrintFocus_ == 0) return;
+    const int f = pdfPrintFocus_;
+    const std::wstring s = TrimTextW(pdfPrintEdit_);
+    pdfPrintFocus_ = 0;
+    pdfPrintEditAll_ = false;
+    pdfPrintEdit_.clear();
+    if (f == 1) {
+        if (!s.empty()) {
+            bool digits = true;
+            for (wchar_t c : s)
+                if (!iswdigit(c)) { digits = false; break; }
+            if (digits) {
+                long v = wcstol(s.c_str(), nullptr, 10);
+                pdfPrintCopies_ = (int)std::max(1L, std::min(99L, v));
+            }
+        }
+    } else if (f == 2) {
+        if (!s.empty() && s != pdfPrintPagesText_) {
+            pdfPrintPagesText_ = s;
+            if (pdfPrintRange_ == 2) {
+                pdfPrintPreviewPage_ = 0;
+                PdfPrintRebuildJobs();
+                PdfPrintClearPreview();
+            }
+        }
+    } else if (f == 3) {
+        std::wstring q = s;
+        for (wchar_t& c : q)
+            if (c == L',' || c == L'，') c = L'.';
+        wchar_t* end = nullptr;
+        double v = q.empty() ? 0.0 : wcstod(q.c_str(), &end);
+        if (end && *end == 0 && v > 0.0) {
+            pdfPrintScalePct_ = std::max(1.0, std::min(1000.0, v));
+            pdfPrintScaleMode_ = 3;
+            PdfPrintClearPreview();
+        }
+    }
+    Invalidate();
+}
+
+void ViewerApp::PdfPrintOnChar(wchar_t ch) {
+    if (!pdfPrintOpen_ || pdfPrintFocus_ == 0) return;
+    if (ch < 32 || ch == 127) return;
+    const int f = pdfPrintFocus_;
+    bool ok = false;
+    if (f == 1) ok = iswdigit(ch) != 0;
+    else if (f == 2) ok = (iswdigit(ch) != 0) || ch == L',' || ch == L'-' || ch == L' ' ||
+                          ch == L'，' || ch == L'、';
+    else if (f == 3) ok = (iswdigit(ch) != 0) || ch == L'.' || ch == L',';
+    if (!ok) return;
+    if (pdfPrintEditAll_) {
+        pdfPrintEdit_.clear();
+        pdfPrintEditAll_ = false;
+    }
+    const size_t maxLen = (f == 1) ? 2 : ((f == 2) ? 40 : 6);
+    if (pdfPrintEdit_.size() >= maxLen) return;
+    if (f == 1 && ch == L'0' && pdfPrintEdit_.empty()) return;
+    if (f == 3 && ch == L'.' && pdfPrintEdit_.find(L'.') != std::wstring::npos) return;
+    if (f == 3 && ch == L',' && pdfPrintEdit_.find(L'.') != std::wstring::npos) return;
+    if (f == 3 && pdfPrintEdit_.empty() && ch == L'.') pdfPrintEdit_ = L"0";
+    pdfPrintEdit_.push_back(ch);
+    Invalidate();
+}
+
+bool ViewerApp::PdfPrintPrinterDialog(bool advanced) {
+    if (pdfPrintPrinter_.empty()) return false;
+    HANDLE h = nullptr;
+    if (!OpenPrinterW(const_cast<wchar_t*>(pdfPrintPrinter_.c_str()), &h, nullptr)) {
+        MessageBoxW(hwnd_, Tr(L"无法打开打印机，请检查打印机是否已连接。"), Tr(L"打印"),
+                    MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    LONG sz = DocumentPropertiesW(hwnd_, h, const_cast<wchar_t*>(pdfPrintPrinter_.c_str()),
+                                  nullptr, nullptr, 0);
+    bool changed = false;
+    if (sz >= (LONG)sizeof(DEVMODEW)) {
+        std::vector<BYTE> out((size_t)sz, 0);
+        DEVMODEW* dmOut = (DEVMODEW*)out.data();
+        dmOut->dmSize = sizeof(DEVMODEW);
+        LONG r = -1;
+        if (advanced) {
+            std::vector<BYTE> in = pdfPrintDevMode_;
+            if (in.size() < sizeof(DEVMODEW)) {
+                in.assign((size_t)sz, 0);
+                ((DEVMODEW*)in.data())->dmSize = sizeof(DEVMODEW);
+                DocumentPropertiesW(hwnd_, h, const_cast<wchar_t*>(pdfPrintPrinter_.c_str()),
+                                    (DEVMODEW*)in.data(), nullptr, DM_OUT_BUFFER);
+            }
+            r = AdvancedDocumentPropertiesW(hwnd_, h,
+                                            const_cast<wchar_t*>(pdfPrintPrinter_.c_str()),
+                                            dmOut, (DEVMODEW*)in.data());
+        } else {
+            std::vector<BYTE> in = pdfPrintDevMode_;
+            if (in.size() < sizeof(DEVMODEW)) {
+                in.assign((size_t)sz, 0);
+                ((DEVMODEW*)in.data())->dmSize = sizeof(DEVMODEW);
+                DocumentPropertiesW(hwnd_, h, const_cast<wchar_t*>(pdfPrintPrinter_.c_str()),
+                                    (DEVMODEW*)in.data(), nullptr, DM_OUT_BUFFER);
+            }
+            r = DocumentPropertiesW(hwnd_, h, const_cast<wchar_t*>(pdfPrintPrinter_.c_str()),
+                                    dmOut, (DEVMODEW*)in.data(), DM_IN_PROMPT | DM_OUT_BUFFER);
+        }
+        if (r == IDOK) {
+            pdfPrintDevMode_ = out;
+            changed = true;
+            pdfPrintHint_ = Tr(L"已更新打印机设置。");
+        }
+    }
+    ClosePrinter(h);
+    Invalidate();
+    return changed;
+}
+
+void ViewerApp::PdfPrintNow() {
+    if (!pdfPrintOpen_) return;
+    PdfPrintCommitEdit();
+    if (pdfPrintJobs_.empty()) {
+        MessageBoxW(hwnd_,
+                    pdfPrintRangeValid_ ? Tr(L"没有可打印的页面。") :
+                        Tr(L"页码范围无效，请输入如 1-4 或 1,3,5 的页码。"),
+                    Tr(L"打印"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (pdfPrintPrinter_.empty()) {
+        MessageBoxW(hwnd_, Tr(L"未检测到可用的打印机。"), Tr(L"打印"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    std::vector<BYTE> dmBase = pdfPrintDevMode_;
+    if (dmBase.size() < sizeof(DEVMODEW)) LoadPrinterDefaultDevMode(pdfPrintPrinter_, dmBase);
+    if (dmBase.size() < sizeof(DEVMODEW)) dmBase.assign((size_t)sizeof(DEVMODEW) + 256, 0);
+    {
+        DEVMODEW* d = (DEVMODEW*)dmBase.data();
+        if (d->dmSize < sizeof(DEVMODEW)) d->dmSize = sizeof(DEVMODEW);
+    }
+
+    auto makeDmForJob = [&](const PdfPrintJob& job) {
+        std::vector<BYTE> b = dmBase;
+        DEVMODEW* d = (DEVMODEW*)b.data();
+        d->dmFields |= DM_ORIENTATION | DM_PAPERSIZE | DM_COLOR | DM_COPIES;
+        d->dmFields &= ~(DWORD)(DM_PAPERLENGTH | DM_PAPERWIDTH);
+        d->dmOrientation = (PdfPrintJobOrient(job) == 1) ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
+        d->dmPaperSize = PaperToDevMode(PdfPrintJobPaperIndex(job));
+        d->dmColor = pdfPrintGray_ ? DMCOLOR_MONOCHROME : DMCOLOR_COLOR;
+        d->dmCopies = 1;
+        return b;
+    };
+
+    std::vector<BYTE> firstDm = makeDmForJob(pdfPrintJobs_[0]);
+    HDC hdc = CreateDCW(L"WINSPOOL", pdfPrintPrinter_.c_str(), nullptr, (DEVMODEW*)firstDm.data());
+    if (!hdc) hdc = CreateDCW(L"WINSPOOL", pdfPrintPrinter_.c_str(), nullptr, nullptr);
+    if (!hdc) {
+        MessageBoxW(hwnd_, Tr(L"打印失败：无法连接所选打印机，请检查打印机设置。"), Tr(L"打印"),
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    std::wstring docName = BaseName(doc_.path);
+    DOCINFOW di{};
+    di.cbSize = sizeof(di);
+    di.lpszDocName = docName.c_str();
+    if (StartDocW(hdc, &di) <= 0) {
+        DeleteDC(hdc);
+        MessageBoxW(hwnd_, Tr(L"打印失败：无法启动打印任务，请检查打印机。"), Tr(L"打印"),
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    const int copies = std::max(1, std::min(99, pdfPrintCopies_));
+    int printed = 0;
+    int curOrient = PdfPrintJobOrient(pdfPrintJobs_[0]);
+    int curPaper = PdfPrintJobPaperIndex(pdfPrintJobs_[0]);
+    const int kMaxSide = 2800;
+    for (int c = 0; c < copies; ++c) {
+        for (size_t ji = 0; ji < pdfPrintJobs_.size(); ++ji) {
+            const PdfPrintJob& job = pdfPrintJobs_[ji];
+            const int wantOrient = PdfPrintJobOrient(job);
+            const int wantPaper = PdfPrintJobPaperIndex(job);
+            if (wantOrient != curOrient || wantPaper != curPaper) {
+                std::vector<BYTE> nd = makeDmForJob(job);
+                if (ResetDCW(hdc, (DEVMODEW*)nd.data()) != nullptr) {
+                    curOrient = wantOrient;
+                    curPaper = wantPaper;
+                }
+            }
+            int pw = GetDeviceCaps(hdc, PHYSICALWIDTH);
+            int ph = GetDeviceCaps(hdc, PHYSICALHEIGHT);
+            int ox = GetDeviceCaps(hdc, PHYSICALOFFSETX);
+            int oy = GetDeviceCaps(hdc, PHYSICALOFFSETY);
+            int destX = ox, destY = oy, destW = pw - 2 * ox, destH = ph - 2 * oy;
+            if (destW <= 0 || destH <= 0) {
+                destX = 0;
+                destY = 0;
+                destW = pw;
+                destH = ph;
+            }
+            if (destW <= 0 || destH <= 0) continue;
+
+            int rw, rh;
+            if (destW >= destH) {
+                rw = kMaxSide;
+                rh = std::max(1, (int)lround((double)kMaxSide * (double)destH / (double)destW));
+            } else {
+                rh = kMaxSide;
+                rw = std::max(1, (int)lround((double)kMaxSide * (double)destW / (double)destH));
+            }
+            Gdiplus::Bitmap* sheet = new Gdiplus::Bitmap(rw, rh, PixelFormat32bppPARGB);
+            if (!sheet || sheet->GetLastStatus() != Gdiplus::Ok) {
+                delete sheet;
+                continue;
+            }
+            {
+                Gdiplus::Graphics g(sheet);
+                PdfPrintDrawSheet(g, (int)ji, (float)rw, (float)rh, true);
+                g.Flush();
+            }
+            if (StartPage(hdc) > 0) {
+                BlitPageToDC(hdc, sheet, destX, destY, destW, destH);
+                EndPage(hdc);
+                ++printed;
+            }
+            delete sheet;
+        }
+    }
+    EndDoc(hdc);
+    DeleteDC(hdc);
+    if (printed <= 0) {
+        MessageBoxW(hwnd_, Tr(L"打印失败：没有页面被发送到打印机，请检查打印机状态。"),
+                    Tr(L"打印"), MB_OK | MB_ICONERROR);
+        return;
+    }
+    PdfPrintClose();
+}
+
+void ViewerApp::PdfPrintLayout() {
+    if (!pdfPrintOpen_) return;
+    auto empty = [](RECT& r) { SetRectEmpty(&r); };
+    empty(pdfPrintRcPrinter_); empty(pdfPrintRcProp_); empty(pdfPrintRcAdv_); empty(pdfPrintRcHelp_);
+    empty(pdfPrintRcCopies_); empty(pdfPrintRcCopiesUp_); empty(pdfPrintRcCopiesDown_);
+    empty(pdfPrintRcGray_); empty(pdfPrintRcSaver_);
+    empty(pdfPrintRcRangeAll_); empty(pdfPrintRcRangeCur_); empty(pdfPrintRcRangeCustom_);
+    empty(pdfPrintRcPagesEdit_); empty(pdfPrintRcMore_);
+    for (auto& r : pdfPrintRcMode_) empty(r);
+    empty(pdfPrintRcFit_); empty(pdfPrintRcActual_); empty(pdfPrintRcShrink_);
+    empty(pdfPrintRcCustom_); empty(pdfPrintRcScaleEdit_); empty(pdfPrintRcPaperByPdf_);
+    for (auto& r : pdfPrintRcPoster_) empty(r);
+    empty(pdfPrintRcPosterCut_);
+    for (auto& r : pdfPrintRcNup_) empty(r);
+    for (auto& r : pdfPrintRcOrient_) empty(r);
+    empty(pdfPrintRcAnnot_); empty(pdfPrintRcAnnotBtn_);
+    empty(pdfPrintRcPageSetup_); empty(pdfPrintRcPrint_); empty(pdfPrintRcCancel_);
+    empty(pdfPrintRcPrev_); empty(pdfPrintRcNext_); empty(pdfPrintRcPaper_);
+    for (auto& r : pdfPrintRcPrinterItem_) empty(r);
+    for (auto& r : pdfPrintRcAnnotItem_) empty(r);
+    for (auto& r : pdfPrintRcPaperItem_) empty(r);
+    empty(pdfPrintRcPrinterDrop_); empty(pdfPrintRcAnnotDrop_); empty(pdfPrintRcPaperPop_);
+    empty(pdfPrintRcMorePop_);
+    for (auto& r : pdfPrintRcMoreItem_) empty(r);
+    pdfPrintPrinterCount_ = 0;
+
+    const int pad = S(14);
+    int leftW = std::max(S(560), (int)(W_ * 0.57f));
+    if (leftW > W_ - S(330) - S(18)) leftW = std::max(S(380), W_ - S(330) - S(18));
+    pdfPrintLeftW_ = leftW;
+    pdfPrintRightX_ = leftW + S(18);
+    pdfPrintRightW_ = std::max(S(240), W_ - pdfPrintRightX_ - pad);
+
+    // 打印机行
+    int y = S(10);
+    const int printerW = std::min(S(430), std::max(S(220), leftW - S(84) - S(190)));
+    pdfPrintRcPrinter_ = {S(84), y, S(84) + printerW, y + S(30)};
+    int bx = pdfPrintRcPrinter_.right + S(8);
+    pdfPrintRcProp_ = {bx, y, bx + S(82), y + S(30)};
+    bx = pdfPrintRcProp_.right + S(8);
+    pdfPrintRcAdv_ = {bx, y, bx + S(82), y + S(30)};
+    pdfPrintRcHelp_ = {W_ - pad - S(78), y, W_ - pad, y + S(30)};
+
+    // 份数 / 灰度 / 节省墨水
+    int y2 = y + S(42);
+    pdfPrintRcCopies_ = {S(80), y2, S(124), y2 + S(28)};
+    int spx = pdfPrintRcCopies_.right;
+    pdfPrintRcCopiesUp_ = {spx, y2, spx + S(20), y2 + S(14)};
+    pdfPrintRcCopiesDown_ = {spx, y2 + S(14), spx + S(20), y2 + S(28)};
+    int cx = S(176);
+    pdfPrintRcGray_ = {cx, y2 - S(1), cx + S(300), y2 + S(21)};
+    pdfPrintRcSaver_ = {cx, y2 + S(23), cx + S(300), y2 + S(45)};
+    const int topSep = y2 + S(54);
+
+    // 要打印的页面
+    int yp = topSep + S(8);
+    pdfPrintYPages_ = yp;
+    pdfPrintRcRangeAll_ = {pad, yp + S(28), pad + S(220), yp + S(50)};
+    pdfPrintRcRangeCur_ = {pad, yp + S(54), pad + S(220), yp + S(76)};
+    pdfPrintRcRangeCustom_ = {pad, yp + S(80), pad + S(88), yp + S(102)};
+    pdfPrintRcPagesEdit_ = {pad + S(92), yp + S(77), pad + S(92) + S(200), yp + S(105)};
+    pdfPrintRcMore_ = {pad, yp + S(112), pad + S(190), yp + S(134)};
+    int moreTop = pdfPrintRcMore_.bottom + S(2);
+    pdfPrintRcMorePop_ = {pad, moreTop, pad + S(220), moreTop + S(8) + S(28) * 3};
+    for (int i = 0; i < 3; ++i) {
+        pdfPrintRcMoreItem_[i] = {pdfPrintRcMorePop_.left + S(4),
+                                   pdfPrintRcMorePop_.top + S(4) + i * S(28),
+                                   pdfPrintRcMorePop_.right - S(4),
+                                   pdfPrintRcMorePop_.top + S(4) + (i + 1) * S(28)};
+    }
+    const int yEndPages = yp + S(140);
+
+    // 调整页面大小和处理页面
+    int ys = yEndPages + S(12);
+    pdfPrintYSize_ = ys;
+    int sx0 = pad, sx1 = leftW - pad;
+    int mgap = S(8);
+    int mw = std::max(S(70), (sx1 - sx0 - mgap * 3) / 4);
+    for (int i = 0; i < 4; ++i) {
+        int mx = sx0 + i * (mw + mgap);
+        pdfPrintRcMode_[i] = {mx, ys + S(28), mx + mw, ys + S(28) + S(46)};
+    }
+    int sy = ys + S(86);
+    if (pdfPrintSizeMode_ == 0) {
+        pdfPrintRcFit_ = {sx0, sy, sx0 + S(250), sy + S(24)};
+        pdfPrintRcActual_ = {sx0, sy + S(28), sx0 + S(250), sy + S(52)};
+        pdfPrintRcShrink_ = {sx0, sy + S(56), sx0 + S(260), sy + S(80)};
+        pdfPrintRcCustom_ = {sx0, sy + S(84), sx0 + S(170), sy + S(108)};
+        pdfPrintRcScaleEdit_ = {sx0 + S(194), sy + S(84), sx0 + S(194) + S(74), sy + S(112)};
+        pdfPrintRcPaperByPdf_ = {sx0, sy + S(124), sx0 + S(390), sy + S(146)};
+    } else if (pdfPrintSizeMode_ == 1) {
+        int pw2 = S(96), px2 = sx0;
+        for (int i = 0; i < 3; ++i) {
+            pdfPrintRcPoster_[i] = {px2, sy + S(32), px2 + pw2, sy + S(32) + S(32)};
+            px2 += pw2 + S(10);
+        }
+        pdfPrintRcPosterCut_ = {sx0, sy + S(74), sx0 + S(260), sy + S(96)};
+    } else if (pdfPrintSizeMode_ == 2) {
+        int ngap = S(6);
+        int nw = std::max(S(54), (sx1 - sx0 - ngap * 5) / 6);
+        for (int i = 0; i < 6; ++i) {
+            int nx = sx0 + i * (nw + ngap);
+            pdfPrintRcNup_[i] = {nx, sy + S(28), nx + nw, sy + S(28) + S(34)};
+        }
+    }
+    int yOri = sy + S(152);
+    pdfPrintYOrient_ = yOri;
+    for (int i = 0; i < 3; ++i) {
+        pdfPrintRcOrient_[i] = {sx0, yOri + S(26) + i * S(26), sx0 + S(280),
+                                yOri + S(26) + i * S(26) + S(22)};
+    }
+
+    // 底部按钮
+    const int bh = S(34);
+    const int by = H_ - S(52);
+    pdfPrintRcPageSetup_ = {pad, by, pad + S(124), by + bh};
+    int bw = S(88);
+    pdfPrintRcCancel_ = {W_ - pad - bw, by, W_ - pad, by + bh};
+    pdfPrintRcPrint_ = {pdfPrintRcCancel_.left - S(8) - bw, by, pdfPrintRcCancel_.left - S(8),
+                        by + bh};
+
+    // 右侧：注释和表单 + 预览
+    const int rx = pdfPrintRightX_, rw = pdfPrintRightW_;
+    const int ry = topSep + S(8);
+    pdfPrintRcAnnot_ = {rx, ry + S(26), rx + rw, ry + S(56)};
+    pdfPrintRcAnnotBtn_ = {rx, ry + S(64), rx + S(150), ry + S(94)};
+    pdfPrintRcAnnotDrop_ = {rx, pdfPrintRcAnnot_.bottom + S(2), rx + rw,
+                            pdfPrintRcAnnot_.bottom + S(2) + S(8) + S(28) * 3};
+    for (int i = 0; i < 3; ++i) {
+        pdfPrintRcAnnotItem_[i] = {pdfPrintRcAnnotDrop_.left + S(4),
+                                    pdfPrintRcAnnotDrop_.top + S(4) + i * S(28),
+                                    pdfPrintRcAnnotDrop_.right - S(4),
+                                    pdfPrintRcAnnotDrop_.top + S(4) + (i + 1) * S(28)};
+    }
+
+    int scaleY = pdfPrintRcAnnotBtn_.bottom + S(34);
+    int pvTop = scaleY + S(58);
+    int navY = H_ - S(104);
+    int pvBottom = navY - S(16);
+    int pvLeft = rx + S(18), pvRight = rx + rw - S(18);
+    float availW = (float)std::max(S(60), pvRight - pvLeft);
+    float availH = (float)std::max(S(60), pvBottom - pvTop);
+    float wmm = 210.0f, hmm = 297.0f;
+    if (!pdfPrintJobs_.empty() && pdfPrintPreviewPage_ >= 0 &&
+        pdfPrintPreviewPage_ < (int)pdfPrintJobs_.size()) {
+        PdfPrintJobPaperMm(pdfPrintJobs_[(size_t)pdfPrintPreviewPage_], &wmm, &hmm);
+    }
+    if (wmm < 1.0f || hmm < 1.0f) { wmm = 210.0f; hmm = 297.0f; }
+    float paperH = availH;
+    float paperW = paperH * wmm / hmm;
+    if (paperW > availW) {
+        paperW = availW;
+        paperH = paperW * hmm / wmm;
+    }
+    float pl = (float)pvLeft + (availW - paperW) * 0.5f;
+    float pt = (float)pvTop + (availH - paperH) * 0.5f;
+    pdfPrintRcPaper_ = {(LONG)lround(pl), (LONG)lround(pt), (LONG)lround(pl + paperW),
+                        (LONG)lround(pt + paperH)};
+    pdfPrintRcPrev_ = {rx, navY, rx + S(34), navY + S(32)};
+    pdfPrintRcNext_ = {rx + rw - S(34), navY, rx + rw, navY + S(32)};
+
+    // 打印机下拉列表（最多 32 项）
+    int pcount = std::min((int)pdfPrintPrinters_.size(), 32);
+    int ih = S(28);
+    int dropX = pdfPrintRcPrinter_.left;
+    int dropY = pdfPrintRcPrinter_.bottom + S(2);
+    int dropW = pdfPrintRcPrinter_.right - pdfPrintRcPrinter_.left;
+    int maxRows = std::max(1, (H_ - dropY - S(16) - S(8)) / ih);
+    int rows = std::min(pcount, maxRows);
+    pdfPrintPrinterCount_ = rows;
+    if (rows > 0) {
+        pdfPrintRcPrinterDrop_ = {dropX, dropY, dropX + dropW, dropY + S(8) + rows * ih};
+        for (int i = 0; i < rows; ++i) {
+            pdfPrintRcPrinterItem_[i] = {dropX + S(4), dropY + S(4) + i * ih,
+                                          dropX + dropW - S(4), dropY + S(4) + (i + 1) * ih};
+        }
+    }
+
+    // 页面设置纸张弹窗（向上弹出）
+    int ppw = S(236), phh = S(38) + 4 * S(30) + S(8);
+    int ppx = pdfPrintRcPageSetup_.left;
+    int ppy = pdfPrintRcPageSetup_.top - phh - S(4);
+    if (ppy < S(12)) ppy = S(12);
+    pdfPrintRcPaperPop_ = {ppx, ppy, ppx + ppw, ppy + phh};
+    for (int i = 0; i < 4; ++i) {
+        pdfPrintRcPaperItem_[i] = {ppx + S(4), ppy + S(34) + i * S(30), ppx + ppw - S(4),
+                                    ppy + S(34) + (i + 1) * S(30)};
+    }
+}
+
+int ViewerApp::PdfPrintHitTest(int x, int y) {
+    if (!pdfPrintOpen_) return 0;
+    PdfPrintLayout();
+    POINT p{x, y};
+    auto hit = [&](const RECT& r, int id) { return (r.right > r.left && PtInRect(&r, p)) ? id : 0; };
+    if (pdfPrintComboDrop_ == 1) {
+        for (int i = 0; i < pdfPrintPrinterCount_; ++i) {
+            if (int h = hit(pdfPrintRcPrinterItem_[i], 200 + i)) return h;
+        }
+        if (hit(pdfPrintRcPrinter_, 1)) return 1;
+        return 0;
+    }
+    if (pdfPrintComboDrop_ == 2) {
+        for (int i = 0; i < 3; ++i)
+            if (int h = hit(pdfPrintRcAnnotItem_[i], 300 + i)) return h;
+        if (hit(pdfPrintRcAnnot_, 41)) return 41;
+        return 0;
+    }
+    if (pdfPrintPaperPop_) {
+        for (int i = 0; i < 4; ++i)
+            if (int h = hit(pdfPrintRcPaperItem_[i], 48 + i)) return h;
+        if (hit(pdfPrintRcPageSetup_, 43)) return 43;
+        return 0;
+    }
+    if (pdfPrintMore_) {
+        for (int i = 0; i < 3; ++i)
+            if (int h = hit(pdfPrintRcMoreItem_[i], 15 + i)) return h;
+        if (hit(pdfPrintRcMore_, 14)) return 14;
+        return 0;
+    }
+    if (int h = hit(pdfPrintRcPrinter_, 1)) return h;
+    if (int h = hit(pdfPrintRcProp_, 2)) return h;
+    if (int h = hit(pdfPrintRcAdv_, 3)) return h;
+    if (int h = hit(pdfPrintRcHelp_, 4)) return h;
+    if (int h = hit(pdfPrintRcCopiesDown_, 5)) return h;
+    if (int h = hit(pdfPrintRcCopiesUp_, 6)) return h;
+    if (int h = hit(pdfPrintRcCopies_, 7)) return h;
+    if (int h = hit(pdfPrintRcGray_, 8)) return h;
+    if (int h = hit(pdfPrintRcSaver_, 9)) return h;
+    if (int h = hit(pdfPrintRcRangeAll_, 10)) return h;
+    if (int h = hit(pdfPrintRcRangeCur_, 11)) return h;
+    if (int h = hit(pdfPrintRcRangeCustom_, 12)) return h;
+    if (int h = hit(pdfPrintRcPagesEdit_, 13)) return h;
+    if (int h = hit(pdfPrintRcMore_, 14)) return h;
+    for (int i = 0; i < 4; ++i)
+        if (int h = hit(pdfPrintRcMode_[i], 18 + i)) return h;
+    if (int h = hit(pdfPrintRcFit_, 22)) return h;
+    if (int h = hit(pdfPrintRcActual_, 23)) return h;
+    if (int h = hit(pdfPrintRcShrink_, 24)) return h;
+    if (int h = hit(pdfPrintRcCustom_, 25)) return h;
+    if (int h = hit(pdfPrintRcScaleEdit_, 26)) return h;
+    if (int h = hit(pdfPrintRcPaperByPdf_, 27)) return h;
+    for (int i = 0; i < 3; ++i)
+        if (int h = hit(pdfPrintRcPoster_[i], 28 + i)) return h;
+    if (int h = hit(pdfPrintRcPosterCut_, 31)) return h;
+    for (int i = 0; i < 6; ++i)
+        if (int h = hit(pdfPrintRcNup_[i], 32 + i)) return h;
+    for (int i = 0; i < 3; ++i)
+        if (int h = hit(pdfPrintRcOrient_[i], 38 + i)) return h;
+    if (int h = hit(pdfPrintRcAnnot_, 41)) return h;
+    if (int h = hit(pdfPrintRcAnnotBtn_, 42)) return h;
+    if (int h = hit(pdfPrintRcPageSetup_, 43)) return h;
+    if (int h = hit(pdfPrintRcPrint_, 44)) return h;
+    if (int h = hit(pdfPrintRcCancel_, 45)) return h;
+    if (int h = hit(pdfPrintRcPrev_, 46)) return h;
+    if (int h = hit(pdfPrintRcNext_, 47)) return h;
+    return 0;
+}
+
+void ViewerApp::PdfPrintClick(int id) {
+    if (!pdfPrintOpen_) return;
+    auto closePopups = [&]() {
+        pdfPrintComboDrop_ = 0;
+        pdfPrintPaperPop_ = false;
+        pdfPrintMore_ = false;
+    };
+    auto rebuild = [&](bool resetPreview) {
+        if (resetPreview) {
+            pdfPrintPreviewPage_ = 0;
+            PdfPrintClearPreview();
+        }
+        PdfPrintRebuildJobs();
+        PdfPrintClearPreview();
+        Invalidate();
+    };
+    if (id >= 200 && id < 232) {
+        int idx = id - 200;
+        if (idx >= 0 && idx < (int)pdfPrintPrinters_.size()) {
+            pdfPrintPrinter_ = pdfPrintPrinters_[(size_t)idx];
+            LoadPrinterDefaultDevMode(pdfPrintPrinter_, pdfPrintDevMode_);
+            pdfPrintHint_.clear();
+        }
+        pdfPrintComboDrop_ = 0;
+        Invalidate();
+        return;
+    }
+    if (id >= 300 && id < 303) {
+        pdfPrintAnnot_ = id - 300;
+        pdfPrintComboDrop_ = 0;
+        Invalidate();
+        return;
+    }
+    if (id >= 48 && id <= 51) {
+        pdfPrintPaper_ = id - 48;
+        pdfPrintPaperPop_ = false;
+        PdfPrintClearPreview();
+        Invalidate();
+        return;
+    }
+    if (id >= 15 && id <= 17) {
+        pdfPrintSubset_ = id - 15;
+        pdfPrintMore_ = false;
+        rebuild(true);
+        return;
+    }
+    switch (id) {
+        case 1: {
+            const int cur = pdfPrintComboDrop_;
+            closePopups();
+            pdfPrintComboDrop_ = (cur == 1) ? 0 : 1;
+            break;
+        }
+        case 2:
+            if (pdfPrintPrinter_.empty()) {
+                MessageBoxW(hwnd_, Tr(L"未检测到可用的打印机。"), Tr(L"打印"), MB_OK | MB_ICONWARNING);
+            } else {
+                PdfPrintPrinterDialog(false);
+            }
+            break;
+        case 3:
+            if (pdfPrintPrinter_.empty()) {
+                MessageBoxW(hwnd_, Tr(L"未检测到可用的打印机。"), Tr(L"打印"), MB_OK | MB_ICONWARNING);
+            } else {
+                PdfPrintPrinterDialog(true);
+            }
+            break;
+        case 4:
+            pdfPrintHint_ = Tr(L"可在“属性/高级”中设置打印机纸张、质量和方向。");
+            break;
+        case 5:
+            pdfPrintCopies_ = std::max(1, pdfPrintCopies_ - 1);
+            break;
+        case 6:
+            pdfPrintCopies_ = std::min(99, pdfPrintCopies_ + 1);
+            break;
+        case 7:
+            PdfPrintBeginEdit(1);
+            return;
+        case 8:
+            pdfPrintGray_ = !pdfPrintGray_;
+            PdfPrintClearPreview();
+            break;
+        case 9:
+            pdfPrintSaver_ = !pdfPrintSaver_;
+            PdfPrintClearPreview();
+            break;
+        case 10:
+            pdfPrintRange_ = 0;
+            rebuild(true);
+            return;
+        case 11:
+            pdfPrintRange_ = 1;
+            rebuild(true);
+            return;
+        case 12:
+            pdfPrintRange_ = 2;
+            rebuild(true);
+            return;
+        case 13:
+            pdfPrintRange_ = 2;
+            pdfPrintPreviewPage_ = 0;
+            PdfPrintRebuildJobs();
+            PdfPrintClearPreview();
+            PdfPrintBeginEdit(2);
+            return;
+        case 14:
+            closePopups();
+            pdfPrintMore_ = true;
+            break;
+        case 18: case 19: case 20: case 21:
+            closePopups();
+            pdfPrintSizeMode_ = id - 18;
+            if (pdfPrintSizeMode_ == 2 && pdfPrintNup_ <= 1) pdfPrintNup_ = 2;
+            rebuild(true);
+            return;
+        case 22: case 23: case 24:
+            pdfPrintScaleMode_ = id - 22;
+            PdfPrintClearPreview();
+            break;
+        case 25:
+            pdfPrintScaleMode_ = 3;
+            PdfPrintClearPreview();
+            break;
+        case 26:
+            pdfPrintScaleMode_ = 3;
+            PdfPrintClearPreview();
+            PdfPrintBeginEdit(3);
+            return;
+        case 27:
+            pdfPrintPaperByPdf_ = !pdfPrintPaperByPdf_;
+            PdfPrintClearPreview();
+            break;
+        case 28: case 29: case 30:
+            pdfPrintPosterGrid_ = id - 26;
+            rebuild(true);
+            return;
+        case 31:
+            pdfPrintPosterCut_ = !pdfPrintPosterCut_;
+            PdfPrintClearPreview();
+            break;
+        case 32: case 33: case 34: case 35: case 36: case 37: {
+            static const int kNup[6] = {1, 2, 4, 6, 9, 16};
+            pdfPrintNup_ = kNup[id - 32];
+            rebuild(true);
+            return;
+        }
+        case 38: case 39: case 40:
+            pdfPrintOrientMode_ = id - 38;
+            PdfPrintClearPreview();
+            break;
+        case 41:
+            closePopups();
+            pdfPrintComboDrop_ = (pdfPrintComboDrop_ == 2) ? 0 : 2;
+            break;
+        case 42:
+            if (pdfPrintAnnot_ == 2)
+                pdfPrintHint_ = Tr(L"注释小结：当前 PDF 没有可单独打印的标记。");
+            else
+                pdfPrintHint_ = Tr(L"注释小结：当前 PDF 没有可汇总的批注或表单内容。");
+            break;
+        case 43:
+            closePopups();
+            pdfPrintPaperPop_ = true;
+            break;
+        case 44:
+            PdfPrintNow();
+            return;
+        case 45:
+            PdfPrintClose();
+            return;
+        case 46:
+            PdfPrintPreviewGo(-1);
+            return;
+        case 47:
+            PdfPrintPreviewGo(1);
+            return;
+        default:
+            break;
+    }
+    Invalidate();
 }
 
 void ViewerApp::ShowMainMenu(POINT screenPt, bool above) {

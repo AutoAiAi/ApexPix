@@ -24,3 +24,6 @@ void PdfClearPageBoxOverride();
 
 // 第一页的可见框尺寸（pt），只解析不渲染
 bool PdfPageSizePts(const std::wstring& path, double* outW, double* outH);
+
+// 所有页的可见框尺寸（pt，已按页面旋转交换宽高），只解析不渲染
+bool PdfPageSizesPts(const std::wstring& path, std::vector<std::pair<double, double>>& out);

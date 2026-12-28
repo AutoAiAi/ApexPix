@@ -393,6 +393,35 @@ private:
     void DrawPrintSheet(Gdiplus::Graphics& g, int sheetIndex, float sw, float sh);
     void PrintNow();                     // 真正出纸
     void PaintPrintPreview(Gdiplus::Graphics& g);
+    // ---- PDF 打印设置窗口（参考 Windows 经典打印对话框）----
+    struct PdfPrintJob {
+        std::vector<int> pages;           // 本张纸上的源页（0 起，-1 表示空白）
+        bool tile = false;                // 海报：本张只画其中一块
+        int tileCol = 0, tileRow = 0, tileCols = 1, tileRows = 1;
+    };
+    void PdfPrintOpen();
+    void PdfPrintClose();
+    void PdfPrintLayout();
+    void PdfPrintRebuildJobs();
+    void PdfPrintClearPreview();
+    void PdfPrintEnsurePreview();
+    void PdfPrintRebuildPreview();
+    void PdfPrintPreviewGo(int delta);
+    int PdfPrintHitTest(int x, int y);
+    void PdfPrintClick(int id);
+    void PdfPrintBeginEdit(int field);
+    void PdfPrintCommitEdit();
+    void PdfPrintOnChar(wchar_t ch);
+    bool PdfPrintPrinterDialog(bool advanced);
+    void PdfPrintNow();
+    void PdfPrintDrawSheet(Gdiplus::Graphics& g, int jobIndex, float sw, float sh, bool forOutput);
+    Gdiplus::Bitmap* PdfPrintGetPageBitmap(int pageIndex, int maxDim, bool cache, bool* owned);
+    void PdfPrintPageSizeMm(int pageIndex, float* wmm, float* hmm) const;
+    void PdfPrintJobPaperMm(const PdfPrintJob& job, float* wmm, float* hmm) const;
+    int PdfPrintJobOrient(const PdfPrintJob& job) const;   // 0 纵向 1 横向
+    int PdfPrintJobPaperIndex(const PdfPrintJob& job) const;
+    float PdfPrintScaleForJob(const PdfPrintJob& job, int* basisPage = nullptr) const;
+    void PaintPdfPrint(Gdiplus::Graphics& g);
     // ---- CAD 打印图纸（参考 CAD 打印设置：打印/份数/页面/批量/确认 + 平移/缩放/框选/全图/图层/线宽/黑白彩色）----
     void CadPrintOpen();
     void CadPrintClose();
@@ -812,6 +841,64 @@ private:
     RECT rcPrintPanel_{}, rcPrintOpt_[7]{};
     int printHover_ = 0, printPress_ = 0;
     int printDrop_ = -1;                      // 当前展开的打印选项下拉列表
+
+    // ---- PDF 打印设置窗口 ----
+    bool pdfPrintOpen_ = false;
+    std::vector<std::wstring> pdfPrintPrinters_;
+    std::wstring pdfPrintPrinter_;
+    std::vector<BYTE> pdfPrintDevMode_;
+    std::vector<std::pair<float, float>> pdfPrintPageSizes_;  // 每页尺寸 mm（已含旋转）
+    std::vector<PdfPrintJob> pdfPrintJobs_;
+    bool pdfPrintRangeValid_ = true;
+    int pdfPrintCopies_ = 1;
+    int pdfPrintFocus_ = 0;                   // 0 无 1 份数 2 页码 3 自定义比例
+    std::wstring pdfPrintEdit_;
+    bool pdfPrintEditAll_ = false;            // 编辑框刚获得焦点：下次输入替换原内容
+    bool pdfPrintGray_ = false;
+    bool pdfPrintSaver_ = false;
+    int pdfPrintRange_ = 0;                   // 0 全部 1 当前页 2 自定义
+    std::wstring pdfPrintPagesText_;
+    bool pdfPrintMore_ = false;               // 「更多选项」子菜单
+    int pdfPrintSubset_ = 0;                  // 0 全部 1 奇数页 2 偶数页
+    int pdfPrintSizeMode_ = 0;                // 0 大小 1 海报 2 多页 3 小册子
+    int pdfPrintScaleMode_ = 0;               // 0 适合 1 实际大小 2 缩小过大 3 自定义
+    double pdfPrintScalePct_ = 100.0;
+    bool pdfPrintPaperByPdf_ = false;
+    int pdfPrintOrientMode_ = 0;              // 0 自动 1 纵向 2 横向
+    int pdfPrintNup_ = 1;                     // 1 2 4 6 9 16
+    int pdfPrintPosterGrid_ = 2;              // 2 / 3 / 4
+    bool pdfPrintPosterCut_ = true;
+    int pdfPrintAnnot_ = 0;                   // 0 文档和标记 1 文档 2 仅标记
+    int pdfPrintPaper_ = 0;                   // 0 A4 1 A3 2 A5 3 Letter
+    int pdfPrintComboDrop_ = 0;               // 0 无 1 打印机 2 注释
+    bool pdfPrintPaperPop_ = false;           // 页面设置纸张弹窗
+    std::wstring pdfPrintHint_;
+    int pdfPrintPreviewPage_ = 0;             // 当前预览的是第几份打印张（jobs 下标）
+    std::unordered_map<int, std::shared_ptr<Gdiplus::Bitmap>> pdfPrintPageCache_;
+    Gdiplus::Bitmap* pdfPrintSheet_ = nullptr;
+    int pdfPrintSheetJob_ = -1, pdfPrintSheetPxW_ = 0, pdfPrintSheetPxH_ = 0;
+    int pdfPrintHover_ = 0, pdfPrintPress_ = 0;
+    int pdfPrintLeftW_ = 0, pdfPrintRightX_ = 0, pdfPrintRightW_ = 0;
+    int pdfPrintYPages_ = 0, pdfPrintYSize_ = 0, pdfPrintYOrient_ = 0;
+    int pdfPrintPrinterCount_ = 0;
+    RECT pdfPrintRcPrinter_{}, pdfPrintRcProp_{}, pdfPrintRcAdv_{}, pdfPrintRcHelp_{};
+    RECT pdfPrintRcCopies_{}, pdfPrintRcCopiesUp_{}, pdfPrintRcCopiesDown_{};
+    RECT pdfPrintRcGray_{}, pdfPrintRcSaver_{};
+    RECT pdfPrintRcRangeAll_{}, pdfPrintRcRangeCur_{}, pdfPrintRcRangeCustom_{};
+    RECT pdfPrintRcPagesEdit_{}, pdfPrintRcMore_{};
+    RECT pdfPrintRcMode_[4]{};
+    RECT pdfPrintRcFit_{}, pdfPrintRcActual_{}, pdfPrintRcShrink_{}, pdfPrintRcCustom_{};
+    RECT pdfPrintRcScaleEdit_{}, pdfPrintRcPaperByPdf_{};
+    RECT pdfPrintRcPoster_[3]{}, pdfPrintRcPosterCut_{}, pdfPrintRcNup_[6]{};
+    RECT pdfPrintRcOrient_[3]{};
+    RECT pdfPrintRcAnnot_{}, pdfPrintRcAnnotBtn_{};
+    RECT pdfPrintRcPageSetup_{}, pdfPrintRcPrint_{}, pdfPrintRcCancel_{};
+    RECT pdfPrintRcPrev_{}, pdfPrintRcNext_{}, pdfPrintRcPaper_{};
+    RECT pdfPrintRcPrinterItem_[32]{};
+    RECT pdfPrintRcAnnotItem_[3]{};
+    RECT pdfPrintRcPaperItem_[4]{};
+    RECT pdfPrintRcPrinterDrop_{}, pdfPrintRcAnnotDrop_{}, pdfPrintRcPaperPop_{};
+    RECT pdfPrintRcMorePop_{}, pdfPrintRcMoreItem_[3]{};
 
     // ---- 自动更新（GitHub Release，做法参考 AiPhoto）----
     void StartUpdateCheck(bool manual);   // 后台查最新版
